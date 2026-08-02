@@ -72,11 +72,16 @@ jobs:
   docs:
     needs: lint
     if: github.repository == 'ml-explore/mlx-swift-lm'
-    runs-on: [self-hosted, macos]
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
 
       - name: Verify documentation
         run: scripts/verify-docs.sh
@@ -84,11 +89,16 @@ jobs:
   mac_build_and_test:
     needs: lint
     if: github.repository == 'ml-explore/mlx-swift-lm'
-    runs-on: [self-hosted, macos]
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
 
       - name: Verify MetalToolchain installed
         shell: bash
