@@ -89,9 +89,22 @@ fastlane/test_output
 
 iOSInjectionProject/
 
+# Reference implementations — never commit
+omlx/
+mlx-swift-lm/
+vllm-swift/
+refs/
+
 # OS
 .DS_Store
 
 .idea
 .vscode
+
+# Local Python tooling for fixture regeneration (uv-managed)
+.python-version
+.venv/
+pyproject.toml
+uv.lock
+main.py
 

@@ -9,6 +9,80 @@ import Foundation
 import MLX
 import MLXNN
 
+private let yarnTypes: Set<String> = ["yarn", "deepseek_yarn", "telechat3-yarn"]
+private let supportedRoPETypes: Set<String> = Set([
+    "default", "linear", "proportional", "llama3", "longrope", "mrope",
+]).union(yarnTypes)
+
+private func ropeType(in scalingConfig: [String: StringOrNumber]?) -> String? {
+    guard let value = scalingConfig?["type"] ?? scalingConfig?["rope_type"] else { return nil }
+    guard case .string(let ropeType) = value else { return nil }
+    return ropeType
+}
+
+private func invalidRoPEConfiguration(_ context: String, _ message: String) -> ModelFactoryError {
+    .invalidConfiguration("\(context): \(message)")
+}
+
+public func validateRoPEConfiguration(
+    _ scalingConfig: [String: StringOrNumber]?,
+    context: String = "rope_scaling",
+    supportedTypes: Set<String>? = nil
+) throws {
+    guard let scalingConfig else { return }
+    let supportedTypes = supportedTypes ?? supportedRoPETypes
+
+    if let typeValue = scalingConfig["type"] ?? scalingConfig["rope_type"] {
+        guard case .string(let ropeType) = typeValue else {
+            throw invalidRoPEConfiguration(context, "type must be a string")
+        }
+        guard supportedTypes.contains(ropeType) else {
+            throw invalidRoPEConfiguration(context, "unsupported type '\(ropeType)'")
+        }
+    }
+
+    if let factor = scalingConfig["factor"], factor.asFloat() == nil {
+        throw invalidRoPEConfiguration(context, "factor must be numeric")
+    }
+
+    switch ropeType(in: scalingConfig) {
+    case "llama3":
+        for key in ["low_freq_factor", "high_freq_factor", "original_max_position_embeddings"] {
+            if let value = scalingConfig[key], value.asFloat() == nil {
+                throw invalidRoPEConfiguration(context, "\(key) must be numeric")
+            }
+        }
+    case "longrope":
+        guard scalingConfig["original_max_position_embeddings"]?.asInt() != nil else {
+            throw invalidRoPEConfiguration(
+                context, "longrope requires original_max_position_embeddings")
+        }
+        guard scalingConfig["short_factor"]?.asFloats() != nil else {
+            throw invalidRoPEConfiguration(context, "longrope requires numeric short_factor")
+        }
+        guard scalingConfig["long_factor"]?.asFloats() != nil else {
+            throw invalidRoPEConfiguration(context, "longrope requires numeric long_factor")
+        }
+    case "mrope":
+        try validateMROPESection(scalingConfig, context: context)
+    default:
+        break
+    }
+}
+
+public func validateMROPESection(
+    _ scalingConfig: [String: StringOrNumber]?,
+    context: String = "rope_scaling"
+) throws {
+    guard let section = scalingConfig?["mrope_section"]?.asInts() else {
+        throw invalidRoPEConfiguration(context, "mrope_section must be an array of integers")
+    }
+    guard section.count == 3, section.allSatisfy({ $0 > 0 }) else {
+        throw invalidRoPEConfiguration(
+            context, "mrope_section must contain three positive integers")
+    }
+}
+
 public class Llama3RoPE: Module, OffsetLayer, ArrayOffsetLayer {
     let dims: Int
     let maxPositionEmbeddings: Int
@@ -110,7 +184,24 @@ public class ProportionalRoPE: Module, OffsetLayer, ArrayOffsetLayer {
         if rotatedDims > 0 {
             let exponents =
                 MLXArray(stride(from: 0, to: rotatedDims, by: 2)).asType(.float32) / Float(dims)
-            self._freqs = factor * MLX.pow(base, exponents)
+            let realFreqs = factor * MLX.pow(base, exponents)
+            // Pad the pass-through pairs with +inf "frequencies" so a single
+            // MLXFast.RoPE over the FULL `dims` leaves them unrotated
+            // (angle = offset / inf = 0). This reproduces the previous explicit
+            // split/concat/reconstruct partial rotary EXACTLY (verified
+            // bit-identical) in one fused dispatch, mirroring the mlx_lm Python
+            // `ProportionalRoPE` reference. NOTE: this is deliberately NOT a
+            // default RoPE over `rotatedDims` dims — that rotates different pairs
+            // (x[i],x[rotatedDims/2+i]) with /rotatedDims frequencies and is
+            // numerically wrong for Gemma4 (the weights expect /dims, partner at
+            // dims/2).
+            let padCount = (dims - rotatedDims) / 2
+            if padCount > 0 {
+                let pad = MLXArray(Array(repeating: Float.infinity, count: padCount))
+                self._freqs = concatenated([realFreqs, pad], axis: -1)
+            } else {
+                self._freqs = realFreqs
+            }
         } else {
             self._freqs = nil
         }
@@ -122,96 +213,37 @@ public class ProportionalRoPE: Module, OffsetLayer, ArrayOffsetLayer {
         guard rotatedDims > 0, let _freqs else {
             return x
         }
-
-        let half = dims / 2
-        let rotatedHalf = rotatedDims / 2
-
-        let head: MLXArray
-        let tail: MLXArray?
-        if x.shape[x.ndim - 1] > dims {
-            let parts = split(x, indices: [dims], axis: -1)
-            head = parts[0]
-            tail = parts[1]
-        } else {
-            head = x
-            tail = nil
-        }
-
-        let headParts = split(head, indices: [half], axis: -1)
-        var left = headParts[0]
-        var right = headParts[1]
-
-        let leftParts = split(left, indices: [rotatedHalf], axis: -1)
-        let rightParts = split(right, indices: [rotatedHalf], axis: -1)
-        var rotated = concatenated([leftParts[0], rightParts[0]], axis: -1)
-        rotated = MLXFast.RoPE(
-            rotated,
-            dimensions: rotatedDims,
+        // Single fused partial RoPE over the full head dim. `_freqs` carries +inf
+        // entries for the pass-through pairs (built in init), so MLXFast.RoPE
+        // rotates only the first `rotatedDims` pairs and leaves the rest
+        // unchanged — bit-identical to the previous split/concat/reconstruct path
+        // but in one dispatch. Trailing dims beyond `dims` pass through natively.
+        return MLXFast.RoPE(
+            x,
+            dimensions: dims,
             traditional: traditional,
             base: nil,
             scale: 1.0,
             offset: offset,
             freqs: _freqs
         )
-
-        let rotatedParts = split(rotated, indices: [rotatedHalf], axis: -1)
-        left = concatenated([rotatedParts[0], leftParts[1]], axis: -1)
-        right = concatenated([rotatedParts[1], rightParts[1]], axis: -1)
-        let updatedHead = concatenated([left, right], axis: -1)
-
-        if let tail {
-            return concatenated([updatedHead, tail], axis: -1)
-        } else {
-            return updatedHead
-        }
     }
 
     public func callAsFunction(_ x: MLXArray, offset: MLXArray) -> MLXArray {
         guard rotatedDims > 0, let _freqs else {
             return x
         }
-
-        let half = dims / 2
-        let rotatedHalf = rotatedDims / 2
-
-        let head: MLXArray
-        let tail: MLXArray?
-        if x.shape[x.ndim - 1] > dims {
-            let parts = split(x, indices: [dims], axis: -1)
-            head = parts[0]
-            tail = parts[1]
-        } else {
-            head = x
-            tail = nil
-        }
-
-        let headParts = split(head, indices: [half], axis: -1)
-        var left = headParts[0]
-        var right = headParts[1]
-
-        let leftParts = split(left, indices: [rotatedHalf], axis: -1)
-        let rightParts = split(right, indices: [rotatedHalf], axis: -1)
-        var rotated = concatenated([leftParts[0], rightParts[0]], axis: -1)
-        rotated = MLXFast.RoPE(
-            rotated,
-            dimensions: rotatedDims,
+        // Batched-offset twin of the scalar path above: one fused MLXFast.RoPE
+        // over the full head dim with the inf-padded `_freqs`.
+        return MLXFast.RoPE(
+            x,
+            dimensions: dims,
             traditional: traditional,
             base: nil,
             scale: 1.0,
             offset: offset,
             freqs: _freqs
         )
-
-        let rotatedParts = split(rotated, indices: [rotatedHalf], axis: -1)
-        left = concatenated([rotatedParts[0], leftParts[1]], axis: -1)
-        right = concatenated([rotatedParts[1], rightParts[1]], axis: -1)
-        let updatedHead = concatenated([left, right], axis: -1)
-
-        if let tail {
-            return concatenated([updatedHead, tail], axis: -1)
-        } else {
-            return updatedHead
-        }
     }
 }
 
@@ -331,8 +363,40 @@ public class YarnRoPE: Module, OffsetLayer, ArrayOffsetLayer {
 
 }
 
-private let yarnTypes: Set = ["yarn", "deepseek_yarn", "telechat3-yarn"]
+/// RoPE whose base is rescaled once by `alpha^(dim/(dim-2))` (Hunyuan's static NTK scaling).
+public class DynamicNTKAlphaRoPE: Module, OffsetLayer, ArrayOffsetLayer {
+    let dimensions: Int
+    let traditional: Bool
+    private let _freqs: MLXArray
 
+    public init(
+        dimensions: Int,
+        base: Float = 10000,
+        scalingAlpha: Float = 1.0,
+        traditional: Bool = false
+    ) {
+        precondition(dimensions % 2 == 0, "Dimensions must be even")
+        self.dimensions = dimensions
+        self.traditional = traditional
+
+        let adjustedBase = base * pow(scalingAlpha, Float(dimensions) / Float(dimensions - 2))
+        self._freqs = pow(
+            adjustedBase,
+            MLXArray(stride(from: 0, to: dimensions, by: 2)).asType(.float32) / Float(dimensions))
+    }
+
+    public func callAsFunction(_ x: MLXArray, offset: Int = 0) -> MLXArray {
+        MLXFast.RoPE(
+            x, dimensions: dimensions, traditional: traditional, base: nil, scale: 1.0,
+            offset: offset, freqs: _freqs)
+    }
+
+    public func callAsFunction(_ x: MLXArray, offset: MLXArray) -> MLXArray {
+        MLXFast.RoPE(
+            x, dimensions: dimensions, traditional: traditional, base: nil, scale: 1.0,
+            offset: offset, freqs: _freqs)
+    }
+}
 public typealias RoPELayer = OffsetLayer & ArrayOffsetLayer
 
 public func initializeRope(

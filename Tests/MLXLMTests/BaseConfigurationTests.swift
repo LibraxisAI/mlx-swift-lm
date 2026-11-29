@@ -25,6 +25,48 @@ public class BaseConfigurationTests: XCTestCase {
             config.perLayerQuantization?.quantization(layer: "x"), .init(groupSize: 128, bits: 4))
     }
 
+    func testQuantizationConfigAliasFeedsPerLayerQuantization() throws {
+        let json =
+            """
+            {
+                "model_type": "Test",
+                "quantization_config": {
+                    "group_size": 64,
+                    "bits": 4
+                }
+            }
+            """
+
+        let config = try JSONDecoder().decode(
+            BaseConfiguration.self, from: Data(json.utf8))
+
+        XCTAssertEqual(
+            config.perLayerQuantization?.quantization(layer: "model.layers.0.self_attn.q_proj"),
+            .init(groupSize: 64, bits: 4))
+    }
+
+    func testForeignQuantizationConfigIsNotPerLayerQuantization() throws {
+        // A ParoQuant config names its own `quant_method` and carries keys such as
+        // `krot` that are not layer entries; its own loader reads it.
+        let json =
+            """
+            {
+                "model_type": "Test",
+                "quantization_config": {
+                    "quant_method": "paroquant",
+                    "bits": 4,
+                    "group_size": 32,
+                    "krot": 8
+                }
+            }
+            """
+
+        let config = try JSONDecoder().decode(
+            BaseConfiguration.self, from: Data(json.utf8))
+
+        XCTAssertNil(config.perLayerQuantization)
+    }
+
     func testHeterogenousQuantization() throws {
         // from https://huggingface.co/mlx-community/Qwen3-1.7B-4bit-AWQ/blob/main/config.json#L20
         let json =
@@ -65,6 +107,43 @@ public class BaseConfigurationTests: XCTestCase {
         XCTAssertEqual(
             config.perLayerQuantization?.quantization(layer: "true_layer"),
             .init(groupSize: 64, bits: 4))
+    }
+
+    func testNestedTextConfigurationEOSTokenIds() throws {
+        let json =
+            """
+            {
+                "model_type": "qwen3_5",
+                "text_config": {
+                    "eos_token_id": 248044
+                }
+            }
+            """
+
+        let config = try JSONDecoder().decode(
+            BaseConfiguration.self, from: json.data(using: .utf8)!)
+
+        XCTAssertNil(config.eosTokenIds)
+        XCTAssertEqual(config.effectiveEOSTokenIds, [248044])
+    }
+
+    func testRootEOSTokenIdsTakePrecedenceOverNestedValues() throws {
+        let json =
+            """
+            {
+                "model_type": "qwen3_5",
+                "eos_token_id": 248046,
+                "text_config": {
+                    "eos_token_id": [248044, 248046]
+                }
+            }
+            """
+
+        let config = try JSONDecoder().decode(
+            BaseConfiguration.self, from: json.data(using: .utf8)!)
+
+        XCTAssertEqual(config.eosTokenIds?.values, [248046])
+        XCTAssertEqual(config.effectiveEOSTokenIds, [248046])
     }
 
 }

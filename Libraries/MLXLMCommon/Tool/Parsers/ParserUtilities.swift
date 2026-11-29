@@ -1,5 +1,6 @@
 // Copyright © 2025 Apple Inc.
 
+import CoreFoundation
 import Foundation
 
 // MARK: - JSON to Sendable Bridge
@@ -11,7 +12,11 @@ import Foundation
 func asSendable(_ value: Any) -> any Sendable {
     switch value {
     case let s as String: return s
-    case let n as NSNumber: return n
+    case let n as NSNumber:
+        // NSNumber booleans also bridge to Int, which Jinja tests before Bool.
+        // Preserve their native type without treating numeric 0/1 as booleans.
+        if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
+        return n
     case let a as [Any]: return a.map(asSendable)
     case let d as [String: Any]: return d.mapValues(asSendable)
     case let null as NSNull: return null
@@ -23,6 +28,33 @@ func asSendable(_ value: Any) -> any Sendable {
 func deserializeJSON(_ data: Data) -> (any Sendable)? {
     guard let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
     return asSendable(object)
+}
+
+/// Normalize an OpenAI tool-call `arguments` payload for chat-template rendering.
+///
+/// The OpenAI wire format delivers `function.arguments` as a JSON-encoded
+/// *string* (e.g. `#"{"command":"ls -la"}"#`). Gemma's `chat_template.jinja`
+/// opens its own `{ … }` block around the call and, on the `is string` branch,
+/// dumps that string verbatim — producing a malformed double brace
+/// `call:run_terminal{{"command":"ls -la"}}`. The model then imitates that
+/// shape on the next turn and the output parser shreds it (splitting the inner
+/// object at its first `:`), corrupting `function.arguments`.
+///
+/// Decoding the string into a `[String: any Sendable]` object makes the
+/// template take the `is mapping` branch and emit valid `command:<|"|>ls -la<|"|>`
+/// pairs instead. Returns the decoded object when `raw` is a JSON object;
+/// otherwise returns `raw` unchanged so non-JSON arguments (and JSON
+/// non-objects) keep their original shape. This only normalizes the
+/// *template-input* shape — the OpenAI request/response contract still carries
+/// `arguments` as a `String`.
+public func decodeToolCallArguments(_ raw: String) -> any Sendable {
+    guard let data = raw.data(using: .utf8),
+        let decoded = deserializeJSON(data),
+        let object = decoded as? [String: any Sendable]
+    else {
+        return raw
+    }
+    return object
 }
 
 // MARK: - Basic Deserialization
@@ -132,114 +164,74 @@ func extractTypesFromSchema(_ schema: [String: any Sendable]?) -> [String] {
     return types.isEmpty ? ["string"] : Array(types)
 }
 
+// MARK: - Slicing
+
+extension Substring {
+    /// The slice without leading or trailing whitespace, avoiding the copy that
+    /// `trimmingCharacters(in:)` makes when the caller only needs a view.
+    func trimmingWhitespace() -> Substring {
+        var slice = drop(while: \.isWhitespace)
+        while let last = slice.last, last.isWhitespace {
+            slice = slice.dropLast()
+        }
+        return slice
+    }
+}
+
 // MARK: - Type Conversion
+
+/// Whether a generated function name belongs to the caller-provided tool set.
+/// An absent or empty schema list preserves parser-only use cases.
+func isDeclaredTool(
+    _ functionName: String, tools: [[String: any Sendable]]?
+) -> Bool {
+    guard let tools, !tools.isEmpty else { return true }
+    return tools.contains { tool in
+        let function = tool["function"] as? [String: any Sendable]
+        return function?["name"] as? String == functionName
+    }
+}
 
 /// Convert parameter value based on multiple possible types.
 /// Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/tool_parsers/minimax_m2.py
 func convertValueWithTypes(_ value: String, types: [String]) -> any Sendable {
-    let lowerValue = value.lowercased()
-
-    // Handle null values
-    if ["null", "none", "nil"].contains(lowerValue) {
-        return NSNull()
-    }
-
-    let normalizedTypes = Set(types.map { $0.lowercased() })
-
-    // Priority: integer > number > boolean > object > array > string
-    let typePriority = [
-        "integer", "int", "number", "float", "boolean", "bool",
-        "object", "array", "string", "str", "text",
-    ]
-
-    for paramType in typePriority {
-        guard normalizedTypes.contains(paramType) else { continue }
-
-        switch paramType {
-        case "string", "str", "text":
-            return value
-
-        case "integer", "int":
-            if let intVal = Int(value) {
-                return intVal
-            }
-
-        case "number", "float":
-            if let floatVal = Double(value) {
-                let intVal = Int(floatVal)
-                return floatVal != Double(intVal) ? floatVal : intVal
-            }
-
-        case "boolean", "bool":
-            let trimmed = lowerValue.trimmingCharacters(in: .whitespaces)
-            if ["true", "1", "yes", "on"].contains(trimmed) {
-                return true
-            } else if ["false", "0", "no", "off"].contains(trimmed) {
-                return false
-            }
-
-        case "object", "array":
-            if let json = tryParseJSON(value) {
-                return json
-            }
-
-        default:
-            continue
-        }
-    }
-
-    // Fallback: try JSON parse, then return as string
-    return tryParseJSON(value) ?? value
+    ToolArgumentNormalization.normalize(.string(value), schema: ["type": types]).sendableValue
 }
 
-/// Convert parameter value based on schema type.
-/// Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/tool_parsers/qwen3_coder.py
+/// Read a textual parameter using its declared schema; unknown or ambiguous
+/// schemas preserve the original text. Validation is a separate boundary.
+/// `resolvingReferences` reads a local `$ref` as the schema it names in the
+/// tool's parameters (the Qwen XML dialect, whose every value is text), and
+/// reads a JSON literal the schema admits as that literal
+/// (`ToolArgumentNormalization.LiteralReading.preferred`). `readsLiterals:
+/// false` keeps the text under a schema with no single non-string type.
 func convertParameterValue(
-    _ value: String, paramName: String, funcName: String, tools: [[String: any Sendable]]?
+    _ value: String, paramName: String, funcName: String, tools: [[String: any Sendable]]?,
+    resolvingReferences: Bool = false, readsLiterals: Bool = true
 ) -> any Sendable {
-    guard let paramType = getParameterType(funcName: funcName, paramName: paramName, tools: tools)
-    else {
-        return value
-    }
+    guard let tools,
+        let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: tools),
+        let properties = parameters["properties"] as? [String: any Sendable]
+    else { return value }
+    return ToolArgumentNormalization.normalize(
+        .string(value), schema: properties[paramName] as? [String: any Sendable],
+        root: resolvingReferences ? parameters : nil,
+        literals: !readsLiterals ? .never : resolvingReferences ? .preferred : .whenTextRejected
+    ).sendableValue
+}
 
-    let type = paramType.lowercased()
-
-    // String types - return as-is
-    if ["string", "str", "text", "varchar", "char", "enum"].contains(type) {
-        return value
-    }
-
-    // Integer types
-    if type.hasPrefix("int") || type.hasPrefix("uint")
-        || type.hasPrefix("long") || type.hasPrefix("short")
-        || type.hasPrefix("unsigned")
-    {
-        return Int(value) ?? value
-    }
-
-    // Float types
-    if type.hasPrefix("num") || type.hasPrefix("float") {
-        if let floatVal = Double(value) {
-            let intVal = Int(floatVal)
-            return floatVal != Double(intVal) ? floatVal : intVal
-        }
-        return value
-    }
-
-    // Boolean types
-    if ["boolean", "bool", "binary"].contains(type) {
-        return ["true", "1", "yes", "on"].contains(
-            value.lowercased().trimmingCharacters(in: .whitespaces))
-    }
-
-    // Object/Array types - JSON decode
-    if ["object", "array"].contains(type) || type.hasPrefix("dict") || type.hasPrefix("list") {
-        if let json = tryParseJSON(value) {
-            return json
-        }
-    }
-
-    return value
+/// Whether `convertParameterValue(_:paramName:funcName:tools:resolvingReferences: true)`
+/// keeps every text of the parameter as written, so a streamed call can
+/// expose it while it is generated and its complete parse still agrees.
+func parameterKeepsText(
+    paramName: String, funcName: String, tools: [[String: any Sendable]]?
+) -> Bool {
+    guard let tools,
+        let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: tools),
+        let properties = parameters["properties"] as? [String: any Sendable]
+    else { return true }
+    return ToolArgumentNormalization.keepsText(
+        schema: properties[paramName] as? [String: any Sendable], root: parameters)
 }
 
 // MARK: - String Utilities

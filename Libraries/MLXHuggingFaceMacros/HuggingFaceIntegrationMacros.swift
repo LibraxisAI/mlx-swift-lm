@@ -11,6 +11,7 @@ struct Macros: CompilerPlugin {
         TokenizerLoaderMacro.self,
         LoadContainerMacro.self,
         LoadContextMacro.self,
+        LanguageModelMacro.self,
     ]
 }
 
@@ -81,7 +82,8 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
             //
             { (huggingFaceTokenizer: Tokenizers.Tokenizer) -> MLXLMCommon.Tokenizer in
                 struct TokenizerBridge: MLXLMCommon.Tokenizer {
-                    private let upstream: any Tokenizers.Tokenizer
+                    // nonisolated(unsafe): the upstream tokenizer is immutable after init.
+                    nonisolated(unsafe) private let upstream: any Tokenizers.Tokenizer
 
                     init(_ upstream: any Tokenizers.Tokenizer) {
                         self.upstream = upstream
@@ -120,6 +122,38 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
                             throw MLXLMCommon.TokenizerError.missingChatTemplate
                         }
                     }
+
+                    func applyChatTemplate(
+                        messages: [[String: any Sendable]],
+                        chatTemplate: String
+                    ) throws -> [Int] {
+                        do {
+                            return try upstream.applyChatTemplate(
+                                messages: messages, chatTemplate: chatTemplate)
+                        } catch Tokenizers.TokenizerError.missingChatTemplate {
+                            throw MLXLMCommon.TokenizerError.missingChatTemplate
+                        }
+                    }
+
+                    func applyChatTemplate(
+                        messages: [[String: any Sendable]],
+                        chatTemplate: String,
+                        tools: [[String: any Sendable]]?,
+                        additionalContext: [String: any Sendable]?
+                    ) throws -> [Int] {
+                        do {
+                            return try upstream.applyChatTemplate(
+                                messages: messages,
+                                chatTemplate: .literal(chatTemplate),
+                                addGenerationPrompt: true,
+                                truncation: false,
+                                maxLength: nil,
+                                tools: tools,
+                                additionalContext: additionalContext)
+                        } catch Tokenizers.TokenizerError.missingChatTemplate {
+                            throw MLXLMCommon.TokenizerError.missingChatTemplate
+                        }
+                    }
                 }
 
                 return TokenizerBridge(huggingFaceTokenizer)
@@ -144,7 +178,14 @@ public struct TokenizerLoaderMacro: ExpressionMacro {
                         //
                         // import Tokenizers
                         //
-                        let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
+                        let upstream: any Tokenizers.Tokenizer
+                        if let inputs = try MLXLMCommon.DiffusionGemmaTokenizerConfiguration.load(from: directory) {
+                            upstream = try Tokenizers.PreTrainedTokenizer(
+                                tokenizerConfig: .init(inputs.configurationDictionary()),
+                                tokenizerData: .init(inputs.dataDictionary()))
+                        } else {
+                            upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
+                        }
                         return #adaptHuggingFaceTokenizer(upstream)
                     }
                 }
@@ -210,6 +251,65 @@ public struct LoadContextMacro: ExpressionMacro {
                 using: #huggingFaceTokenizerLoader(),
                 configuration: \(configuration),
                 progressHandler: \(raw: progress))
+            """
+    }
+}
+
+public struct LanguageModelMacro: ExpressionMacro {
+    public static func expansion(
+        of node: some FreestandingMacroExpansionSyntax,
+        in context: some MacroExpansionContext
+    ) throws -> ExprSyntax {
+        func argument(_ label: String) -> String? {
+            node.arguments.first(where: { $0.label?.text == label })?
+                .expression.description
+        }
+
+        guard let configuration = argument("configuration") else {
+            throw MacroExpansionError.message(
+                "#huggingFaceLanguageModel requires a configuration")
+        }
+
+        // Forward the caller's configuration verbatim, then forward
+        // capabilities / configurationResolver only when the caller supplied
+        // them so the MLXLanguageModel init's own defaults apply otherwise.
+        var arguments = ["configuration: \(configuration)"]
+        if let capabilities = argument("capabilities") {
+            arguments.append("capabilities: \(capabilities)")
+        }
+        if let resolver = argument("configurationResolver") {
+            arguments.append("configurationResolver: \(resolver)")
+        }
+        arguments.append(
+            """
+            weightsLocation: { id in
+                    let cache = HuggingFace.HubCache.default
+                    guard let repo = HuggingFace.Repo.ID(rawValue: id) else {
+                        return cache.cacheDirectory
+                    }
+                    if let commit = cache.resolveRevision(repo: repo, kind: .model, ref: "main"),
+                        let snapshot = try? cache.snapshotPath(repo: repo, kind: .model, commitHash: commit) {
+                        return snapshot
+                    }
+                    return cache.repoDirectory(repo: repo, kind: .model)
+                }
+            """)
+        arguments.append(
+            """
+            load: { configuration, progressHandler in
+                    try await loadModelContainer(
+                        from: #hubDownloader(),
+                        using: #huggingFaceTokenizerLoader(),
+                        configuration: configuration,
+                        progressHandler: progressHandler)
+                }
+            """)
+
+        let argumentList = arguments.joined(separator: ",\n    ")
+        return
+            """
+            MLXLanguageModel(
+                \(raw: argumentList))
             """
     }
 }

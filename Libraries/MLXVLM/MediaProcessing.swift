@@ -1,11 +1,12 @@
 // Copyright © 2024 Apple Inc.
 
 import AVFoundation
-import CoreImage.CIFilterBuiltins
+@preconcurrency import CoreImage.CIFilterBuiltins
 import MLX
 import MLXLMCommon
 
 public typealias VideoFrame = UserInput.VideoFrame
+public typealias VideoProcessing = UserInput.VideoProcessing
 
 public struct ProcessedFrames {
     public let frames: [MLXArray]
@@ -13,7 +14,29 @@ public struct ProcessedFrames {
     public let totalDuration: CMTime
 }
 
-private let context = CIContext()
+/// Metadata needed to bound video decoding without exposing the underlying asset.
+public struct VideoMetadata {
+    public struct Track {
+        /// Dimensions reported by the track's codec format descriptions.
+        public let decodedFrameDimensions: [CGSize]
+        /// Presentation dimensions, when AVFoundation can load them.
+        public let naturalSize: CGSize?
+    }
+
+    public let duration: CMTime
+    public let tracks: [Track]
+}
+
+// `.cacheIntermediates: false` prevents CoreImage from holding IOSurface-backed
+// GPU textures between frames. With the default (caching) context, a large-library
+// scan accumulates thousands of cached intermediate surfaces and hits the
+// per-process IOSurface limit of 16384, crashing the render pipeline.
+// Batch-processing never re-renders the same frame twice, so the cache buys nothing.
+#if compiler(>=6.2)  // proxy check for macOS 26 SDK, where CIContext is Sendable
+private let context = CIContext(options: [.cacheIntermediates: false])
+#else
+nonisolated(unsafe) private let context = CIContext(options: [.cacheIntermediates: false])
+#endif
 
 /// Collection of methods for processing media (images, video, etc.).
 ///
@@ -198,8 +221,8 @@ public enum MediaProcessing {
         let targetHeight = min(extent.height, size.height)
 
         return CGRect(
-            x: (extent.maxX - targetWidth) / 2,
-            y: (extent.maxY - targetHeight) / 2,
+            x: extent.minX + (extent.width - targetWidth) / 2,
+            y: extent.minY + (extent.height - targetHeight) / 2,
             width: targetWidth, height: targetHeight
         )
     }
@@ -243,8 +266,8 @@ public enum MediaProcessing {
             size.width <= size.height ? (size.width, size.height) : (size.height, size.width)
 
         if newLong > floatLongestEdge {
-            newLong = floatLongestEdge
             newShort = floatLongestEdge * newShort / newLong
+            newLong = floatLongestEdge
         }
 
         return size.width <= size.height
@@ -280,9 +303,24 @@ public enum MediaProcessing {
         return image
     }
 
+    private static func loadDuration(_ asset: AVAsset) async throws -> CMTime {
+        do {
+            return try await asset.load(.duration)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            throw NSError(
+                domain: "MediaProcessing", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to load the asset's duration"])
+        }
+    }
+
     public static func asCIImageSequence(_ asset: AVAsset, samplesPerSecond: Int) async throws
         -> [CIImage]
     {
+        try Task.checkCancellation()
+
         // Use AVAssetImageGenerator to extract frames
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -290,11 +328,8 @@ public enum MediaProcessing {
         generator.requestedTimeToleranceAfter = .zero
 
         // Calculate the time values we want to sample
-        guard let duration = try? await asset.load(.duration) else {
-            throw NSError(
-                domain: "MediaProcessing", code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to load the asset's duration"])
-        }
+        let duration = try await loadDuration(asset)
+        try Task.checkCancellation()
 
         let durationInSeconds = duration.seconds
         let samplesPerSecond = Double(samplesPerSecond)
@@ -311,6 +346,7 @@ public enum MediaProcessing {
         // Collect the frames
         var ciImages: [CIImage] = []
         for await result in generator.images(for: sampledTimes) {
+            try Task.checkCancellation()
             switch result {
             case .success(requestedTime: _, let image, actualTime: _):
                 let ciImage = CIImage(
@@ -320,133 +356,309 @@ public enum MediaProcessing {
                 break
             }
         }
+        try Task.checkCancellation()
 
         return ciImages
     }
 
+    /// Loads duration and per-track decoded dimensions while retaining an
+    /// in-memory asset's resource-loader owner for the complete metadata probe.
+    public static func metadata(for video: MemoryBackedVideoAsset) async throws -> VideoMetadata {
+        try Task.checkCancellation()
+        return try await video.withAsset { asset in
+            try Task.checkCancellation()
+            let duration = try await asset.load(.duration)
+            try Task.checkCancellation()
+            let assetTracks = try await asset.loadTracks(withMediaType: .video)
+            try Task.checkCancellation()
+
+            var tracks: [VideoMetadata.Track] = []
+            tracks.reserveCapacity(assetTracks.count)
+            for track in assetTracks {
+                try Task.checkCancellation()
+                let formatDescriptions = try await track.load(.formatDescriptions)
+                try Task.checkCancellation()
+                let naturalSize = try? await track.load(.naturalSize)
+                try Task.checkCancellation()
+                let decodedFrameDimensions = formatDescriptions.map {
+                    let dimensions = CMVideoFormatDescriptionGetDimensions($0)
+                    return CGSize(
+                        width: CGFloat(dimensions.width), height: CGFloat(dimensions.height))
+                }
+                tracks.append(
+                    .init(
+                        decodedFrameDimensions: decodedFrameDimensions,
+                        naturalSize: naturalSize))
+            }
+
+            return VideoMetadata(duration: duration, tracks: tracks)
+        }
+    }
+
     private static func validateAsset(_ asset: AVAsset) async throws {
+        try Task.checkCancellation()
         let tracks = try await asset.loadTracks(withMediaType: .video)
+        try Task.checkCancellation()
 
         guard !tracks.isEmpty,
             let videoTrack = tracks.first
         else { throw VLMError.noVideoTrackFound }
 
         let isDecodable = try await videoTrack.load(.isDecodable)
+        try Task.checkCancellation()
 
         if !isDecodable {
             throw VLMError.videoNotDecodable
         }
     }
 
-    static public func asProcessedSequence(
-        _ video: UserInput.Video,
-        samplesPerSecond: Int,
-        frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
-    ) async throws -> ProcessedFrames {
-        return try await asProcessedSequence(
-            video,
-            targetFPS: { _ in Double(samplesPerSecond) },
-            maxFrames: Int.max,
-            frameProcessing: frameProcessing
-        )
+    private static func convertToArraysCheckingCancellation(_ images: [CIImage]) throws
+        -> [MLXArray]
+    {
+        var arrays: [MLXArray] = []
+        arrays.reserveCapacity(images.count)
+        for image in images {
+            try Task.checkCancellation()
+            arrays.append(image.asMLXArray())
+            try Task.checkCancellation()
+        }
+        return arrays
     }
 
-    static public func asProcessedSequence(
+    static internal func sampleTimes(
+        duration: CMTime,
+        processing: UserInput.VideoProcessing,
+        targetFPS: ((CMTime) -> Double)?,
+        maxFrames: Int,
+        totalAvailableFrames: Int? = nil
+    ) -> [CMTime] {
+        let timescale = duration.timescale
+        let requestedCount: Int
+
+        if let targetFrames = processing.targetFrames {
+            requestedCount = targetFrames
+        } else {
+            let fps: Double
+            if let targetFPS = processing.targetFramesPerSecond {
+                fps = targetFPS
+            } else if let targetFPSClosure = targetFPS {
+                fps = targetFPSClosure(duration)
+            } else {
+                fps = 1.0
+            }
+            requestedCount = Int(round(duration.seconds * fps))
+        }
+
+        var count = max(min(requestedCount, maxFrames), 1)
+        if let totalAvailableFrames {
+            count = min(count, totalAvailableFrames)
+        }
+
+        if count <= 1 {
+            return [CMTime(value: 0, timescale: timescale)]
+        }
+
+        let step = Double(duration.value) / Double(count - 1)
+        return (0 ..< count).map { i in
+            let tick = Int64(round(Double(i) * step))
+            return CMTime(value: tick, timescale: timescale)
+        }
+    }
+
+    /// Extract and process a sequence of video frames according to video processing configuration.
+    ///
+    /// - Parameters:
+    ///   - video: The video to extract frames from (`AVAsset`, memory-backed asset, `URL`, or decoded `VideoFrame`s).
+    ///   - processing: Video processing configuration (such as `targetFrames` or `targetFramesPerSecond`).
+    ///   - targetFPS: Optional closure computing target FPS given duration; used when `processing` has neither `targetFrames` nor `targetFramesPerSecond`.
+    ///   - maxFrames: Maximum frame count budget.
+    ///   - frameProcessing: Transformation applied to each individual video frame.
+    /// - Returns: `ProcessedFrames` containing extracted MLXArray frames, timestamps, and total duration.
+    public static func asProcessedSequence(
         _ video: UserInput.Video,
-        targetFPS: (CMTime) -> Double,
+        processing: UserInput.VideoProcessing = .init(),
+        targetFPS: ((CMTime) -> Double)? = nil,
         maxFrames: Int = Int.max,
         frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
     ) async throws -> ProcessedFrames {
+        try Task.checkCancellation()
 
-        switch video
-        {
+        switch video.source {
         case .avAsset(let asset):
             try await Self.validateAsset(asset)
             return try await _asProcessedSequence(
-                asset, maxFrames: maxFrames, targetFPS: targetFPS, frameProcessing: frameProcessing)
+                asset,
+                processing: processing,
+                targetFPS: targetFPS,
+                maxFrames: maxFrames,
+                frameProcessing: frameProcessing
+            )
+
+        case .memoryBacked(let owner):
+            return try await owner.withAsset { asset in
+                try Task.checkCancellation()
+                try await Self.validateAsset(asset)
+                try Task.checkCancellation()
+                return try await _asProcessedSequence(
+                    asset,
+                    processing: processing,
+                    targetFPS: targetFPS,
+                    maxFrames: maxFrames,
+                    frameProcessing: frameProcessing
+                )
+            }
 
         case .url(let url):
             let asset = AVAsset(url: url)
             try await Self.validateAsset(asset)
             return try await _asProcessedSequence(
-                asset, maxFrames: maxFrames, targetFPS: targetFPS, frameProcessing: frameProcessing)
+                asset,
+                processing: processing,
+                targetFPS: targetFPS,
+                maxFrames: maxFrames,
+                frameProcessing: frameProcessing
+            )
 
         case .frames(let videoFrames):
             return try await _asProcessedSequence(
-                videoFrames, targetFPS: targetFPS, frameProcessing: frameProcessing)
+                videoFrames,
+                processing: processing,
+                targetFPS: targetFPS,
+                maxFrames: maxFrames,
+                frameProcessing: frameProcessing
+            )
+        }
+    }
+
+    /// Extract and process a sequence of video frames according to `UserInput.Processing` options.
+    public static func asProcessedSequence(
+        _ video: UserInput.Video,
+        userProcessing: UserInput.Processing,
+        targetFPS: ((CMTime) -> Double)? = nil,
+        maxFrames: Int = Int.max,
+        frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
+    ) async throws -> ProcessedFrames {
+        try await asProcessedSequence(
+            video,
+            processing: userProcessing.video,
+            targetFPS: targetFPS,
+            maxFrames: maxFrames,
+            frameProcessing: frameProcessing
+        )
+    }
+
+    /// Extract and process a sequence of video frames using a dynamic target FPS function.
+    public static func asProcessedSequence(
+        _ video: UserInput.Video,
+        targetFPS: (CMTime) -> Double,
+        maxFrames: Int = Int.max,
+        frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
+    ) async throws -> ProcessedFrames {
+        try await withoutActuallyEscaping(targetFPS) { targetFPS in
+            try await asProcessedSequence(
+                video,
+                processing: .init(),
+                targetFPS: targetFPS,
+                maxFrames: maxFrames,
+                frameProcessing: frameProcessing
+            )
+        }
+    }
+
+    /// Extract and process a sequence of video frames at a constant sample rate.
+    public static func asProcessedSequence(
+        _ video: UserInput.Video,
+        samplesPerSecond: Int,
+        frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
+    ) async throws -> ProcessedFrames {
+        try await asProcessedSequence(
+            video,
+            processing: .init(targetFramesPerSecond: Double(samplesPerSecond)),
+            targetFPS: nil,
+            maxFrames: Int.max,
+            frameProcessing: frameProcessing
+        )
+    }
+
+    @available(
+        *, deprecated, message: "Use MediaProcessing.asProcessedSequence() with the Video directly"
+    )
+    public static func asProcessedSequence(
+        _ asset: AVAsset, maxFrames: Int, targetFPS: (CMTime) -> Double,
+        frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
+    ) async throws -> ProcessedFrames {
+        try await withoutActuallyEscaping(targetFPS) { targetFPS in
+            try await Self._asProcessedSequence(
+                asset,
+                processing: .init(),
+                targetFPS: targetFPS,
+                maxFrames: maxFrames,
+                frameProcessing: frameProcessing
+            )
         }
     }
 
     @available(
         *, deprecated, message: "Use MediaProcessing.asProcessedSequence() with the Video directly"
     )
-    static public func asProcessedSequence(
-        _ asset: AVAsset, maxFrames: Int, targetFPS: (CMTime) -> Double,
-        frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
-    ) async throws -> ProcessedFrames {
-        return try await Self._asProcessedSequence(
-            asset, maxFrames: maxFrames, targetFPS: targetFPS, frameProcessing: frameProcessing)
-    }
-
-    @available(
-        *, deprecated, message: "Use MediaProcessing.asProcessedSequence() with the Video directly"
-    )
-    static public func asProcessedSequence(
+    public static func asProcessedSequence(
         _ asset: AVAsset, samplesPerSecond: Int,
         frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
     ) async throws -> ProcessedFrames {
         return try await _asProcessedSequence(
-            asset, maxFrames: Int.max, targetFPS: { _ in Double(samplesPerSecond) },
-            frameProcessing: frameProcessing)
+            asset,
+            processing: .init(targetFramesPerSecond: Double(samplesPerSecond)),
+            targetFPS: nil,
+            maxFrames: Int.max,
+            frameProcessing: frameProcessing
+        )
     }
 
     static private func _asProcessedSequence(
-        _ asset: AVAsset, maxFrames: Int, targetFPS: (CMTime) -> Double,
+        _ asset: AVAsset,
+        processing: UserInput.VideoProcessing,
+        targetFPS: ((CMTime) -> Double)?,
+        maxFrames: Int,
         frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
     ) async throws -> ProcessedFrames {
+        try Task.checkCancellation()
         // Use AVAssetImageGenerator to extract frames
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
 
-        guard let duration = try? await asset.load(.duration) else {
-            throw NSError(
-                domain: "MediaProcessing", code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to load the asset's duration"])
-        }
-        let fps = targetFPS(duration)
-        // Note: the round was not present in `asCIImageSequence`, so we may now be passing 1 more frame to Qwen depending on video duration.
-        let estimatedFrames = Int(round(fps * duration.seconds))
-        let desiredFrames = min(estimatedFrames, maxFrames)
-        let finalFrameCount = max(desiredFrames, 1)
+        let duration = try await loadDuration(asset)
+        try Task.checkCancellation()
 
-        let sampledTimeValues = MLXArray.linspace(
-            0, duration.value, count: Int(finalFrameCount)
-        ).asArray(Int64.self)
-
-        // Construct a CMTime using the sampled CMTimeValue's and the asset's timescale
-        let timescale = duration.timescale
-        let sampledTimes = sampledTimeValues.map { CMTime(value: $0, timescale: timescale) }
+        let sampledTimes = sampleTimes(
+            duration: duration,
+            processing: processing,
+            targetFPS: targetFPS,
+            maxFrames: maxFrames
+        )
 
         // Collect the frames
         var ciImages: [CIImage] = []
         var timestamps: [CMTime] = []
 
         for await result in generator.images(for: sampledTimes) {
+            try Task.checkCancellation()
             switch result {
             case .success(requestedTime: _, let image, actualTime: let actual):
                 let ciImage = CIImage(
                     cgImage: image, options: [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
-                let frame = try frameProcessing(.init(frame: ciImage, timeStamp: actual))
-                ciImages.append(frame.frame)
+                let frame = try frameProcessing(.init(image: .ciImage(ciImage), timeStamp: actual))
+                try Task.checkCancellation()
+                ciImages.append(try frame.image.asCIImage())
                 timestamps.append(frame.timeStamp)
             case .failure(requestedTime: _, _):
                 break
             }
         }
+        try Task.checkCancellation()
 
-        let framesAsArrays = ciImages.map { $0.asMLXArray() }
+        let framesAsArrays = try convertToArraysCheckingCancellation(ciImages)
         return ProcessedFrames(
             frames: framesAsArrays,
             timestamps: timestamps,
@@ -456,11 +668,16 @@ public enum MediaProcessing {
 
     static private func _asProcessedSequence(
         _ videoFrames: [VideoFrame],
-        targetFPS: (CMTime) -> Double,
+        processing: UserInput.VideoProcessing,
+        targetFPS: ((CMTime) -> Double)?,
+        maxFrames: Int,
         frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
     ) async throws -> ProcessedFrames {
 
-        precondition(videoFrames.isEmpty == false)
+        try Task.checkCancellation()
+        guard !videoFrames.isEmpty else {
+            throw VLMError.processing("Video frame input must contain at least one frame.")
+        }
 
         let startTime = videoFrames.first?.timeStamp ?? .zero
         let endTime = videoFrames.last?.timeStamp ?? .zero
@@ -468,18 +685,14 @@ public enum MediaProcessing {
 
         let duration = timeRangeOfVideoFrames.duration
 
-        let fps = targetFPS(duration)
-        // Note: the round was not present in `asCIImageSequence`, so we may now be passing 1 more frame to Qwen depending on video duration.
-        let estimatedFrames = Int(round(fps * duration.seconds))
-        let desiredFrames = min(estimatedFrames, videoFrames.count)
-        let finalFrameCount = max(desiredFrames, 1)
-
-        let sampledTimeValues = MLXArray.linspace(
-            0, duration.value, count: Int(finalFrameCount)
-        ).asArray(Int64.self)
-
-        // Construct a CMTime using the sampled CMTimeValue's and the asset's timescale
-        let timescale = duration.timescale
+        let sampledTimes = sampleTimes(
+            duration: duration,
+            processing: processing,
+            targetFPS: targetFPS,
+            maxFrames: maxFrames,
+            totalAvailableFrames: videoFrames.count
+        )
+        try Task.checkCancellation()
 
         // Collect the frames
         var ciImages: [CIImage] = []
@@ -489,8 +702,10 @@ public enum MediaProcessing {
         // for rationalle for the follwing timing code
 
         var frameIndex = videoFrames.startIndex
-        for value in sampledTimeValues {
-            let targetTime = CMTime(value: value, timescale: timescale)
+        for sampledTime in sampledTimes {
+            try Task.checkCancellation()
+            // The sample times count from the first frame, not from time 0.
+            let targetTime = CMTimeAdd(startTime, sampledTime)
 
             // find the last frame <= the targetTime
             var targetIndex: Int?
@@ -506,13 +721,14 @@ public enum MediaProcessing {
             if let targetIndex {
                 let videoFrame = videoFrames[targetIndex]
                 let frame = try frameProcessing(
-                    .init(frame: videoFrame.frame, timeStamp: videoFrame.timeStamp))
-                ciImages.append(frame.frame)
+                    .init(image: videoFrame.image, timeStamp: videoFrame.timeStamp))
+                try Task.checkCancellation()
+                ciImages.append(try frame.image.asCIImage())
                 timestamps.append(frame.timeStamp)
             }
         }
 
-        let framesAsArrays = ciImages.map { $0.asMLXArray() }
+        let framesAsArrays = try convertToArraysCheckingCancellation(ciImages)
         return ProcessedFrames(
             frames: framesAsArrays,
             timestamps: timestamps,

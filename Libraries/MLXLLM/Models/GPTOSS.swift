@@ -49,7 +49,7 @@ public struct GPTOSSConfiguration: Codable, Sendable {
         case layerTypes = "layer_types"
     }
 
-    public init(from decoder: Decoder) throws {
+    public init(from decoder: Swift.Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.modelType = try container.decode(String.self, forKey: .modelType)
         self.hiddenLayers = try container.decode(Int.self, forKey: .hiddenLayers)
@@ -78,80 +78,37 @@ private func mlxTopK(_ a: MLXArray, k: Int, axis: Int = -1) -> (values: MLXArray
     return (topKValues, topKIndices)
 }
 
-private func swiglu(_ xLinear: MLXArray, _ xGlu: MLXArray, alpha: Float = 1.702, limit: Float = 7.0)
-    -> MLXArray
-{
-    var xLinear = xLinear
-    var xGlu = xGlu
-    xGlu = clip(xGlu, max: MLXArray(limit))
-    xLinear = clip(xLinear, min: MLXArray(-limit), max: MLXArray(limit))
+/// History serializer for GPT-OSS.
+///
+/// Relies entirely on structured `Chat.Message.tool` metadata. It never
+/// reconstructs tool calls by sniffing JSON out of `content` — that was both
+/// incorrect for Harmony (where content must not contain channel frames) and
+/// unsafe (any JSON-shaped assistant reply could be re-dispatched).
+///
+/// Harmony analysis is not serialized: the live tool continuation retains the
+/// exact generated tokens in the KV cache, while a later transcript rebuild
+/// keeps the response + tool-call structure without replaying private reasoning.
+package struct GPTOSSMessageGenerator: MessageGenerator {
+    package init() {}
 
-    let gluScaled = alpha * xGlu
-    let sig = sigmoid(gluScaled)
-
-    let outGlu = xGlu * sig
-    return outGlu * (xLinear + 1)
-}
-
-private let compiledSwiglu: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
-    shapeless: true
-) { xLinear, xGlu in
-    swiglu(xLinear, xGlu)
-}
-
-class SwiGLUSwitchGLU: Module {
-    @ModuleInfo(key: "gate_proj") var gateProj: SwitchLinear
-    @ModuleInfo(key: "up_proj") var upProj: SwitchLinear
-    @ModuleInfo(key: "down_proj") var downProj: SwitchLinear
-
-    let inputDims: Int
-    let hiddenDims: Int
-    let numExperts: Int
-
-    init(
-        inputDims: Int,
-        hiddenDims: Int,
-        numExperts: Int,
-        bias: Bool = false
-    ) {
-        self.inputDims = inputDims
-        self.hiddenDims = hiddenDims
-        self.numExperts = numExperts
-
-        _gateProj.wrappedValue = SwitchLinear(
-            inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
-        _upProj.wrappedValue = SwitchLinear(
-            inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
-        _downProj.wrappedValue = SwitchLinear(
-            inputDims: hiddenDims, outputDims: inputDims, numExperts: numExperts, bias: bias)
-
-        super.init()
+    package func generate(messages: [Chat.Message]) -> [Message] {
+        messages.map { generate(message: $0) }
     }
 
-    func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
-        var x = MLX.expandedDimensions(x, axes: [-2, -3])
+    package func generate(message: Chat.Message) -> Message {
+        var dictionary: Message = [
+            "role": message.role.rawValue,
+            "content": message.content,
+        ]
+        addToolMetadata(to: &dictionary, for: message)
 
-        let doSort = indices.size >= 64
-
-        var idx = indices
-        var inverseOrder = MLXArray()
-
-        if doSort {
-            (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
+        // GPT-OSS template reads tool_calls[0] only. The Harmony router emits
+        // at most one call per turn, so this is a defensive clamp for history
+        // assembled by other paths.
+        if let calls = dictionary["tool_calls"] as? [[String: any Sendable]], calls.count > 1 {
+            dictionary["tool_calls"] = [calls[0]]
         }
-
-        let xUp = upProj(x, idx, sortedIndices: doSort)
-        let xGate = gateProj(x, idx, sortedIndices: doSort)
-        x = downProj(
-            compiledSwiglu(xUp, xGate),
-            idx,
-            sortedIndices: doSort)
-
-        if doSort {
-            x = scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape)
-        }
-
-        return x.squeezed(axis: -2)
+        return dictionary
     }
 }
 
@@ -178,6 +135,7 @@ class AttentionBlock: Module {
         self.numKeyValueGroups = config.attentionHeads / config.kvHeads
 
         _sinks.wrappedValue = zeros([config.attentionHeads])
+
         _qProj.wrappedValue = Linear(
             config.hiddenSize, config.attentionHeads * config.headDim, bias: true)
         _kProj.wrappedValue = Linear(config.hiddenSize, config.kvHeads * config.headDim, bias: true)
@@ -205,6 +163,23 @@ class AttentionBlock: Module {
         }
     }
 
+    /// Whether the learned per-head sinks parameter is active (non-zero).
+    /// The probe is a host readback (`.item()`), so it runs at most once per
+    /// block: `prepareSinksActivation()` primes the cached Bool at model
+    /// load / CBv2 engine build so the decode hot path never host-syncs.
+    func sinksActiveResolved() -> Bool {
+        if let cached = cachedSinksActive { return cached }
+        let active = (sinks * sinks).max().item(Float.self) > 0
+        cachedSinksActive = active
+        return active
+    }
+
+    /// Prime `cachedSinksActive` eagerly (off the step path). Called by
+    /// `GPTOSSModel.newCacheV2` after weights are loaded.
+    func prepareSinksActivation() {
+        _ = sinksActiveResolved()
+    }
+
     public func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
@@ -213,22 +188,58 @@ class AttentionBlock: Module {
         let (B, L) = (x.dim(0), x.dim(1))
         let D = headDim
 
-        var q = qProj(x).reshaped(B, L, -1, D).swappedAxes(1, 2)
-        var k = kProj(x).reshaped(B, L, -1, D).swappedAxes(1, 2)
-        var v = vProj(x).reshaped(B, L, -1, D).swappedAxes(1, 2)
-        let sinksActive =
-            cachedSinksActive
-            ?? {
-                let active = (sinks * sinks).max().item(Float.self) > 0
-                cachedSinksActive = active
-                return active
-            }()
+        let independent = cache is any GPTOSSPerRowAttentionCache
+        func project(_ layer: Linear) -> MLXArray {
+            independent ? GPTOSSBatchDecodeProjection.linear(layer, x) : layer(x)
+        }
+        var q = project(qProj).reshaped(B, L, -1, D).swappedAxes(1, 2)
+        var k = project(kProj).reshaped(B, L, -1, D).swappedAxes(1, 2)
+        var v = project(vProj).reshaped(B, L, -1, D).swappedAxes(1, 2)
 
-        // Quantized cache path
+        // Cluster stages can batch projections while retaining each request's
+        // ordinary full/sliding attention order. This model-owned hook avoids
+        // pretending a physical rotating cache has CBv2's chronological views.
+        if let perRow = cache as? any GPTOSSPerRowAttentionCache {
+            let offsets = perRow.scalarPositionOffsets
+            precondition(
+                offsets.count == B && offsets.allSatisfy { $0 >= 0 && $0 < Int(Int32.max) })
+            q = concatenated((0 ..< B).map { rope(q[$0 ..< $0 + 1], offset: offsets[$0]) }, axis: 0)
+            k = concatenated((0 ..< B).map { rope(k[$0 ..< $0 + 1], offset: offsets[$0]) }, axis: 0)
+            let attended = perRow.updateAndAttend(
+                queries: q, keys: k, values: v,
+                scale: smScale, sinks: sinksActiveResolved() ? sinks : nil)
+            return GPTOSSBatchDecodeProjection.linear(
+                oProj, attended.swappedAxes(1, 2).reshaped(B, L, -1))
+        }
+
+        // ContinuousBatchingV2: the layer cache owns the KV update and the
+        // attention computation (per-row storage, no masks, no padding).
+        // Sinks are passed straight through — the contract guarantees
+        // denominator-only handling, and `sinksActiveResolved()` reads the
+        // Bool cached at load (`prepareSinksActivation`), so this path never
+        // performs the `.item()` sinks probe on the step loop.
+        if let layerCacheV2 = cache as? (any CBv2AttendingLayerCache) {
+            // Snapshot per-row absolute RoPE offsets BEFORE updateAndAttend
+            // advances the rows (`+ 0` = graph-safe copy; invariant 1).
+            let offsets = layerCacheV2.positionOffsets + 0
+            q = rope(q, offset: offsets)
+            k = rope(k, offset: offsets)
+            let vHat = layerCacheV2.updateAndAttend(
+                queries: q, keys: k, values: v,
+                scale: smScale,
+                sinks: sinksActiveResolved() ? sinks : nil)
+            return oProj(vHat.swappedAxes(1, 2).reshaped(B, L, -1))
+        }
+
+        let sinksActive = sinksActiveResolved()
+
+        // Quantized cache path (taken when the cache conforms to
+        // QuantizedKVCacheProtocol, i.e. the native quantized-attention kernel).
+        // Attention sinks are threaded through so the kernel folds them into the
+        // softmax denominator and stays correct for sink models — no fatalError.
+        // (Note: GPT-OSS defaults to the dequant cache for decode speed; this
+        // path is used only when the kernel cache is selected.)
         if let qcache = cache as? QuantizedKVCacheProtocol {
-            if sinksActive {
-                fatalError("Quantized attention does not support non-zero sinks.")
-            }
             q = applyRotaryPosition(rope, to: q, cache: cache)
             k = applyRotaryPosition(rope, to: k, cache: cache)
 
@@ -241,7 +252,8 @@ class AttentionBlock: Module {
                 mask: mask,
                 groupSize: qcache.groupSize,
                 bits: qcache.bits,
-                mode: qcache.mode
+                mode: qcache.mode,
+                sinks: sinksActive ? sinks : nil
             )
 
             return oProj(vHat.swappedAxes(1, 2).reshaped(B, L, -1))
@@ -319,14 +331,22 @@ class GPTOSSTransformerBlock: Module {
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache? = nil
     ) -> MLXArray {
+        let independent = cache is any GPTOSSPerRowAttentionCache
         var residual = x
-        var x = inputLayerNorm(x)
+        var x =
+            independent
+            ? GPTOSSBatchDecodeProjection.rows(x, inputLayerNorm.callAsFunction) : inputLayerNorm(x)
         x = selfAttn(x, mask: mask, cache: cache)
         x = residual + x
 
         residual = x
-        x = postAttentionLayerNorm(x)
-        x = mlp(x)
+        x =
+            independent
+            ? GPTOSSBatchDecodeProjection.rows(x, postAttentionLayerNorm.callAsFunction)
+            : postAttentionLayerNorm(x)
+        // Keep router top-k, MXFP4 expert dispatch and weighted reduction on
+        // the complete singleton graph; no cross-request routing rectangle.
+        x = independent ? GPTOSSBatchDecodeProjection.rows(x, mlp.callAsFunction) : mlp(x)
         x = residual + x
         return x
     }
@@ -365,8 +385,14 @@ public class GPTOSSModelInner: Module {
         _ inputs: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
         cache: [KVCache]? = nil,
-        inputEmbeddings: MLXArray? = nil
+        inputEmbeddings: MLXArray? = nil,
+        lastLayerLastQuery: Bool = false
     ) -> MLXArray {
+        let shapeCall =
+            CBv2ForwardShapeObservation.isActive
+            ? CBv2ForwardShapeObservation.beginTarget(
+                liveBatchRows: inputs.dim(0), sequenceWidth: inputs.dim(1)) : nil
+        defer { shapeCall?.end() }
         var x: MLXArray
         if let inputEmbeddings {
             x = inputEmbeddings
@@ -382,7 +408,14 @@ public class GPTOSSModelInner: Module {
 
         for (i, layer) in layers.enumerated() {
             let maskMode: MLXFast.ScaledDotProductAttentionMaskMode
-            if let mask {
+            if cache[i] is any GPTOSSPerRowAttentionCache
+                || (cache[i] as? (any CBv2AttendingLayerCache)) != nil
+            {
+                // ContinuousBatchingV2: attention and any masking are owned
+                // by the layer cache object — the model never builds masks
+                // (no left padding / shared frontier exists by construction).
+                maskMode = .none
+            } else if let mask {
                 maskMode = mask
             } else if layerTypes[i] == "full_attention" {
                 if fullMask == nil {
@@ -404,12 +437,33 @@ public class GPTOSSModelInner: Module {
                 maskMode = slidingMask!
             }
 
-            x = layer(x, mask: maskMode, cache: cache[i])
+            if lastLayerLastQuery,
+                gptossLastQueryPrefillEligible(
+                    sequenceLength: seqLen,
+                    isFinalFullLayer: i == layers.count - 1 && layerTypes[i] == "full_attention",
+                    cache: cache[i]),
+                let lastQueryCache = cache[i] as? any CBv2LastQueryPrefillLayerCache
+            {
+                x = layer.prefillLastQuery(x, cache: lastQueryCache)
+            } else {
+                x = layer(x, mask: maskMode, cache: cache[i])
+            }
         }
 
-        x = norm(x)
+        x =
+            cache.contains { $0 is any GPTOSSPerRowAttentionCache }
+            ? GPTOSSBatchDecodeProjection.rows(x, norm.callAsFunction) : norm(x)
 
         return x
+    }
+
+    /// Prime every attention block's sinks-activation flag (one `.item()`
+    /// probe per layer, off the step path). Called at CBv2 engine build so
+    /// the decode hot loop never host-syncs on the sinks probe.
+    func prepareSinksActivation() {
+        for layer in layers {
+            layer.selfAttn.prepareSinksActivation()
+        }
     }
 }
 
@@ -445,6 +499,14 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
     public let kvHeads: [Int]
     public let model: GPTOSSModelInner
     private let configuration: GPTOSSConfiguration
+    public var checkpointPerLayerQuantization: BaseConfiguration.PerLayerQuantization?
+    var savedFusedExpertPaths = Set<String>()
+    static let fusedGateUpEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_GPTOSS_FUSED_GATE_UP"] != "0"
+    private var useFusedGateUp: Bool {
+        Self.fusedGateUpEnabled && configuration.hiddenSize == 2880
+            && configuration.intermediateSize == 2880 && configuration.localExperts == 32
+    }
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
     public init(_ config: GPTOSSConfiguration) {
@@ -464,8 +526,10 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var weights = weights
 
-        if weights.keys.contains(where: { $0.contains("gate_proj.weight") }) {
-            return weights
+        if weights.keys.contains(where: {
+            $0.contains("gate_proj.weight") || $0.contains(".experts.gate_up_proj.weight")
+        }) {
+            return fuseGateUpWeights(weights, enabled: useFusedGateUp)
         }
 
         if weights.keys.contains(where: { $0.contains("gate_up_proj_scales") }) {
@@ -516,23 +580,20 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
             }
         }
 
-        return finalWeights
+        return fuseGateUpWeights(finalWeights, enabled: useFusedGateUp)
     }
 
-    public func newCache(parameters: GenerateParameters?) -> [any KVCache] {
-        var caches: [KVCache] = []
+    public func messageGenerator(tokenizer: any Tokenizer) -> any MessageGenerator {
+        GPTOSSMessageGenerator()
+    }
 
-        for lt in model.layerTypes {
-            if lt == "full_attention" {
-                caches.append(StandardKVCache())
-            } else {
-                caches.append(
-                    RotatingKVCache(maxSize: configuration.slidingWindow, keep: 0)
-                )
-            }
+    public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
+        try model.layerTypes.map { layerType in
+            try makeHybridAttentionKVCache(
+                parameters: parameters,
+                slidingWindow: configuration.slidingWindow,
+                usesSlidingWindow: layerType != "full_attention")
         }
-
-        return caches
     }
 }
 
@@ -540,4 +601,84 @@ extension GPTOSSModel: LoRAModel {
     public var loraLayers: [Module] {
         model.layers
     }
+}
+
+// MARK: - ContinuousBatchingV2
+
+extension GPTOSSConfiguration {
+    /// Per-layer attention structure for the CBv2 engine, derived purely
+    /// from this configuration (invariant 11: model structure is data).
+    /// Every layer carries learned attention sinks (`hasSinks == true`);
+    /// backends that cannot honor sinks must refuse at engine build.
+    public var cbv2LayerKinds: [CBv2LayerKind] {
+        CBv2LayerKindDerivation.gptossLayerKinds(
+            layerTypes: layerTypes,
+            numHiddenLayers: hiddenLayers,
+            slidingWindow: slidingWindow,
+            headDim: headDim,
+            numAttentionHeads: attentionHeads,
+            numKeyValueHeads: kvHeads
+        )
+    }
+}
+
+extension GPTOSSModel {
+    /// Per-layer CBv2 attention structure for this model. Derived from the
+    /// loaded trunk's resolved `layerTypes` so it is congruent with the
+    /// actual layers even when the config omits `layer_types`.
+    public var cbv2LayerKinds: [CBv2LayerKind] {
+        CBv2LayerKindDerivation.gptossLayerKinds(
+            layerTypes: model.layerTypes,
+            numHiddenLayers: configuration.hiddenLayers,
+            slidingWindow: configuration.slidingWindow,
+            headDim: configuration.headDim,
+            numAttentionHeads: configuration.attentionHeads,
+            numKeyValueHeads: configuration.kvHeads
+        )
+    }
+
+    /// Build the per-layer CBv2 attending caches for this model.
+    ///
+    /// Also primes each attention block's sinks-activation Bool (one
+    /// `.item()` probe per layer, HERE at load time) so the CBv2 step loop
+    /// never performs a host readback for the sinks decision. Call this
+    /// after weights are loaded.
+    ///
+    /// The concrete layer-cache classes are owned by the CBv2 core runtime;
+    /// `makeLayerCache` is the injection point (typically wrapping a
+    /// `CBv2KVBackend`). This model file codes purely against the contract.
+    public func newCacheV2(
+        makeLayerCache: (_ layerIndex: Int, _ kind: CBv2LayerKind) throws ->
+            any CBv2AttendingLayerCache
+    ) rethrows -> [any CBv2AttendingLayerCache] {
+        model.prepareSinksActivation()
+        return try cbv2LayerKinds.enumerated().map { index, kind in
+            try makeLayerCache(index, kind)
+        }
+    }
+}
+
+extension GPTOSSModel: CBv2HistoricalAttentionCheckpointProviding {
+    public var cbv2SupportsHistoricalAttentionCheckpoint: Bool { true }
+}
+
+// MARK: - Chat conventions
+
+extension GPTOSSModel {
+    /// Selects the Harmony streaming path in the generation token loop.
+    ///
+    /// `.gptOSS` is not "another tool-call JSON dialect" — it means the full
+    /// Harmony framing protocol (channels, recipients, terminators). The
+    /// `ToolCallFormat` enum is the existing selection knob on
+    /// `ChatConventionsProviding`; the implementation lives in
+    /// `HarmonyFrameParser` / `HarmonyOutputRouter`.
+    ///
+    /// Developer-provided `functions.*` calls are supported. Harmony's
+    /// built-in `browser.*` and `python` tools are intentionally not exposed
+    /// or dispatched by this model integration.
+    public var toolCallFormat: ToolCallFormat? { .gptOSS }
+
+    /// Harmony reasoning is channel-framed, not delimiter-scanned. Leave nil
+    /// so the `<think>` emitter is not applied to GPT-OSS.
+    public var reasoningConfig: ReasoningConfig? { nil }
 }

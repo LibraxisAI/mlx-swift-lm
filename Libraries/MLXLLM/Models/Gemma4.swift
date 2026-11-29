@@ -19,14 +19,25 @@ public struct Gemma4Configuration: Codable, Sendable {
     var textConfig: Gemma4TextConfiguration
     var vocabSize: Int = 262144
 
+    /// The text tower's configuration with the root's vocabulary size and
+    /// quantization merged in, as `Gemma4Model` builds it.
+    public var textConfiguration: Gemma4TextConfiguration { textConfig }
+
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
         case textConfig = "text_config"
         case vocabSize = "vocab_size"
     }
 
+    enum QuantizationCodingKeys: String, CodingKey {
+        case quantization
+        case quantizationConfig = "quantization_config"
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let quantizationContainer = try decoder.container(keyedBy: QuantizationCodingKeys.self)
+        let rootPerLayerQuantization = (try? BaseConfiguration(from: decoder))?.perLayerQuantization
         self.modelType = try container.decodeIfPresent(String.self, forKey: .modelType) ?? "gemma4"
         self.vocabSize = try container.decodeIfPresent(Int.self, forKey: .vocabSize) ?? 262144
 
@@ -40,6 +51,19 @@ public struct Gemma4Configuration: Codable, Sendable {
         } else {
             self.textConfig = try Gemma4TextConfiguration(from: decoder)
         }
+
+        let quantization =
+            try quantizationContainer.decodeIfPresent(
+                Gemma4WeightQuantizationMetadata.self, forKey: .quantization)
+            ?? quantizationContainer.decodeIfPresent(
+                Gemma4WeightQuantizationMetadata.self, forKey: .quantizationConfig)
+        if let rootPerLayerQuantization {
+            self.textConfig.mergeQuantization(rootPerLayerQuantization)
+        } else if let quantization {
+            self.textConfig.quantizationBits = quantization.bits
+            self.textConfig.quantizationGroupSize = quantization.groupSize
+            self.textConfig.quantizationMode = quantization.mode ?? .affine
+        }
     }
 }
 
@@ -49,7 +73,16 @@ public class Gemma4Model: Module, LLMModel, KVCacheDimensionProvider {
     public var vocabularySize: Int { languageModel.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
 
-    @ModuleInfo(key: "language_model") fileprivate var languageModel: Gemma4TextModel
+    /// The text model, exposed at `@_spi(GemmaEncoder)` scope.
+    ///
+    /// This is the type the model factory actually produces for `gemma4_unified`, so an
+    /// encoder-style client tap cannot reach `Gemma4TextModel` without it — exposing only
+    /// the inner types is not sufficient for a real load path.
+    @ModuleInfo(key: "language_model") @_spi(GemmaEncoder) public var languageModel: Gemma4TextModel
+
+    /// Public accessor for the inner text model (needed by MTP speculative
+    /// decoding which calls `Gemma4TextModel.forwardForMTP` directly).
+    public var textModel: Gemma4TextModel { languageModel }
 
     public init(_ config: Gemma4Configuration) {
         self._languageModel.wrappedValue = Gemma4TextModel(config.textConfig)
@@ -68,10 +101,13 @@ public class Gemma4Model: Module, LLMModel, KVCacheDimensionProvider {
             let startsWithModel = k.hasPrefix("model.")
             k = k.replacingOccurrences(of: "model.", with: "", options: .anchored)
 
-            // Skip vision/audio weights
+            // Skip vision/audio weights. `vision_embedder` is the gemma4_unified
+            // (12B) encoder-free vision module; without it, loading a multimodal
+            // gemma4_unified checkpoint (e.g. mlx-community/gemma-4-12B-it-4bit)
+            // through the text path fails with `Unhandled keys ["vision_embedder"]`.
             if k.hasPrefix("vision_tower") || k.hasPrefix("multi_modal_projector")
                 || k.hasPrefix("audio_tower") || k.hasPrefix("embed_audio")
-                || k.hasPrefix("embed_vision")
+                || k.hasPrefix("embed_vision") || k.hasPrefix("vision_embedder")
             {
                 continue
             }
@@ -104,4 +140,16 @@ extension Gemma4Model: LoRAModel {
     public var loraLayers: [Module] {
         languageModel.loraLayers
     }
+}
+
+extension Gemma4Model: CBv2HistoricalAttentionCheckpointProviding {
+    public var cbv2SupportsHistoricalAttentionCheckpoint: Bool {
+        textModel.cbv2SupportsHistoricalAttentionCheckpoint
+    }
+}
+
+// MARK: - Chat conventions
+
+extension Gemma4Model {
+    public var toolCallFormat: ToolCallFormat? { .gemma4 }
 }
