@@ -57,6 +57,9 @@ struct Qwen4ExpInlineMTPMetadata: Sendable {
     let prefix: String
     let blockSize: Int
     let quantization: BaseConfiguration.PerLayerQuantization?
+    let sidecar: QwenMTPSidecar?
+
+    var sidecarFile: String? { sidecar?.file }
 
     func resolvedQuantization(
         for path: String
@@ -297,12 +300,24 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         try validate(metadata.textConfiguration, against: target.configuration)
 
         var indexed: [String: MLXArray]
-        if metadata.prefix.isEmpty {
+        if let sidecar = metadata.sidecar {
+            indexed = try QwenMTPSidecar.loadWeights(
+                from: modelDirectory, sidecar: sidecar,
+                invalid: { Qwen4ExpInlineMTPError.invalidWeightIndex($0) },
+                duplicate: { Qwen4ExpInlineMTPError.duplicateWeight($0) },
+                missing: { Qwen4ExpInlineMTPError.missingWeights })
+        } else if metadata.prefix.isEmpty {
             indexed = try loadStandaloneWeights(from: modelDirectory)
         } else {
             indexed = try loadIndexedWeights(
                 from: modelDirectory, prefix: metadata.prefix)
         }
+        let sidecarScaledPaths = Set(indexed.keys.compactMap { key -> String? in
+            guard key.hasSuffix(".scales") else { return nil }
+            return String(key.dropLast(".scales".count))
+        })
+        let sourceQuantization = try resolvedQuantization(
+            metadata: metadata, weights: indexed, scaledPaths: sidecarScaledPaths)
         let assistant = try Qwen4ExpInlineMTPAssistant(
             configuration: metadata.textConfiguration,
             blockSize: metadata.blockSize,
@@ -315,7 +330,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         if metadata.textConfiguration.numExperts > 0 {
             indexed = qwen35FuseSwitchMLPGateUp(
                 weights: indexed,
-                perLayerQuantization: metadata.quantization,
+                perLayerQuantization: sourceQuantization,
                 setFused: { qwen35SetSwitchGLUGateUpFused($1, at: $0, in: assistant.mtp) })
         }
 
@@ -323,14 +338,15 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             guard key.hasSuffix(".scales") else { return nil }
             return String(key.dropLast(".scales".count))
         })
-        for path in scaledPaths
-        where metadata.resolvedQuantization(for: path) == nil {
+        let quantization = try resolvedQuantization(
+            metadata: metadata, weights: indexed, scaledPaths: scaledPaths)
+        for path in scaledPaths where quantization?.quantization(layer: path) == nil {
             throw Qwen4ExpInlineMTPError.missingQuantization(path)
         }
         if !scaledPaths.isEmpty {
             quantize(model: assistant.mtp) { path, _ in
                 guard scaledPaths.contains(path) else { return nil }
-                return metadata.resolvedQuantization(for: path)?.asTuple
+                return quantization?.quantization(layer: path)?.asTuple
             }
         }
 
@@ -427,6 +443,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         let prefix: String
         let blockSize: Int
         let rawQuantization: [String: Any]?
+        let sidecarMetadata: QwenMTPSidecar?
         if let inline = root["mtplx_mtp"] as? [String: Any],
             inline["included"] as? Bool == true
         {
@@ -442,11 +459,21 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                     "mtplx_mtp_quantization is required")
             }
             rawQuantization = quantization
+            sidecarMetadata = nil
+        } else if let sidecar = try QwenMTPSidecar.contract(
+            root: root, invalid: { Qwen4ExpInlineMTPError.invalidConfiguration($0) })
+        {
+            sidecarMetadata = sidecar
+            prefix = "mtp."
+            blockSize = (root["block_size"] as? NSNumber)?.intValue ?? 3
+            rawQuantization = try QwenMTPSidecar.explicitQuantization(
+                in: root, invalid: { Qwen4ExpInlineMTPError.invalidConfiguration($0) })
         } else if let inTree = try huggingFaceInTreeMTP(root: root, directory: directory)
         {
             prefix = inTree.prefix
             blockSize = inTree.blockSize
             rawQuantization = inTree.quantization
+            sidecarMetadata = nil
         } else {
             throw Qwen4ExpInlineMTPError.invalidConfiguration(
                 "Fusion in-tree mtp.* tensors or mtplx_mtp.included=true is required")
@@ -475,7 +502,20 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             textConfiguration: configuration,
             prefix: prefix,
             blockSize: blockSize,
-            quantization: quantization)
+            quantization: quantization,
+            sidecar: sidecarMetadata)
+    }
+
+    private static func resolvedQuantization(
+        metadata: Qwen4ExpInlineMTPMetadata,
+        weights: [String: MLXArray],
+        scaledPaths: Set<String>
+    ) throws -> BaseConfiguration.PerLayerQuantization? {
+        return try QwenMTPSidecar.inferredQuantization(
+            sidecar: metadata.sidecar,
+            explicit: metadata.quantization, weights: weights, scaledPaths: scaledPaths,
+            invalid: { Qwen4ExpInlineMTPError.invalidConfiguration($0) },
+            missing: { Qwen4ExpInlineMTPError.missingQuantization($0) })
     }
 
     private static func huggingFaceInTreeMTP(

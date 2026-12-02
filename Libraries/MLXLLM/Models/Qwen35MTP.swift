@@ -18,6 +18,104 @@ import MLXNN
 /// patches/mlx_lm_mtp/__init__.py.
 public nonisolated(unsafe) var _qwen35MTPEnabled: Bool = false
 
+struct QwenMTPSidecar: Sendable {
+    let file: String
+    let groupSize: Int
+
+    static func contract(
+        root: [String: Any], invalid: (String) -> Error
+    ) throws -> QwenMTPSidecar? {
+        if let inline = root["mtplx_mtp"] as? [String: Any], inline["included"] != nil {
+            return nil
+        }
+        guard let extra = root["mlx_lm_extra_tensors"] as? [String: Any],
+            let rawFile = extra["mtp_file"]
+        else { return nil }
+        guard let file = rawFile as? String, file.count > ".safetensors".count,
+            file.rangeOfCharacter(from: .controlCharacters) == nil,
+            !file.contains(".."), !file.contains("/"), !file.contains("\\"),
+            file == URL(fileURLWithPath: file).lastPathComponent,
+            file.hasSuffix(".safetensors")
+        else { throw invalid("mtp_file must be a bare .safetensors filename") }
+        guard let contract = root["mtplx_mtp_contract"] as? [String: Any],
+            contract["base_hidden_variant"] as? String == "post_norm",
+            contract["concat_order"] as? String == "embedding_hidden",
+            contract["hidden_variant"] as? String == "post_norm",
+            contract["mtp_position_mode"] as? String == "local",
+            (contract["mtp_quant_mode"] as? String) == "affine"
+        else { throw invalid("unsupported mtplx_mtp_contract") }
+        let groupSize: Int
+        if let value = contract["mtp_quant_group_size"] {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                let size = value as? Int, size > 0
+            else { throw invalid("mtp_quant_group_size must be a positive integer") }
+            groupSize = size
+        } else {
+            groupSize = 64
+        }
+        return .init(file: file, groupSize: groupSize)
+    }
+
+    static func loadWeights(
+        from directory: URL, sidecar: QwenMTPSidecar, invalid: (String) -> Error,
+        duplicate: (String) -> Error, missing: () -> Error
+    ) throws -> [String: MLXArray] {
+        let (shard, _) = try loadArraysAndMetadata(url: directory.appendingPathComponent(sidecar.file))
+        return try normalized(shard, invalid: invalid, duplicate: duplicate, missing: missing)
+    }
+
+    static func normalized(
+        _ weights: [String: MLXArray], invalid: (String) -> Error,
+        duplicate: (String) -> Error, missing: () -> Error
+    ) throws -> [String: MLXArray] {
+        var result: [String: MLXArray] = [:]
+        for (key, value) in weights {
+            let destination = key.hasPrefix("mtp.") ? String(key.dropFirst(4)) : key
+            guard !destination.isEmpty else { throw invalid("empty MTP tensor key") }
+            guard result.updateValue(value, forKey: destination) == nil else { throw duplicate(destination) }
+        }
+        guard !result.isEmpty else { throw missing() }
+        return result
+    }
+
+    static func explicitQuantization(
+        in root: [String: Any], invalid: (String) -> Error
+    ) throws -> [String: Any]? {
+        guard let raw = root["mtplx_mtp_quantization"] else { return nil }
+        guard let object = raw as? [String: Any], !object.isEmpty else {
+            throw invalid("mtplx_mtp_quantization must be a nonempty object")
+        }
+        return object
+    }
+
+    static func inferredQuantization(
+        sidecar: QwenMTPSidecar?, explicit: BaseConfiguration.PerLayerQuantization?,
+        weights: [String: MLXArray], scaledPaths: Set<String>, invalid: (String) -> Error,
+        missing: (String) -> Error
+    ) throws -> BaseConfiguration.PerLayerQuantization? {
+        guard explicit == nil, let sidecar else { return explicit }
+        var perLayer = [String: BaseConfiguration.QuantizationOption]()
+        for path in scaledPaths {
+            guard let weight = weights["\(path).weight"], let scales = weights["\(path).scales"],
+                let biases = weights["\(path).biases"], weight.ndim > 0, scales.ndim > 0,
+                biases.shape == scales.shape
+            else { throw missing(path) }
+            let (denominator, denominatorOverflow) = scales.dim(-1).multipliedReportingOverflow(
+                by: sidecar.groupSize)
+            let (numerator, numeratorOverflow) = weight.dim(-1).multipliedReportingOverflow(by: 32)
+            guard !denominatorOverflow, !numeratorOverflow, denominator > 0,
+                numerator % denominator == 0, [4, 6, 8].contains(numerator / denominator),
+                weight.dtype == .uint32, weight.ndim == 2 || weight.ndim == 3,
+                scales.ndim == weight.ndim, scales.shape.dropLast() == weight.shape.dropLast(),
+                scales.dtype == biases.dtype, scales.dtype.isFloatingPoint
+            else { throw invalid("cannot infer affine bits for \(path)") }
+            perLayer[path] = .quantize(.init(
+                groupSize: sidecar.groupSize, bits: numerator / denominator, mode: .affine))
+        }
+        return .init(perLayerQuantization: perLayer)
+    }
+}
+
 /// Fail-loud errors for the production-safe inline Qwen MTP loader.
 ///
 /// Unlike the legacy process-global attachment flag above, this loader builds
@@ -59,6 +157,9 @@ struct Qwen35InlineMTPMetadata: Sendable {
     let prefix: String
     let blockSize: Int
     let quantization: BaseConfiguration.PerLayerQuantization?
+    let sidecar: QwenMTPSidecar?
+
+    var sidecarFile: String? { sidecar?.file }
 
     func resolvedQuantization(
         for path: String
@@ -451,7 +552,13 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
         try validate(metadata.textConfiguration, against: target.configuration)
 
         let indexed: [String: MLXArray]
-        if metadata.prefix.isEmpty {
+        if let sidecar = metadata.sidecar {
+            indexed = try QwenMTPSidecar.loadWeights(
+                from: modelDirectory, sidecar: sidecar,
+                invalid: { Qwen35InlineMTPError.invalidWeightIndex($0) },
+                duplicate: { Qwen35InlineMTPError.duplicateWeight($0) },
+                missing: { Qwen35InlineMTPError.missingWeights })
+        } else if metadata.prefix.isEmpty {
             indexed = try loadStandaloneWeights(from: modelDirectory)
         } else {
             indexed = try loadIndexedWeights(
@@ -486,8 +593,14 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
         let metadata = try loadMetadata(configurationData: configurationData)
         try validate(metadata.textConfiguration, against: target.configuration)
         guard !indexedWeights.isEmpty else { throw Qwen35InlineMTPError.missingWeights }
+        let indexed = metadata.sidecarFile == nil
+            ? indexedWeights
+            : try QwenMTPSidecar.normalized(
+                indexedWeights, invalid: { Qwen35InlineMTPError.invalidWeightIndex($0) },
+                duplicate: { Qwen35InlineMTPError.duplicateWeight($0) },
+                missing: { Qwen35InlineMTPError.missingWeights })
         return try construct(
-            metadata: metadata, indexed: indexedWeights, target: target,
+            metadata: metadata, indexed: indexed, target: target,
             verificationMode: verificationMode, allowsShortlist: allowsShortlist,
             retainDuringLoad: retainDuringLoad)
     }
@@ -514,14 +627,15 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
                 guard key.hasSuffix(".scales") else { return nil }
                 return String(key.dropLast(".scales".count))
             })
-        for path in scaledPaths
-        where metadata.resolvedQuantization(for: path) == nil {
+        let quantization = try resolvedQuantization(
+            metadata: metadata, weights: indexed, scaledPaths: scaledPaths)
+        for path in scaledPaths where quantization?.quantization(layer: path) == nil {
             throw Qwen35InlineMTPError.missingQuantization(path)
         }
         if !scaledPaths.isEmpty {
             quantize(model: assistant.mtp) { path, _ in
                 guard scaledPaths.contains(path) else { return nil }
-                return metadata.resolvedQuantization(for: path)?.asTuple
+                return quantization?.quantization(layer: path)?.asTuple
             }
         }
 
@@ -676,6 +790,7 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
         let prefix: String
         let blockSize: Int
         let rawQuantization: [String: Any]?
+        let sidecarMetadata: QwenMTPSidecar?
         if let inline = root["mtplx_mtp"] as? [String: Any],
             inline["included"] as? Bool == true
         {
@@ -691,6 +806,16 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
                     "mtplx_mtp_quantization is required")
             }
             rawQuantization = quantization
+            sidecarMetadata = nil
+        } else if (root["model_type"] as? String)?.lowercased() != "qwen3_5_mtp",
+            let sidecar = try QwenMTPSidecar.contract(
+                root: root, invalid: { Qwen35InlineMTPError.invalidConfiguration($0) })
+        {
+            sidecarMetadata = sidecar
+            prefix = "mtp."
+            blockSize = (root["block_size"] as? NSNumber)?.intValue ?? 3
+            rawQuantization = try QwenMTPSidecar.explicitQuantization(
+                in: root, invalid: { Qwen35InlineMTPError.invalidConfiguration($0) })
         } else {
             guard (root["model_type"] as? String)?.lowercased() == "qwen3_5_mtp"
             else {
@@ -703,6 +828,7 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
                 in: root,
                 primaryKey: "quantization",
                 fallbackKey: "quantization_config")
+            sidecarMetadata = nil
         }
         guard (2 ... 8).contains(blockSize) else {
             throw Qwen35InlineMTPError.invalidConfiguration(
@@ -728,7 +854,20 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
             textConfiguration: configuration,
             prefix: prefix,
             blockSize: blockSize,
-            quantization: quantization)
+            quantization: quantization,
+            sidecar: sidecarMetadata)
+    }
+
+    private static func resolvedQuantization(
+        metadata: Qwen35InlineMTPMetadata,
+        weights: [String: MLXArray],
+        scaledPaths: Set<String>
+    ) throws -> BaseConfiguration.PerLayerQuantization? {
+        return try QwenMTPSidecar.inferredQuantization(
+            sidecar: metadata.sidecar,
+            explicit: metadata.quantization, weights: weights, scaledPaths: scaledPaths,
+            invalid: { Qwen35InlineMTPError.invalidConfiguration($0) },
+            missing: { Qwen35InlineMTPError.missingQuantization($0) })
     }
 
     private struct WeightIndex: Decodable {
