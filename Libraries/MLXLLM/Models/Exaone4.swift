@@ -194,6 +194,7 @@ public class Exaone4ModelInner: Module {
 public class Exaone4Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: Exaone4ModelInner
     let configuration: Exaone4Configuration
@@ -235,7 +236,7 @@ public class Exaone4Model: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: configuration.slidingWindow,
-                usesSlidingWindow: layer.attention.isLocal)
+                usesSlidingWindow: layer.attention.isLocal, start: .deferred)
         }
     }
 }

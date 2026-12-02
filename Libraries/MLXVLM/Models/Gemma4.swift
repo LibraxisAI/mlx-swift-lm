@@ -754,6 +754,7 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
                 ? (tc.numGlobalKeyValueHeads ?? tc.numKeyValueHeads) : tc.numKeyValueHeads
         }
     }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public func newCache(parameters: GenerateParameters?) -> [any KVCache] {
         languageModel.newCache(parameters: parameters)
@@ -2589,6 +2590,7 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
             }
         }
     }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(_ config: Gemma4TextConfiguration) {
         self.config = config
@@ -2608,7 +2610,7 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: slidingWindow,
-                usesSlidingWindow: layerType != "full_attention")
+                usesSlidingWindow: layerType != "full_attention", start: .deferred)
         }
     }
 
@@ -2981,6 +2983,7 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { languageModel.model.layers }
 
     /// Multimodal placeholder token IDs that must never be sampled as text.

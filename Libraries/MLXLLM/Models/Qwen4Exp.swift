@@ -1541,6 +1541,7 @@ public class Qwen4ExpTextModel:
 {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let configuration: Qwen4ExpTextConfiguration
     public let mmapPLE: Bool
     private let pleDirectoryLease: Qwen4ExpPLEDirectoryLease?

@@ -428,6 +428,7 @@ public class LFM2MoEModelInner: Module {
 public class LFM2MoEModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     let configuration: LFM2MoEConfiguration
 
     public let model: LFM2MoEModelInner

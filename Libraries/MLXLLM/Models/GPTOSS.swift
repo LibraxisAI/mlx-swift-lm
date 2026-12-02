@@ -497,6 +497,7 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
     public let modelType: String
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let model: GPTOSSModelInner
     private let configuration: GPTOSSConfiguration
     public var checkpointPerLayerQuantization: BaseConfiguration.PerLayerQuantization?
@@ -592,7 +593,7 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: configuration.slidingWindow,
-                usesSlidingWindow: layerType != "full_attention")
+                usesSlidingWindow: layerType != "full_attention", start: .deferred)
         }
     }
 }

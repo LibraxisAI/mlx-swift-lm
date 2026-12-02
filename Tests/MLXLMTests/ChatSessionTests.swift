@@ -397,6 +397,7 @@ public class ChatSessionTests: XCTestCase {
         @ModuleInfo var inner: Gemma3TextModel
 
         var kvHeads: [Int] { (inner as? KVCacheDimensionProvider)?.kvHeads ?? [] }
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(_ inner: Gemma3TextModel) {
             self.inner = inner
