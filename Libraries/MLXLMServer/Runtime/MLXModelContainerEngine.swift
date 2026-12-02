@@ -376,7 +376,7 @@ public enum MLXServerModelLoader {
             case visionConfig = "vision_config"
         }
 
-        init(from decoder: Decoder) throws {
+        init(from decoder: any Swift.Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             modelType = try values.decode(String.self, forKey: .modelType)
             if values.contains(.visionConfig) {

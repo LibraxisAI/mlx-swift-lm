@@ -60,7 +60,7 @@ struct LibraxisEngineV1AcceptanceTests {
         #expect(decoded[0].count == 1)
 
         // > 16 images rejected
-        let seventeen = (0 ..< 17).map { _ in OpenAIMessageContentPart.imageURL(Self.tinyPNGDataURI) }
+        let seventeen = Array(repeating: OpenAIContentPart.imageURL(Self.tinyPNGDataURI), count: 17)
         let tooMany = OpenAIChatMessage(role: .user, content: .parts(seventeen))
         #expect(throws: Error.self) {
             _ = try MLXServerMediaDecoder.imagesByMessage([tooMany])
@@ -90,8 +90,8 @@ struct LibraxisEngineV1AcceptanceTests {
         }
         """
         let decoded = try JSONDecoder().decode(OpenAIResponseRequest.self, from: Data(jsonBody.utf8))
-        #expect(decoded.text?.format.type == .jsonSchema)
-        #expect(decoded.text?.format.name == "soap_note")
+        #expect(decoded.text?.format?.type == .jsonSchema)
+        #expect(decoded.text?.format?.name == "soap_note")
         #expect(decoded.chatCompletionRequest.responseFormat?.type == .jsonSchema)
 
         let service = MLXOpenAIService(

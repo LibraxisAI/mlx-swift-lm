@@ -22,7 +22,8 @@ struct MLXModelContainerEngineReasoningTests {
 
     @Test(arguments: ["", "unknown", "ultra"])
     func invalidReasoningEffortIsRejected(_ effort: String) {
-        #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.effort")) {
+        #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl(
+            "reasoning.effort (expected none, minimal, low, medium, or high)")) {
             try MLXModelContainerEngine.validateReasoningControls(request(.init(effort: effort)))
         }
     }
@@ -41,7 +42,8 @@ struct MLXModelContainerEngineReasoningTests {
 
         let invalid = OpenAIResponseRequest(model: "fixture", input: .text("hello"),
             reasoning: .init(effort: "bogus"))
-        #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.effort")) {
+        #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl(
+            "reasoning.effort (expected none, minimal, low, medium, or high)")) {
             try MLXModelContainerEngine.validateReasoningControls(invalid.chatCompletionRequest)
         }
         #expect(MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.effort").status.code == 400)

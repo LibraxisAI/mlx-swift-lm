@@ -159,6 +159,20 @@ struct Qwen35InlineMTPMetadata: Sendable {
     let quantization: BaseConfiguration.PerLayerQuantization?
     let sidecar: QwenMTPSidecar?
 
+    init(
+        textConfiguration: Qwen35TextConfiguration,
+        prefix: String,
+        blockSize: Int,
+        quantization: BaseConfiguration.PerLayerQuantization?,
+        sidecar: QwenMTPSidecar? = nil
+    ) {
+        self.textConfiguration = textConfiguration
+        self.prefix = prefix
+        self.blockSize = blockSize
+        self.quantization = quantization
+        self.sidecar = sidecar
+    }
+
     var sidecarFile: String? { sidecar?.file }
 
     func resolvedQuantization(

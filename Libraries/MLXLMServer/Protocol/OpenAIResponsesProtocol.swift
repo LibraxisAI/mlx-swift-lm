@@ -334,9 +334,8 @@ public struct OpenAIResponseUsage: Codable, Sendable, Equatable {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.totalTokens = inputTokens + outputTokens
-        self.inputTokensDetails = cachedInputTokens.map {
-            .init(cachedTokens: min(max(0, $0), max(0, inputTokens)))
-        }
+        self.inputTokensDetails = .init(
+            cachedTokens: min(max(0, cachedInputTokens ?? 0), max(0, inputTokens)))
         self.outputTokensDetails = .init(reasoningTokens: reasoningTokens ?? 0)
     }
 

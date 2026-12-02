@@ -44,7 +44,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 (hooks.model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities
                 ?? .attentionOnly
             let isHybridRecurrent =
-                (hooks.model as? any CBv2RecurrentStateProviding)?.cbv2RecurrentStateSpec != nil
+                (hooks.model as? any CBv2RecurrentLanguageModelForwardable) != nil
 
             let backend: any CBv2KVBackend
             let caches: [any CBv2AttendingLayerCache]
@@ -58,7 +58,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 } catch {
                     return nil
                 }
-                let observed: CBv2NativeKVTypeProbe.Observation
+                let observed: CBv2NativeKVTypeProbe.Result
                 do {
                     observed = try CBv2NativeKVTypeProbe.run(
                         model: adapter, layerKinds: hooks.layerKinds, caches: probeCaches)
