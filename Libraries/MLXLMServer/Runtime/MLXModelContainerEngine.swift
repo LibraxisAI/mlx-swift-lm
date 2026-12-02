@@ -11,10 +11,11 @@ import Tokenizers
 
 /// Container-backed serving for language and vision-language models.
 public struct MLXModelContainerEngine: MLXServerEngine {
-    private let modelID: String
+    let modelID: String
     let model: ModelContainer
     private let modelType: String?
     let supportsVision: Bool
+    let modelDirectory: URL?
     let guided = MLXServerGuidedGeneration()
 
     public init(
@@ -22,12 +23,14 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         model: ModelContainer,
         modelType: String? = nil,
         defaultToolCallParser: String? = nil,
-        supportsVision: Bool = false
+        supportsVision: Bool = false,
+        modelDirectory: URL? = nil
     ) {
         self.modelID = modelID
         self.model = model
         self.modelType = modelType
         self.supportsVision = supportsVision
+        self.modelDirectory = modelDirectory
     }
 
     public func availableModels() async throws -> [MLXServerModel] {
@@ -305,24 +308,29 @@ public enum MLXServerModelLoader {
     }
 
     static func load(
-        configuration: ModelConfiguration, toolCallParser: String?, modelType: String?
-    ) async throws -> (model: ModelContainer, supportsVision: Bool) {
+        configuration: ModelConfiguration,
+        toolCallParser: String?,
+        modelType: String?,
+        preferCBv2Text: Bool = false
+    ) async throws -> (model: ModelContainer, supportsVision: Bool, modelDirectory: URL) {
         var resolved = try await MLXLMCommon.resolve(
             configuration: configuration, from: #hubDownloader(), useLatest: false,
             progressHandler: { _ in })
         let configURL = resolved.modelDirectory.appendingPathComponent("config.json")
         let kind = try JSONDecoder.json5().decode(
             ModelKind.self, from: Data(contentsOf: configURL))
+        let normalizedKind = kind.modelType.lowercased()
 
         let qwenToolTypes: Set<String> = [
             "qwen3_5", "qwen3_5_moe", "qwen3_5_text",
-            "qwen3_8", "qwen3_8_moe", "qwen3_8_text", "qwen4_exp",
+            "qwen3_8", "qwen3_8_moe", "qwen3_8_text",
+            "qwen4_exp", "qwen4_exp_text",
         ]
         if let toolCallParser, toolCallParser.lowercased() != "auto" {
             resolved.toolCallFormat = try ServerToolParser.resolve(
                 requested: toolCallParser, modelType: modelType ?? kind.modelType)
         } else if resolved.toolCallFormat == nil,
-            qwenToolTypes.contains(kind.modelType)
+            qwenToolTypes.contains(normalizedKind)
                 || modelType.map({ qwenToolTypes.contains($0.lowercased()) }) == true
         {
             resolved.toolCallFormat = .xmlFunction
@@ -330,19 +338,25 @@ public enum MLXServerModelLoader {
 
         let vlmRegistered = await VLMTypeRegistry.shared.contains(kind.modelType)
         let llmRegistered = await LLMTypeRegistry.shared.contains(kind.modelType)
-        let useVLM = vlmRegistered && (kind.hasVisionConfig || !llmRegistered)
+        // For --batch-v2 on Qwen 3.5/3.8 checkpoints, LLMModelFactory exposes the native
+        // CBv2 paged+MTP model (Qwen35Model). Qwen4Exp VLM already embeds Qwen4ExpTextModel.
+        let preferLLMForCBv2 =
+            preferCBv2Text && llmRegistered
+            && ["qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe"].contains(normalizedKind)
+        let useVLM = vlmRegistered && !preferLLMForCBv2 && (kind.hasVisionConfig || !llmRegistered)
         let tokenizerLoader = #huggingFaceTokenizerLoader()
         if useVLM {
             let context = try await VLMModelFactory.shared._load(
                 configuration: resolved, tokenizerLoader: tokenizerLoader)
             return (
                 ModelContainer(context: context),
-                !resolved.excludedComponents.contains(.vision)
+                !resolved.excludedComponents.contains(.vision),
+                resolved.modelDirectory
             )
         }
         let context = try await LLMModelFactory.shared._load(
             configuration: resolved, tokenizerLoader: tokenizerLoader)
-        return (ModelContainer(context: context), false)
+        return (ModelContainer(context: context), false, resolved.modelDirectory)
     }
 
     /// Load a model and return the raw `MLXLMCommon.ModelContext` for

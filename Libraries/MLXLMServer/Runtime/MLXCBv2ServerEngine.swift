@@ -4,10 +4,11 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 
-/// ContinuousBatchingV2 serving for the text models with native cache geometry.
+/// ContinuousBatchingV2 serving for text and hybrid models with native cache geometry.
 public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
-    private static let defaultKVCacheBytes = 2 << 30
+    private static let defaultKVCacheBytes = 4 << 30
 
     private let fallback: MLXModelContainerEngine
     private let engine: EngineV2?
@@ -32,27 +33,109 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let totalCapacity = try Self.kvCapacity(kvCacheMB)
         let cacheCapacity = enablePrefixCache ? totalCapacity / 8 : 0
         let residentCapacity = totalCapacity - cacheCapacity
+        let modelDir = fallback.modelDirectory
+        let modelID = fallback.modelID
         self.engine = try await fallback.model.perform { context -> EngineV2? in
-            guard !fallback.supportsVision, let hooks = Self.hooks(for: context.model) else {
+            guard let hooks = Self.hooks(for: context.model) else {
                 return nil
             }
-            let backend = CBv2ContiguousKVBackend(config: .init(bytesCapacity: residentCapacity))
+            let adapter = CBv2SteppableLanguageModelAdapter(hooks.model)
             let capabilities =
                 (hooks.model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities
                 ?? .attentionOnly
-            guard EngineV2.backendCapabilityViolation(
-                capabilities: capabilities, backend: backend) == nil
-            else { return nil }
+            let isHybridRecurrent =
+                (hooks.model as? any CBv2RecurrentStateProviding)?.cbv2RecurrentStateSpec != nil
+
+            let backend: any CBv2KVBackend
             let caches: [any CBv2AttendingLayerCache]
-            do {
-                caches = try hooks.makeCaches { layerIndex, kind in
-                    CBv2LayerCache(layerIndex: layerIndex, kind: kind)
+            let isPaged: Bool
+            if capabilities.requiresNativePagedKV {
+                let probeCaches: [any CBv2AttendingLayerCache]
+                do {
+                    probeCaches = try hooks.makeCaches { layerIndex, kind in
+                        CBv2LayerCache(layerIndex: layerIndex, kind: kind)
+                    }
+                } catch {
+                    return nil
                 }
-            } catch Gemma4TextModel.CBv2CompatibilityError.fullyBidirectionalAttentionUnsupported {
-                return nil
+                let observed: CBv2NativeKVTypeProbe.Observation
+                do {
+                    observed = try CBv2NativeKVTypeProbe.run(
+                        model: adapter, layerKinds: hooks.layerKinds, caches: probeCaches)
+                } catch {
+                    return nil
+                }
+                let segmentBytes = max(4 << 20, min(64 << 20, residentCapacity / 32))
+                let paged: PagedKVBackend
+                do {
+                    paged = try PagedKVBackend(
+                        layerKinds: hooks.layerKinds,
+                        config: .init(
+                            capacityBytes: residentCapacity,
+                            maxPrefillChunk: 512,
+                            nominalMaxSequenceLength: 16_384,
+                            segmentSizeBytes: segmentBytes,
+                            layerDTypes: observed.layerDTypes))
+                } catch {
+                    return nil
+                }
+                guard EngineV2.backendCapabilityViolation(
+                    capabilities: capabilities, backend: paged) == nil
+                else { return nil }
+                backend = paged
+                caches = paged.makeLayerCaches()
+                isPaged = true
+            } else {
+                let contiguous = CBv2ContiguousKVBackend(
+                    config: .init(bytesCapacity: residentCapacity))
+                guard EngineV2.backendCapabilityViolation(
+                    capabilities: capabilities, backend: contiguous) == nil
+                else { return nil }
+                do {
+                    caches = try hooks.makeCaches { layerIndex, kind in
+                        CBv2LayerCache(layerIndex: layerIndex, kind: kind)
+                    }
+                } catch Gemma4TextModel.CBv2CompatibilityError.fullyBidirectionalAttentionUnsupported {
+                    return nil
+                }
+                backend = contiguous
+                isPaged = false
             }
+
+            let mtpAssistant = Self.loadInlineMTPAssistant(
+                for: hooks.model, modelDirectory: modelDir)
+            let mtpConfig: CBv2MTPConfig
+            if mtpAssistant != nil {
+                mtpConfig = .init(
+                    enabled: true,
+                    maxDraftTokens: 2,
+                    fixedDraftTokens: 2,
+                    verificationMode: .rectangular)
+            } else {
+                mtpConfig = CBv2MTPConfig()
+            }
+
+            let attentionPrefixCache: PrefixCacheV2? =
+                (enablePrefixCache && !isHybridRecurrent)
+                ? PrefixCacheV2(config: .init(
+                    scopeID: "mlx-server-loopback", maxBytes: cacheCapacity))
+                : nil
+            let hybridPrefixCache: CBv2HybridPrefixCacheConfig? =
+                (enablePrefixCache && isHybridRecurrent)
+                ? CBv2HybridPrefixCacheConfig(
+                    maximumBytes: cacheCapacity,
+                    modelID: modelID,
+                    promptContractID: "mlx-server",
+                    buildID: "libraxis-engine-v1",
+                    permitsPagedStorage: isPaged)
+                : nil
+
+            let status =
+                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), maxConcurrency=\(maxConcurrency ?? 4), kvMB=\(totalCapacity / (1 << 20))).\n"
+            FileHandle.standardError.write(Data(status.utf8))
+
             return EngineV2(
-                model: CBv2SteppableLanguageModelAdapter(hooks.model),
+                model: adapter,
                 layerKinds: hooks.layerKinds,
                 backend: backend,
                 cacheProvider: CBv2LayerCacheBank(caches: caches),
@@ -60,10 +143,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 schedulerConfig: .init(
                     maxConcurrentRequests: maxConcurrency ?? 4,
                     enablePrefixCache: enablePrefixCache),
-                prefixCache: enablePrefixCache
-                    ? PrefixCacheV2(config: .init(
-                        scopeID: "mlx-server-loopback", maxBytes: cacheCapacity))
-                    : nil,
+                prefixCache: attentionPrefixCache,
+                hybridPrefixCache: hybridPrefixCache,
+                mtpDrafter: mtpAssistant,
+                mtpConfig: mtpConfig,
                 reasoningBudgetsEnabled: true)
         }
     }
@@ -95,7 +178,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             return try await fallback.streamChatCompletion(request: request)
         }
         if request.messages.contains(where: { $0.content.hasMedia }) {
-            throw MLXModelContainerEngineError.mediaUnsupported
+            return try await fallback.streamChatCompletion(request: request)
         }
 
         try await fallback.validateToolParserOverride(for: request)
@@ -305,7 +388,25 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         if let model = model as? Gemma4TextModel { return Hooks(model) }
         if let model = model as? Qwen35Model { return Hooks(model) }
         if let model = model as? Qwen35TextModel { return Hooks(model) }
+        if let model = model as? Qwen4ExpModel { return Hooks(model) }
+        if let model = model as? Qwen4ExpTextModel { return Hooks(model) }
+        if let model = model as? Qwen4Exp { return Hooks(model.cbv2LanguageModel) }
         if let model = model as? GPTOSSModel { return Hooks(model) }
+        return nil
+    }
+
+    private static func loadInlineMTPAssistant(
+        for model: any LanguageModel, modelDirectory: URL?
+    ) -> (any CBv2MTPDrafter)? {
+        guard let modelDirectory else { return nil }
+        if model is Qwen35Model || model is Qwen35TextModel {
+            return try? Qwen35InlineMTPAssistant.load(
+                from: modelDirectory, target: model, verificationMode: .rectangular)
+        }
+        if model is Qwen4ExpModel || model is Qwen4ExpTextModel {
+            return try? Qwen4ExpInlineMTPAssistant.load(
+                from: modelDirectory, target: model, verificationMode: .rectangular)
+        }
         return nil
     }
 
@@ -424,6 +525,18 @@ private extension MLXCBv2ServerEngine {
         }
 
         init(_ model: Qwen35TextModel) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+
+        init(_ model: Qwen4ExpModel) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+
+        init(_ model: Qwen4ExpTextModel) {
             self.model = model
             self.layerKinds = model.cbv2LayerKinds
             self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }

@@ -3320,6 +3320,7 @@ extension Qwen35TextModel: DFlash2TargetModel {
             && zip(model.layers, cache).allSatisfy { layer, entry in
                 layer.isLinear
                     ? type(of: entry) == MambaCache.self
+                        && layer.linearAttn?.qkNormalization == .qwen35RMSScaled
                     : type(of: entry) == KVCacheSimple.self && usesPlainAttentionCacheRoute(entry)
             }
     }

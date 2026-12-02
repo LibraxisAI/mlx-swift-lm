@@ -61,7 +61,8 @@ struct ResponsesStreamWriter {
     mutating func update(_ info: ServerGenerationInfo) {
         response.usage = .init(
             inputTokens: info.promptTokens, outputTokens: info.completionTokens,
-            cachedInputTokens: info.cachedPromptTokens)
+            cachedInputTokens: info.cachedPromptTokens,
+            reasoningTokens: info.reasoningTokens)
         finishReason = info.stopReason
     }
 

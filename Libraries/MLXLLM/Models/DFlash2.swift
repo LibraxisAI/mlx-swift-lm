@@ -235,7 +235,7 @@ final class DFlash2DynamicConv: Module {
         let groups = h / groupSize
         let blocks = hidden.reshaped(b, l, groups, groupSize)
         var output = MLXArray.zeros(like: blocks)
-        for tap in 0 ..< base.dim(0) {
+        for tap in 0 ..< min(base.dim(0), l) {
             let values: MLXArray
             if tap == 0 {
                 values = blocks
@@ -599,7 +599,7 @@ public final class DFlash2DraftModel: Module, DFlash2DrafterModel {
                 queries: outputs[2],
                 keys: concatenated([contextKeys, outputs[3]], axis: 2),
                 values: concatenated([contextValues, outputs[4]], axis: 2),
-                scale: layers[index].selfAttn.scale, mask: mask)
+                scale: layers[index].selfAttn.scale, mask: .array(mask))
         }
 
         let hidden = x[0..., 1..., 0...]

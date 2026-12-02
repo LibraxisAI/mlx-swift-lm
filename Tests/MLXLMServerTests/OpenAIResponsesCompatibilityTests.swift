@@ -69,7 +69,7 @@ struct OpenAIResponsesCompatibilityTests {
             "response.output_item.done", "response.completed"])
         #expect(events.compactMap { $0["sequence_number"] as? Int } == Array(events.indices))
         #expect(!frames.joined().contains("chat.completion.chunk"))
-        #expect(!frames.joined().contains("[DONE]"))
+        #expect(frames.last == ServerSentEventEncoder.done)
         let response = try finalResponse(events)
         #expect(response.output.map(\.type) == ["function_call"])
         let call = try #require(response.output.first)
@@ -280,9 +280,11 @@ struct OpenAIResponsesCompatibilityTests {
     }
 
     private func decode(_ frames: [String]) throws -> [[String: Any]] {
-        try frames.map { frame in
+        try frames.compactMap { frame in
             let line = try #require(frame.split(separator: "\n").first { $0.hasPrefix("data: ") })
-            return try #require(JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any])
+            let payload = line.dropFirst(6)
+            if payload == "[DONE]" { return nil }
+            return try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
         }
     }
 

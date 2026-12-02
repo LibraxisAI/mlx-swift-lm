@@ -15,6 +15,7 @@ actor MLXServerGuidedGeneration {
         let directory: URL?
         let modelName: String
         let eos: Int
+        let stopTokenIds: [Int]
     }
 
     private var tokenizerIdentity: TokenizerIdentity?
@@ -31,9 +32,17 @@ actor MLXServerGuidedGeneration {
             throw MLXOpenAIServiceError.invalidResponseFormatOutput(
                 "Structured output requires a tokenizer with an end-of-sequence token")
         }
+        var declaredStops = Set<Int>([eos])
+        declaredStops.formUnion(configuration.eosTokenIds)
+        for token in configuration.extraEOSTokens {
+            if let id = hostTokenizer.convertTokenToId(token) {
+                declaredStops.insert(id)
+            }
+        }
+        let sortedStops = declaredStops.sorted()
         let identity = TokenizerIdentity(
             directory: try? configuration.tokenizerDirectory, modelName: configuration.name,
-            eos: eos)
+            eos: eos, stopTokenIds: sortedStops)
         let grammarTokenizer: GrammarTokenizer
         if tokenizerIdentity == identity, let tokenizer {
             grammarTokenizer = tokenizer
@@ -44,7 +53,8 @@ actor MLXServerGuidedGeneration {
                     "The end-of-sequence token is outside the grammar vocabulary")
             }
             let tokenizer = try GrammarTokenizer(
-                vocab: vocabulary.vocab, vocabType: vocabulary.vocabType, eosTokenId: grammarEOS)
+                vocab: vocabulary.vocab, vocabType: vocabulary.vocabType,
+                eosTokenId: grammarEOS, stopTokenIds: sortedStops)
             self.tokenizer = tokenizer
             tokenizerIdentity = identity
             templates.removeAll()
@@ -53,7 +63,8 @@ actor MLXServerGuidedGeneration {
 
         if let template = templates[source] {
             do {
-                return .init(matcher: try template.clone(), vocabSize: grammarTokenizer.vocabSize)
+                return .init(
+                    matcher: try template.freshMatcher(), vocabSize: grammarTokenizer.vocabSize)
             } catch GrammarError.forkFailed {
                 templates.removeValue(forKey: source)
             }
@@ -62,7 +73,7 @@ actor MLXServerGuidedGeneration {
         let template = try GrammarConstraint(
             tokenizer: grammarTokenizer, jsonSchema: source, anyWhitespace: false)
         do {
-            let matcher = try template.clone()
+            let matcher = try template.freshMatcher()
             if templates.count >= 32, let evicted = templates.keys.first {
                 templates.removeValue(forKey: evicted)
             }
@@ -149,11 +160,6 @@ actor MLXServerGuidedGeneration {
         input: LMInput, context: ModelContext, parameters: GenerateParameters,
         constraint: RequestGrammar, emit: (String) -> Bool
     ) throws -> ServerGenerationInfo {
-        // The base matcher registers one EOS. Extra model EOS IDs must not bypass it.
-        var context = context
-        context.configuration.eosTokenIds = []
-        context.configuration.extraEOSTokens = []
-
         let maxTokens = parameters.maxTokens ?? 1_024
         let promptTokens = input.text.cacheSequenceLength
         let clock = ContinuousClock()

@@ -25,7 +25,7 @@ struct QwenMTPSidecar: Sendable {
     static func contract(
         root: [String: Any], invalid: (String) -> Error
     ) throws -> QwenMTPSidecar? {
-        if let inline = root["mtplx_mtp"] as? [String: Any], inline["included"] != nil {
+        if let inline = root["mtplx_mtp"] as? [String: Any], inline["included"] as? Bool == true {
             return nil
         }
         guard let extra = root["mlx_lm_extra_tensors"] as? [String: Any],
@@ -82,10 +82,10 @@ struct QwenMTPSidecar: Sendable {
         in root: [String: Any], invalid: (String) -> Error
     ) throws -> [String: Any]? {
         guard let raw = root["mtplx_mtp_quantization"] else { return nil }
-        guard let object = raw as? [String: Any], !object.isEmpty else {
-            throw invalid("mtplx_mtp_quantization must be a nonempty object")
+        guard let object = raw as? [String: Any] else {
+            throw invalid("mtplx_mtp_quantization must be an object")
         }
-        return object
+        return object.isEmpty ? nil : object
     }
 
     static func inferredQuantization(

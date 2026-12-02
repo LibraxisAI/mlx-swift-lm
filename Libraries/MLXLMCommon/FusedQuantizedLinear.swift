@@ -145,7 +145,9 @@ package final class FusedQuantizedLinearProjectionCache {
         linears: [Linear],
         installSourceModules: ([Linear]) throws -> Void
     ) throws -> Bool {
-        guard enabled else { return false }
+        guard enabled,
+            linears.allSatisfy({ $0.trainableParameters().flattened().isEmpty })
+        else { return false }
 
         switch state {
         case .ready:

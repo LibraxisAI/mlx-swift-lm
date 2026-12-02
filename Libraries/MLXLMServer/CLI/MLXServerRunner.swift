@@ -13,13 +13,15 @@ public enum MLXServer {
         let loaded = try await MLXServerModelLoader.load(
             configuration: primaryModelConfiguration,
             toolCallParser: configuration.toolCallParser,
-            modelType: configuration.modelType
+            modelType: configuration.modelType,
+            preferCBv2Text: configuration.batchV2
         )
         let containerEngine = MLXModelContainerEngine(
             modelID: configuration.servedModelName ?? configuration.model,
             model: loaded.model,
             modelType: configuration.modelType,
-            supportsVision: loaded.supportsVision
+            supportsVision: loaded.supportsVision,
+            modelDirectory: loaded.modelDirectory
         )
 
         let embeddingEngine: MLXEmbedderContainerEngine?
