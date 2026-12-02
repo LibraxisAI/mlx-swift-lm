@@ -48,29 +48,42 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             let isHybridRecurrent =
                 (hooks.model as? any CBv2RecurrentLanguageModelForwardable) != nil
             let causalVisionCapable =
-                (context.model as? any QwenVisionSeamModel) != nil
-                && ((context.model as? Qwen4Exp)?.servesVision ?? true)
-                && (hooks.model as? any CBv2PositionedRecurrentEmbeddingForwardable)?
-                    .supportsCausalVisionPrefill == true
+                ((context.model as? any QwenVisionSeamModel) != nil
+                    && ((context.model as? Qwen4Exp)?.servesVision ?? true)
+                    && (hooks.model as? any CBv2PositionedRecurrentEmbeddingForwardable)?
+                        .supportsCausalVisionPrefill == true)
+                || ((context.model as? Inkling2VLM)?.servesVision == true)
 
             let backend: any CBv2KVBackend
             let caches: [any CBv2AttendingLayerCache]
             let isPaged: Bool
             if capabilities.requiresNativePagedKV {
-                let probeCaches: [any CBv2AttendingLayerCache]
-                do {
-                    probeCaches = try hooks.makeCaches { layerIndex, kind in
-                        CBv2LayerCache(layerIndex: layerIndex, kind: kind)
+                let layerDTypes: [DType]
+                if let inkling = hooks.model as? Inkling2VLM {
+                    let dtype =
+                        inkling.cbv2RecurrentStateSpec.layers.first?.convDType ?? .bfloat16
+                    layerDTypes = Array(repeating: dtype, count: hooks.layerKinds.count)
+                } else if let inkling = hooks.model as? Inkling2Model {
+                    let dtype =
+                        inkling.cbv2RecurrentStateSpec.layers.first?.convDType ?? .bfloat16
+                    layerDTypes = Array(repeating: dtype, count: hooks.layerKinds.count)
+                } else {
+                    let probeCaches: [any CBv2AttendingLayerCache]
+                    do {
+                        probeCaches = try hooks.makeCaches { layerIndex, kind in
+                            CBv2LayerCache(layerIndex: layerIndex, kind: kind)
+                        }
+                    } catch {
+                        return (nil, false)
                     }
-                } catch {
-                    return (nil, false)
-                }
-                let observed: CBv2NativeKVTypeProbe.Result
-                do {
-                    observed = try CBv2NativeKVTypeProbe.run(
-                        model: adapter, layerKinds: hooks.layerKinds, caches: probeCaches)
-                } catch {
-                    return (nil, false)
+                    let observed: CBv2NativeKVTypeProbe.Result
+                    do {
+                        observed = try CBv2NativeKVTypeProbe.run(
+                            model: adapter, layerKinds: hooks.layerKinds, caches: probeCaches)
+                    } catch {
+                        return (nil, false)
+                    }
+                    layerDTypes = observed.layerDTypes
                 }
                 let segmentBytes = max(4 << 20, min(64 << 20, residentCapacity / 32))
                 let paged: PagedKVBackend
@@ -82,7 +95,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                             maxPrefillChunk: 512,
                             nominalMaxSequenceLength: 16_384,
                             segmentSizeBytes: segmentBytes,
-                            layerDTypes: observed.layerDTypes))
+                            layerDTypes: layerDTypes))
                 } catch {
                     return (nil, false)
                 }
@@ -112,7 +125,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             let mtpAssistant = Self.loadInlineMTPAssistant(
                 for: hooks.model, modelDirectory: modelDir)
             let mtpConfig: CBv2MTPConfig
-            if mtpAssistant != nil {
+            if mtpAssistant is Inkling2DSparkDrafter {
+                mtpConfig = Inkling2DSparkDrafter.defaultMTPConfig()
+                    .requiring(Inkling2DSparkDrafter.servingVerificationMode)
+            } else if mtpAssistant != nil {
                 mtpConfig = .init(
                     enabled: true,
                     maxDraftTokens: 2,
@@ -424,6 +440,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
     private static func hooks(for model: any LanguageModel) -> Hooks? {
         if let model = model as? Gemma4TextModel { return Hooks(model) }
+        if let model = model as? Inkling2VLM { return Hooks(model) }
+        if let model = model as? Inkling2Model { return Hooks(model) }
         if let model = model as? Qwen35Model { return Hooks(model) }
         if let model = model as? Qwen35TextModel { return Hooks(model) }
         if let model = model as? Qwen4ExpModel { return Hooks(model) }
@@ -440,6 +458,38 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         hasMedia: Bool
     ) throws -> CBv2MultimodalInput? {
         guard hasMedia else { return nil }
+        if let inkling = model as? Inkling2VLM {
+            guard let imagePixels = input.image?.pixels else {
+                throw MLXModelContainerEngineError.mediaUnsupported
+            }
+            let embeddings = try inkling.perImageVisionFeatures(
+                pixels: imagePixels, frames: input.image?.frames)
+            let imageToken = inkling.imagePlaceholderTokenId
+            var spans: [CBv2ImageSpan] = []
+            var cursor = 0
+            while cursor < promptTokens.count {
+                guard promptTokens[cursor] == imageToken else {
+                    cursor += 1
+                    continue
+                }
+                var end = cursor + 1
+                while end < promptTokens.count, promptTokens[end] == imageToken {
+                    end += 1
+                }
+                spans.append(CBv2ImageSpan(tokenOffset: cursor, length: end - cursor))
+                cursor = end
+            }
+            guard !spans.isEmpty, spans.count == embeddings.count else {
+                throw MLXCBv2ServerEngineError.engine(
+                    "Vision placeholder spans (\(spans.count)) did not match vision features (\(embeddings.count)).")
+            }
+            eval(embeddings)
+            return CBv2MultimodalInput(
+                spans: spans,
+                attention: .causal,
+                positionState: nil,
+                embeddings: { embeddings })
+        }
         guard let seam = model as? any QwenVisionSeamModel else {
             throw MLXModelContainerEngineError.mediaUnsupported
         }
@@ -508,9 +558,22 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             if let extra = root["mlx_lm_extra_tensors"] as? [String: Any], extra["mtp_file"] != nil {
                 return true
             }
+            if FileManager.default.fileExists(
+                atPath: modelDirectory.appendingPathComponent("mtp.safetensors").path
+            ) {
+                return true
+            }
             return false
         }()
         do {
+            if let inkling = model as? Inkling2VLM {
+                return try Inkling2DSparkDrafter.load(
+                    directory: modelDirectory, target: inkling.languageModel)
+            }
+            if let inkling = model as? Inkling2Model {
+                return try Inkling2DSparkDrafter.load(
+                    directory: modelDirectory, target: inkling)
+            }
             if model is Qwen35Model || model is Qwen35TextModel {
                 return try Qwen35InlineMTPAssistant.load(
                     from: modelDirectory, target: model, verificationMode: .rectangular)
@@ -631,6 +694,18 @@ private extension MLXCBv2ServerEngine {
                 [any CBv2AttendingLayerCache]
 
         init(_ model: Gemma4TextModel) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+
+        init(_ model: Inkling2VLM) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+
+        init(_ model: Inkling2Model) {
             self.model = model
             self.layerKinds = model.cbv2LayerKinds
             self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }

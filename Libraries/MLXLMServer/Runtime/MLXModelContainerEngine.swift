@@ -121,7 +121,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
     func prepareUserInput(for request: OpenAIChatCompletionRequest) throws -> sending UserInput {
         let context: [String: any Sendable]? = try Self.reasoningEffort(for: request).map {
-            ["enable_thinking": $0 != "none"]
+            ["enable_thinking": $0 != "none", "reasoning_effort": $0]
         }
         let tools = request.tools?.map { $0.toolSpec() }
         if supportsVision {
