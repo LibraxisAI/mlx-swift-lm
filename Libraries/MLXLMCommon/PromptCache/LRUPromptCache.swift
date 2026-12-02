@@ -133,13 +133,15 @@ public final class LRUPromptCache<Model: Hashable> {
                 refreshRecency(model: result.model, tokens: exact, role: entry.role)
                 return (entry.snapshot(), [])
             }
-            guard isTrimmable(entry) else {
+            guard isTrimmable(entry, numTokens: 1) else {
                 let fallback = fetchNearest(
                     model: model, tokens: Array(tokens.dropLast()), keepingOneToken: false)
                 return (fallback.snapshot, fallback.remainder + [last])
             }
             let snapshot = entry.snapshot()
-            trimPromptCache(snapshot.cache, numTokens: 1)
+            guard trimPromptCache(snapshot.cache, numTokens: 1) == 1 else {
+                return (nil, tokens)
+            }
             refreshRecency(model: result.model, tokens: exact, role: entry.role)
             return (snapshot, [last])
         }
@@ -147,10 +149,13 @@ public final class LRUPromptCache<Model: Hashable> {
         let shortLength = result.shorter?.count ?? 0
         if let longer = result.longer, result.commonPrefix > shortLength {
             let entry = trie.get(model: result.model, tokens: longer)
-            if isTrimmable(entry) {
+            let prefix = min(tokens.count - (keepingOneToken ? 1 : 0), result.commonPrefix)
+            let trimCount = longer.count - prefix
+            if trimCount > 0, isTrimmable(entry, numTokens: trimCount) {
                 let snapshot = entry.snapshot()
-                let prefix = min(tokens.count - (keepingOneToken ? 1 : 0), result.commonPrefix)
-                trimPromptCache(snapshot.cache, numTokens: longer.count - prefix)
+                guard trimPromptCache(snapshot.cache, numTokens: trimCount) == trimCount else {
+                    return (nil, tokens)
+                }
                 refreshRecency(model: result.model, tokens: longer, role: entry.role)
                 return (snapshot, Array(tokens[prefix...]))
             }
@@ -197,8 +202,8 @@ public final class LRUPromptCache<Model: Hashable> {
         }
         lru.push(model: model, tokens: tokens, role: role)
 
-        // A trimmable cache subsumes its own prefixes, so those just take space.
-        if isTrimmable(entry) {
+        // Remove prefixes only when the new cache can rewind across the whole prompt.
+        if isTrimmable(entry, numTokens: tokens.count) {
             for (prefixLen, purged) in trie.popPrefixes(model: model, tokens: tokens) {
                 totalBytes -= purged.nbytes
                 bytesByRole[purged.role, default: 0] -= purged.nbytes
@@ -238,8 +243,9 @@ public final class LRUPromptCache<Model: Hashable> {
         return result
     }
 
-    private func isTrimmable(_ entry: CacheEntry) -> Bool {
-        entry.state == nil && canTrimPromptCache(entry.cache)
+    private func isTrimmable(_ entry: CacheEntry, numTokens: Int) -> Bool {
+        entry.state == nil && !entry.cache.isEmpty
+            && canTrimPromptCache(entry.cache, numTokens: numTokens)
     }
 
     private func refreshRecency(model: Model, tokens: [Int], role: Role) {

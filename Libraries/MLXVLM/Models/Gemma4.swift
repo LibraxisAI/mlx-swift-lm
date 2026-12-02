@@ -1199,13 +1199,10 @@ public struct Gemma4MessageGenerator: MessageGenerator {
                 "content": message.content,
             ]
         } else {
-            dictionary = [
-                "role": message.role.rawValue,
-                "content": message.images.map { _ in ["type": "image"] }
-                    + message.videos.map { _ in ["type": "video"] }
-                    + message.audios.map { _ in ["type": "audio"] }
-                    + [["type": "text", "text": message.content]],
-            ]
+            var parts = contentParts(for: message, layout: .imagesThenVideosThenText)
+            let insertion = parts.last?["type"] == "text" ? parts.count - 1 : parts.count
+            parts.insert(contentsOf: message.audios.map { _ in ["type": "audio"] }, at: insertion)
+            dictionary = ["role": message.role.rawValue, "content": parts]
         }
         addToolMetadata(to: &dictionary, for: message)
         return dictionary

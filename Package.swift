@@ -298,9 +298,18 @@ let package = Package(
             dependencies: [
                 "MLXLMServer",
                 "MLXLMCommon",
+                "MLXWhisper",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
             ],
             path: "Tests/MLXLMServerTests"
+        ),
+        .testTarget(
+            name: "MLXWhisperTests",
+            dependencies: [
+                "MLXWhisper",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Tests/MLXWhisperTests"
         ),
         .macro(
             name: "MLXHuggingFaceMacros",
