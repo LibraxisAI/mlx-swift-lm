@@ -21,9 +21,10 @@ private final class MockCache: BaseKVCache {
 
     override var nbytes: Int { value.utf8.count }
     override var isTrimmable: Bool { trimmable }
+    override var maxTrimCount: Int { trimmable ? Int.max : 0 }
 
     @discardableResult
-    override func trim(_ n: Int) -> Int { n }
+    override func trim(_ n: Int) -> Int { trimmable ? n : 0 }
 
     override func copy() -> any KVCache { MockCache(value, isTrimmable: trimmable) }
 }

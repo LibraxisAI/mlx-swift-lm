@@ -17,16 +17,24 @@ struct TranscriptionEndpointTests {
     @Test("CLI parses --whisper-model and MLX_SERVER_WHISPER_MODEL")
     func cliParsesWhisperModelFlagAndEnvironment() throws {
         let fromEnv = try MLXServerCLI.parse(
-            arguments: ["--model", "demo/llm"],
+            arguments: ["mlx-server", "--model", "demo/llm"],
             environment: ["MLX_SERVER_WHISPER_MODEL": "LibraxisAI/whisper-large-v3-turbo-mlx-q8"]
         )
-        #expect(fromEnv.whisperModel == "LibraxisAI/whisper-large-v3-turbo-mlx-q8")
+        guard case .run(let envConfig) = fromEnv else {
+            Issue.record("Expected .run configuration from environment")
+            return
+        }
+        #expect(envConfig.whisperModel == "LibraxisAI/whisper-large-v3-turbo-mlx-q8")
 
         let fromFlag = try MLXServerCLI.parse(
-            arguments: ["--model", "demo/llm", "--whisper-model", "/tmp/whisper-local"],
+            arguments: ["mlx-server", "--model", "demo/llm", "--whisper-model", "/tmp/whisper-local"],
             environment: ["MLX_SERVER_WHISPER_MODEL": "ignored/env"]
         )
-        #expect(fromFlag.whisperModel == "/tmp/whisper-local")
+        guard case .run(let flagConfig) = fromFlag else {
+            Issue.record("Expected .run configuration from flag")
+            return
+        }
+        #expect(flagConfig.whisperModel == "/tmp/whisper-local")
     }
 
     @Test("multipart parser handles binary file, audio alias, and prefers file over audio")

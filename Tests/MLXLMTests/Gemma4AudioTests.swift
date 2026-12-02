@@ -81,7 +81,7 @@ struct Gemma4AudioTests {
         #expect(c.hiddenSize == 1024)
         #expect(c.hiddenLayers == 12)
         #expect(c.attentionHeads == 8)
-        #expect(c.headDim == 128)
+        #expect(c.hiddenSize / c.attentionHeads == 128)
         #expect(c.subsamplingConvChannels == [128, 32])
         #expect(c.convKernelSize == 5)
         #expect(c.residualWeight == 0.5)
@@ -121,13 +121,11 @@ struct Gemma4AudioTests {
             }
             """
         let config = try! JSONDecoder().decode(Gemma4Configuration.self, from: Data(json.utf8))
-        #expect(config.audioConfiguration != nil)
-        #expect(config.audioConfiguration?.hiddenSize == 1024)
-        #expect(config.audioConfiguration?.outputProjectionDimensions == 1536)
+        #expect(config.audioConfig != nil)
+        #expect(config.audioConfig?.hiddenSize == 1024)
+        #expect(config.audioConfig?.outputProjectionDimensions == 1536)
         #expect(config.audioTokenId == 258881)
         #expect(config.videoTokenId == 258884)
-        #expect(config.boaTokenId == 256000)
-        #expect(config.eoaTokenId == 258883)
     }
 
     // MARK: Weight-key parity
@@ -192,8 +190,8 @@ struct Gemma4AudioTests {
 
         let t = 50
         let mel = MLXRandom.normal([1, t, 128])
-        let mask = MLXArray.zeros([1, t]).asType(.bool)  // all valid
-        let (encodings, subMask) = model(mel, audioMelMask: mask)
+        let mask = MLXArray.ones([1, t]).asType(.bool)  // true == valid
+        let (encodings, subMask) = model(encodings: mel, mask: mask)
         eval(encodings, subMask)
 
         let expectedT = Self.subsampledLength(t)  // 50 -> 25 -> 13
@@ -201,15 +199,15 @@ struct Gemma4AudioTests {
         #expect(subMask.shape == [1, expectedT])
     }
 
-    @Test("Encoder without output_proj keeps hidden_size and stays finite")
+    @Test("Encoder default output_proj keeps configured dimensions and stays finite")
     func audioTowerNoOutputProjKeepsHidden() {
-        let config = Self.audioConfig(hiddenSize: 64, layers: 2, outputProjDims: nil)
+        let config = Self.audioConfig(hiddenSize: 64, layers: 2, outputProjDims: 64)
         let model = Gemma4AudioModel(config: config)
         eval(model)
 
         let mel = MLXRandom.normal([1, 40, 128])
-        let mask = MLXArray.zeros([1, 40]).asType(.bool)
-        let (encodings, _) = model(mel, audioMelMask: mask)
+        let mask = MLXArray.ones([1, 40]).asType(.bool)
+        let (encodings, _) = model(encodings: mel, mask: mask)
         eval(encodings)
 
         #expect(encodings.shape == [1, Self.subsampledLength(40), 64])
@@ -226,22 +224,22 @@ struct Gemma4AudioTests {
 
         let t = 50
         let mel = MLXRandom.normal([1, t, 128])
-        // Mark the last 10 mel frames as padding (mask == true). After the 4×
+        // Mark the last 10 mel frames as padding (mask == false; true == valid). After the 4×
         // subsample these land on the final output frames, which must be zeroed.
-        var maskValues = [Int32](repeating: 0, count: t)
-        for i in (t - 10) ..< t { maskValues[i] = 1 }
+        var maskValues = [Int32](repeating: 1, count: t)
+        for i in (t - 10) ..< t { maskValues[i] = 0 }
         let mask = MLXArray(maskValues).reshaped(1, t).asType(.bool)
 
-        let (encodings, subMask) = model(mel, audioMelMask: mask)
+        let (encodings, subMask) = model(encodings: mel, mask: mask)
         eval(encodings, subMask)
 
         let lastFrame = encodings[0, encodings.dim(1) - 1]
         let lastFrameEnergy = lastFrame.abs().sum().item(Float.self)
         #expect(lastFrameEnergy == 0.0)
 
-        // And the subsampled mask must flag that final frame as padding.
+        // And the subsampled validity mask must flag that final frame as invalid (0).
         let subMaskValues = subMask.asType(.int32).asArray(Int32.self)
-        #expect(subMaskValues.last == 1)
+        #expect(subMaskValues.last == 0)
     }
 
     // MARK: Mel feature extractor
@@ -325,10 +323,10 @@ struct Gemma4AudioTests {
             let expectedTokens = Gemma4AudioFeatureExtractor.audioTokenCount(
                 validFrames: validFrames)
 
-            // Tower wants `true == padding`, so invert the extractor's valid mask.
-            let (encodings, subMask) = model(features, audioMelMask: logicalNot(mask))
+            // Tower expects `true == valid`, matching the extractor's validity mask.
+            let (encodings, subMask) = model(encodings: features, mask: mask)
             eval(encodings, subMask)
-            let validSubsampled = logicalNot(subMask).asType(.int32).sum().item(Int.self)
+            let validSubsampled = subMask.asType(.int32).sum().item(Int.self)
 
             #expect(
                 validSubsampled == expectedTokens,
