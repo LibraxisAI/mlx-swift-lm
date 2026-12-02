@@ -149,6 +149,7 @@ public final class Qwen4Exp:
 
     public var vocabularySize: Int { languageModel.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
     public var loraLayers: [Module] { languageModel.loraLayers }
 
     public var cbv2LayerKinds: [CBv2LayerKind] { languageModel.cbv2LayerKinds }

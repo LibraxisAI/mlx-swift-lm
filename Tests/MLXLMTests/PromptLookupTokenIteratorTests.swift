@@ -23,6 +23,7 @@ private final class LookupHistoryModel: Module, LanguageModel, KVCacheDimensionP
     let recurrent: Bool
     let softLogits: Bool
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
     private(set) var forwardWidths = [Int]()
     /// Start position, width, and whether the first cache was compressed, for each forward.
     private(set) var forwards = [(start: Int, width: Int, compressed: Bool)]()

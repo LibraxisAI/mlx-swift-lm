@@ -1666,6 +1666,7 @@ public class Qwen4ExpModel:
 {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
 
     @ModuleInfo(key: "language_model") var languageModel: Qwen4ExpTextModel
 

@@ -37,6 +37,7 @@ public final class PrismHadamardQwen35: Module, VLMModel, KVCacheDimensionProvid
     public var vocabularySize: Int { languageModel.vocabularySize }
     public var loraLayers: [Module] { languageModel.loraLayers }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
     public var cbv2LayerKinds: [CBv2LayerKind] { languageModel.cbv2LayerKinds }
     public var cbv2RecurrentStateSpec: CBv2RecurrentStateSpec {
         languageModel.cbv2RecurrentStateSpec

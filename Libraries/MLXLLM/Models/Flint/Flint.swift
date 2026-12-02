@@ -499,6 +499,7 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider {
     public var kvHeads: [Int] {
         Array(repeating: configuration.kvHeads, count: configuration.hiddenLayers)
     }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { model.layers }
     /// Test hook: `false` runs the final layer in full on `.evaluationOnly`
     /// prompt chunks (see `FlintTrunk.committingPromptKV`).

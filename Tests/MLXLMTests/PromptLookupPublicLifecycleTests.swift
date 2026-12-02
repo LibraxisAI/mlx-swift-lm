@@ -11,6 +11,7 @@ import Testing
 /// Predicts from the tokens its sliding window actually holds, so stale lookahead changes output.
 private final class PublicLookupModel: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func newCache(parameters: GenerateParameters?) -> [KVCache] {
         [RotatingKVCache(maxSize: 8, keep: 0)]
