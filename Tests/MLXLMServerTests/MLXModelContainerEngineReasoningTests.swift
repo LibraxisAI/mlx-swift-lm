@@ -15,7 +15,7 @@ struct MLXModelContainerEngineReasoningTests {
         try MLXModelContainerEngine.validateReasoningControls(request(.init()))
     }
 
-    @Test(arguments: ["none", "minimal", "low", "medium", "high"])
+    @Test(arguments: ["none", "minimal", "low", "medium", "high", "xhigh"])
     func validReasoningEffortsAreAccepted(_ effort: String) throws {
         try MLXModelContainerEngine.validateReasoningControls(request(.init(effort: effort)))
     }
@@ -23,7 +23,7 @@ struct MLXModelContainerEngineReasoningTests {
     @Test(arguments: ["", "unknown", "ultra"])
     func invalidReasoningEffortIsRejected(_ effort: String) {
         #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl(
-            "reasoning.effort (expected none, minimal, low, medium, or high)")) {
+            "reasoning.effort (expected none, minimal, low, medium, high, or xhigh)")) {
             try MLXModelContainerEngine.validateReasoningControls(request(.init(effort: effort)))
         }
     }
@@ -40,10 +40,14 @@ struct MLXModelContainerEngineReasoningTests {
             reasoning: .init(effort: "none"))
         try MLXModelContainerEngine.validateReasoningControls(valid.chatCompletionRequest)
 
+        let xhigh = OpenAIResponseRequest(model: "fixture", input: .text("hello"),
+            reasoning: .init(effort: "xhigh"))
+        try MLXModelContainerEngine.validateReasoningControls(xhigh.chatCompletionRequest)
+
         let invalid = OpenAIResponseRequest(model: "fixture", input: .text("hello"),
             reasoning: .init(effort: "bogus"))
         #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl(
-            "reasoning.effort (expected none, minimal, low, medium, or high)")) {
+            "reasoning.effort (expected none, minimal, low, medium, high, or xhigh)")) {
             try MLXModelContainerEngine.validateReasoningControls(invalid.chatCompletionRequest)
         }
         #expect(MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.effort").status.code == 400)

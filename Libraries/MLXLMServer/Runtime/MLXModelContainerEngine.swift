@@ -181,9 +181,9 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
     static func reasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {
         let effort = request.reasoning?.effort?.lowercased()
-        if let effort, !["none", "minimal", "low", "medium", "high"].contains(effort) {
+        if let effort, !["none", "minimal", "low", "medium", "high", "xhigh"].contains(effort) {
             throw MLXModelContainerEngineError.unsupportedReasoningControl(
-                "reasoning.effort (expected none, minimal, low, medium, or high)")
+                "reasoning.effort (expected none, minimal, low, medium, high, or xhigh)")
         }
         if request.reasoning?.enabled != nil {
             throw MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.enabled")

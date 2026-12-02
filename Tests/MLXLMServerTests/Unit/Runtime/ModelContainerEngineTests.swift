@@ -143,7 +143,7 @@ extension UnitTests {
             #expect(
                 await streamError(engine, reasoning) as? MLXModelContainerEngineError
                     == .unsupportedReasoningControl(
-                        "reasoning.effort (expected none, minimal, low, medium, or high)"))
+                        "reasoning.effort (expected none, minimal, low, medium, high, or xhigh)"))
         }
 
         @Test func modelThatNeedsNativeGenerationIsRejected() async {

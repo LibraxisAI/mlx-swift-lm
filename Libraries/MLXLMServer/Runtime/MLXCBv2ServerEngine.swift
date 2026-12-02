@@ -626,6 +626,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         case "low": requested = 64
         case "medium": requested = 256
         case "high": requested = 1024
+        case "xhigh": requested = 2048
         default: return nil
         }
         let tail = tokenizer.decode(
