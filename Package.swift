@@ -155,6 +155,7 @@ let package = Package(
                 "MLXVLM",
                 "MLXLMCommon",
                 "MLXEmbedders",
+                "MLXGuidedGeneration",
                 "MLXHuggingFace",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "Hummingbird", package: "hummingbird"),
