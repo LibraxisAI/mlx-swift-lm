@@ -26,6 +26,9 @@ let package = Package(
             name: "MLXEmbedders",
             targets: ["MLXEmbedders"]),
         .library(
+            name: "MLXWhisper",
+            targets: ["MLXWhisper"]),
+        .library(
             name: "MLXRerankers",
             targets: ["MLXRerankers"]),
         .library(
@@ -149,12 +152,24 @@ let package = Package(
             ]
         ),
         .target(
+            name: "MLXWhisper",
+            dependencies: [
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+                .product(name: "Hub", package: "swift-transformers"),
+            ],
+            path: "Libraries/MLXWhisper"
+        ),
+        .target(
             name: "MLXLMServer",
             dependencies: [
                 "MLXLLM",
                 "MLXVLM",
                 "MLXLMCommon",
                 "MLXEmbedders",
+                "MLXWhisper",
                 "MLXHuggingFace",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "Hummingbird", package: "hummingbird"),
