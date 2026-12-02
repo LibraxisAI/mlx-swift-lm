@@ -198,4 +198,109 @@ struct QwenMTPSidecarContractTests {
         eval(deferred.values)
         #expect(allClose(deferred.values, expected, rtol: 0, atol: 0).item(Bool.self))
     }
+
+    @Test("Qwen4Exp sanitize unshifts MTPLX pre-shifted trunk norms and leaves Fusion/GDN norms intact")
+    func qwen4ExpSanitizeUnshiftsMTPLXNormsOnly() {
+        var text = Qwen4ExpTextConfiguration()
+        text.hiddenLayers = 2
+        text.layerTypes = ["linear_attention", "linear_attention"]
+        text.hiddenSize = 16
+        text.hcCount = 2
+        text.hcLowrank = 8
+        text.pleLayerIds = [2]
+        text.pleEmbedDim = 16
+        text.pleConvKernelSize = 4
+        text.numExperts = 0
+        let model = Qwen4ExpModel(Qwen4ExpConfiguration(textConfig: text))
+
+        let onePointTwoFive = MLXArray([Float(1.25), Float(0.75)], [2]).asType(.bfloat16)
+        let gdnNorm = MLXArray([Float(0.95), Float(1.05)], [2]).asType(.bfloat16)
+        let convWeight = MLXArray.zeros([32, 4, 1], dtype: .bfloat16)
+
+        // MTPLX format="mlx" checkpoint carries `.ple.conv_weight` and +1-shifted trunk norms.
+        let mtplx = model.sanitize(weights: [
+            "language_model.model.layers.1.ple.conv_weight": convWeight,
+            "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight": onePointTwoFive,
+            "language_model.model.layers.1.ple.norm_key.weight": onePointTwoFive,
+            "language_model.model.layers.1.ple.norm_query.weight": onePointTwoFive,
+            "language_model.model.layers.1.ple.norm_conv.weight": onePointTwoFive,
+            "language_model.model.layers.3.self_attn.q_norm.weight": onePointTwoFive,
+            "language_model.model.layers.3.self_attn.k_norm.weight": onePointTwoFive,
+            "language_model.model.layers.3.self_attn.indexer.q_layernorm.weight": onePointTwoFive,
+            "language_model.model.layers.3.self_attn.indexer.k_layernorm.weight": onePointTwoFive,
+            "language_model.model.hyper_connection_mixer.hc_norm.weight": onePointTwoFive,
+            "language_model.model.layers.0.linear_attn.norm.weight": gdnNorm,
+        ])
+        let expectedUnshifted = MLXArray([Float(0.25), Float(-0.25)], [2]).asType(.bfloat16)
+        for key in [
+            "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight",
+            "language_model.model.layers.1.ple.norm_key.weight",
+            "language_model.model.layers.1.ple.norm_query.weight",
+            "language_model.model.layers.1.ple.norm_conv.weight",
+            "language_model.model.layers.3.self_attn.q_norm.weight",
+            "language_model.model.layers.3.self_attn.k_norm.weight",
+            "language_model.model.layers.3.self_attn.indexer.q_layernorm.weight",
+            "language_model.model.layers.3.self_attn.indexer.k_layernorm.weight",
+            "language_model.model.hyper_connection_mixer.hc_norm.weight",
+        ] {
+            let actual = mtplx[key]!
+            eval(actual)
+            #expect(allClose(actual, expectedUnshifted, rtol: 0, atol: 1e-2).item(Bool.self))
+        }
+        // GDN gated norm is 1-centered in both formats and must NOT be unshifted.
+        let actualGDN = mtplx["language_model.model.layers.0.linear_attn.norm.weight"]!
+        eval(actualGDN)
+        #expect(allClose(actualGDN, gdnNorm, rtol: 0, atol: 0).item(Bool.self))
+
+        // Standard Fusion/HF checkpoint carries `.ple.conv1d.weight` and zero-centered norms.
+        let fusion = model.sanitize(weights: [
+            "language_model.model.layers.1.ple.conv1d.weight": convWeight,
+            "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight": expectedUnshifted,
+        ])
+        let fusionHC = fusion["language_model.model.layers.0.attn_hyper_connection.hc_norm.weight"]!
+        eval(fusionHC)
+        #expect(allClose(fusionHC, expectedUnshifted, rtol: 0, atol: 0).item(Bool.self))
+    }
+
+    @Test("Qwen4ExpMTP sidecar normalizer unshifts trunk norms on format=mlx while preserving pre_fc norms")
+    func qwen4ExpMTPSidecarNormUnshift() {
+        let oneCentered = MLXArray([Float(1.5), Float(0.5)], [2]).asType(.bfloat16)
+        let zeroCenteredPreFC = MLXArray([Float(-0.75), Float(-0.25)], [2]).asType(.bfloat16)
+        let input: [String: MLXArray] = [
+            "hyper_connection_mixer.hc_norm.weight": oneCentered,
+            "layers.0.attn_hyper_connection.hc_norm.weight": oneCentered,
+            "layers.0.self_attn.q_norm.weight": oneCentered,
+            "layers.0.self_attn.k_norm.weight": oneCentered,
+            "layers.0.self_attn.indexer.q_layernorm.weight": oneCentered,
+            "layers.0.self_attn.indexer.k_layernorm.weight": oneCentered,
+            "pre_fc_norm_embedding.weight": zeroCenteredPreFC,
+            "pre_fc_norm_hidden.weight": zeroCenteredPreFC,
+        ]
+        let normalized = Qwen4ExpInlineMTPAssistant.normalizeSidecarNorms(
+            input, metadata: ["format": "mlx"])
+        let expectedTrunk = MLXArray([Float(0.5), Float(-0.5)], [2]).asType(.bfloat16)
+        for key in [
+            "hyper_connection_mixer.hc_norm.weight",
+            "layers.0.attn_hyper_connection.hc_norm.weight",
+            "layers.0.self_attn.q_norm.weight",
+            "layers.0.self_attn.k_norm.weight",
+            "layers.0.self_attn.indexer.q_layernorm.weight",
+            "layers.0.self_attn.indexer.k_layernorm.weight",
+        ] {
+            let actual = normalized[key]!
+            eval(actual)
+            #expect(allClose(actual, expectedTrunk, rtol: 0, atol: 1e-2).item(Bool.self))
+        }
+        for key in ["pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight"] {
+            let actual = normalized[key]!
+            eval(actual)
+            #expect(allClose(actual, zeroCenteredPreFC, rtol: 0, atol: 0).item(Bool.self))
+        }
+
+        // Without format=mlx metadata, weights remain untouched.
+        let untouched = Qwen4ExpInlineMTPAssistant.normalizeSidecarNorms(input, metadata: [:])
+        let hcUntouched = untouched["hyper_connection_mixer.hc_norm.weight"]!
+        eval(hcUntouched)
+        #expect(allClose(hcUntouched, oneCentered, rtol: 0, atol: 0).item(Bool.self))
+    }
 }

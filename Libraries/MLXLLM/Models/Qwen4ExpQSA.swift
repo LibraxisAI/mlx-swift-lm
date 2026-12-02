@@ -80,6 +80,35 @@ public enum Qwen4ExpWeightSanitizer: Sendable {
             }
         }
     }
+
+    /// Trunk RMSNorm suffixes that MTPLX `format="mlx"` checkpoints store
+    /// pre-shifted by `+1.0` (`y * w` convention, matching
+    /// `mtplx/models/qwen4_exp.py:_HF_NORM_SHIFT_SUFFIXES`).
+    ///
+    /// `Qwen4ExpRMSNorm` computes `y * (1 + weight)` for zero-centered
+    /// HF/Fusion checkpoints; reversing the `+1.0` shift during sanitize keeps
+    /// `Qwen4ExpRMSNorm` bit-identical to `mtplx` without altering HF/Fusion
+    /// checkpoints. `linear_attn.norm.weight` (already 1-centered) and MTP
+    /// `pre_fc_norm_{embedding,hidden}.weight` (shipped raw zero-centered even
+    /// in MTPLX `mtp.safetensors`) are intentionally excluded.
+    public static let mtplxPreShiftedNormSuffixes: [String] = [
+        ".q_norm.weight",
+        ".k_norm.weight",
+        ".q_layernorm.weight",
+        ".k_layernorm.weight",
+        ".hc_norm.weight",
+        ".norm_key.weight",
+        ".norm_query.weight",
+        ".norm_conv.weight",
+    ]
+
+    public static func isMTPLXPreShiftedNormKey(_ key: String) -> Bool {
+        mtplxPreShiftedNormSuffixes.contains { key.hasSuffix($0) }
+    }
+
+    public static func unshiftMTPLXNormWeight(_ weight: MLXArray) -> MLXArray {
+        (weight.asType(.float32) - 1.0).asType(weight.dtype)
+    }
 }
 
 /// The pre-materialization twin of `Qwen4ExpWeightSanitizer`.

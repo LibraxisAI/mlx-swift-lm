@@ -315,11 +315,13 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 
         var indexed: [String: MLXArray]
         if let sidecar = metadata.sidecar {
-            indexed = try QwenMTPSidecar.loadWeights(
+            let loaded = try QwenMTPSidecar.loadWeightsAndMetadata(
                 from: modelDirectory, sidecar: sidecar,
                 invalid: { Qwen4ExpInlineMTPError.invalidWeightIndex($0) },
                 duplicate: { Qwen4ExpInlineMTPError.duplicateWeight($0) },
                 missing: { Qwen4ExpInlineMTPError.missingWeights })
+            indexed = Self.normalizeSidecarNorms(
+                loaded.weights, metadata: loaded.metadata)
         } else if metadata.prefix.isEmpty {
             indexed = try loadStandaloneWeights(from: modelDirectory)
         } else {
@@ -371,6 +373,19 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
         eval(assistant.mtp)
         return assistant
+    }
+
+    static func normalizeSidecarNorms(
+        _ weights: [String: MLXArray],
+        metadata: [String: String]
+    ) -> [String: MLXArray] {
+        guard metadata["format"]?.lowercased() == "mlx" else { return weights }
+        var normalized = weights
+        for (key, value) in weights
+        where value.ndim == 1 && Qwen4ExpWeightSanitizer.isMTPLXPreShiftedNormKey(key) {
+            normalized[key] = Qwen4ExpWeightSanitizer.unshiftMTPLXNormWeight(value)
+        }
+        return normalized
     }
 
     private static func qwen4TextTarget(

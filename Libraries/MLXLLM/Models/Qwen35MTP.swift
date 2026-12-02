@@ -60,8 +60,21 @@ struct QwenMTPSidecar: Sendable {
         from directory: URL, sidecar: QwenMTPSidecar, invalid: (String) -> Error,
         duplicate: (String) -> Error, missing: () -> Error
     ) throws -> [String: MLXArray] {
-        let (shard, _) = try loadArraysAndMetadata(url: directory.appendingPathComponent(sidecar.file))
-        return try normalized(shard, invalid: invalid, duplicate: duplicate, missing: missing)
+        try loadWeightsAndMetadata(
+            from: directory, sidecar: sidecar, invalid: invalid, duplicate: duplicate,
+            missing: missing
+        ).weights
+    }
+
+    static func loadWeightsAndMetadata(
+        from directory: URL, sidecar: QwenMTPSidecar, invalid: (String) -> Error,
+        duplicate: (String) -> Error, missing: () -> Error
+    ) throws -> (weights: [String: MLXArray], metadata: [String: String]) {
+        let (shard, metadata) = try loadArraysAndMetadata(
+            url: directory.appendingPathComponent(sidecar.file))
+        let normalizedWeights = try normalized(
+            shard, invalid: invalid, duplicate: duplicate, missing: missing)
+        return (normalizedWeights, metadata)
     }
 
     static func normalized(

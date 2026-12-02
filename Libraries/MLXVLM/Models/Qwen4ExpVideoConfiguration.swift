@@ -106,18 +106,24 @@ enum Qwen4ExpProcessorFiles {
             guard let value = nested as? [String: Any] else {
                 throw Qwen4ExpMediaGeometry.Failure.invalidGeometry
             }
-            image = value
+            image.merge(value) { _, override in override }
         }
         let videoURL = directory.appendingPathComponent("video_preprocessor_config.json")
-        let video: [String: Any]?
+        var video: [String: Any]?
+        if fm.fileExists(atPath: videoURL.path) {
+            video = try object(Data(contentsOf: videoURL))
+        }
         if let nested = root["video_processor"] {
             guard let value = nested as? [String: Any] else {
                 throw Qwen4ExpMediaGeometry.Failure.invalidGeometry
             }
-            video = value
-        } else if fm.fileExists(atPath: videoURL.path) {
-            video = try object(Data(contentsOf: videoURL))
-        } else {
+            if var baseVideo = video {
+                baseVideo.merge(value) { _, override in override }
+                video = baseVideo
+            } else {
+                video = value
+            }
+        } else if video == nil {
             let imageURL = directory.appendingPathComponent("preprocessor_config.json")
             video =
                 fm.fileExists(atPath: imageURL.path) ? try object(Data(contentsOf: imageURL)) : nil

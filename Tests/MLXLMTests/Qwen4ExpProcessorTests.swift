@@ -73,6 +73,36 @@ final class Qwen4ExpProcessorTests: XCTestCase {
                 from: JSONSerialization.data(withJSONObject: raw)))
         }
     }
+
+    func testPartialProcessorConfigMergesOverPreprocessorFiles() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-proc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try data.write(to: dir.appendingPathComponent("preprocessor_config.json"))
+        let processorJSON = Data(#"""
+            {"processor_class":"Qwen3VLProcessor",
+             "image_processor":{"image_processor_type":"Qwen2VLImageProcessor","size":{"shortest_edge":65536,"longest_edge":16777216}},
+             "video_processor":{"video_processor_type":"Qwen3VLVideoProcessor","size":{"shortest_edge":4096,"longest_edge":25165824}}}
+            """#.utf8)
+        try processorJSON.write(to: dir.appendingPathComponent("processor_config.json"))
+        let videoJSON = Data(#"""
+            {"size":{"shortest_edge":4096,"longest_edge":25165824},
+             "patch_size":16,"temporal_patch_size":2,"merge_size":2,
+             "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
+             "video_processor_type":"Qwen3VLVideoProcessor"}
+            """#.utf8)
+        try videoJSON.write(to: dir.appendingPathComponent("video_preprocessor_config.json"))
+
+        let combined = try Qwen4ExpProcessorFiles.combined(directory: dir, fallbackImage: data)
+        let decoded = try JSONDecoder().decode(Qwen4ExpProcessorConfiguration.self, from: combined)
+        XCTAssertEqual(decoded.minPixels, 65536)
+        XCTAssertEqual(decoded.maxPixels, 16777216)
+        XCTAssertEqual(decoded.base.patchSize, 16)
+        XCTAssertEqual(decoded.video?.size.longestEdge, 25165824)
+        XCTAssertEqual(decoded.video?.patchSize, 16)
+    }
 }
 
 private struct ImageTokenFixture: MLXLMCommon.Tokenizer {

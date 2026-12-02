@@ -1629,6 +1629,7 @@ public class Qwen4ExpTextModel:
         if configuration.tieWordEmbeddings {
             weights["lm_head.weight"] = nil
         }
+        let isMTPLXPreShifted = weights.keys.contains { $0.hasSuffix(".ple.conv_weight") }
         var sanitized: [String: MLXArray] = [:]
         sanitized.reserveCapacity(weights.count)
         for (rawKey, value) in weights {
@@ -1639,6 +1640,11 @@ public class Qwen4ExpTextModel:
             var value = value
             if key.contains("conv1d.weight") && value.ndim == 3 && value.dim(-1) != 1 {
                 value = value.movedAxis(source: 2, destination: 1)
+            }
+            if isMTPLXPreShifted, value.ndim == 1,
+                Qwen4ExpWeightSanitizer.isMTPLXPreShiftedNormKey(key)
+            {
+                value = Qwen4ExpWeightSanitizer.unshiftMTPLXNormWeight(value)
             }
             sanitized[key] = value
         }
