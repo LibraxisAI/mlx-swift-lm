@@ -26,6 +26,9 @@ let package = Package(
             name: "MLXEmbedders",
             targets: ["MLXEmbedders"]),
         .library(
+            name: "MLXWhisper",
+            targets: ["MLXWhisper"]),
+        .library(
             name: "MLXRerankers",
             targets: ["MLXRerankers"]),
         .library(
@@ -149,6 +152,17 @@ let package = Package(
             ]
         ),
         .target(
+            name: "MLXWhisper",
+            dependencies: [
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+                .product(name: "Hub", package: "swift-transformers"),
+            ],
+            path: "Libraries/MLXWhisper"
+        ),
+        .target(
             name: "MLXLMServer",
             dependencies: [
                 "MLXLLM",
@@ -156,6 +170,7 @@ let package = Package(
                 "MLXLMCommon",
                 "MLXEmbedders",
                 "MLXGuidedGeneration",
+                "MLXWhisper",
                 "MLXHuggingFace",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "Hummingbird", package: "hummingbird"),
@@ -284,9 +299,18 @@ let package = Package(
             dependencies: [
                 "MLXLMServer",
                 "MLXLMCommon",
+                "MLXWhisper",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
             ],
             path: "Tests/MLXLMServerTests"
+        ),
+        .testTarget(
+            name: "MLXWhisperTests",
+            dependencies: [
+                "MLXWhisper",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Tests/MLXWhisperTests"
         ),
         .macro(
             name: "MLXHuggingFaceMacros",

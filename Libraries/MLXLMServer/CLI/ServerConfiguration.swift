@@ -11,6 +11,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var toolCallParser: String?
     public var reasoningParser: ReasoningParserFormat?
     public var embeddingModel: String?
+    public var whisperModel: String?
     public var servedModelName: String?
     public var batchV2: Bool
     public var maxConcurrency: Int?
@@ -25,6 +26,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         toolCallParser: String? = nil,
         reasoningParser: ReasoningParserFormat? = nil,
         embeddingModel: String? = nil,
+        whisperModel: String? = nil,
         servedModelName: String? = nil,
         batchV2: Bool = false,
         maxConcurrency: Int? = nil,
@@ -38,6 +40,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         self.toolCallParser = toolCallParser
         self.reasoningParser = reasoningParser
         self.embeddingModel = embeddingModel
+        self.whisperModel = whisperModel
         self.servedModelName = servedModelName
         self.batchV2 = batchV2
         self.maxConcurrency = maxConcurrency
@@ -92,6 +95,7 @@ public enum MLXServerCLI {
         var modelType = environment["MLX_SERVER_MODEL_TYPE"]
         var toolCallParser = environment["MLX_SERVER_TOOL_CALL_PARSER"]
         var embeddingModel = environment["MLX_SERVER_EMBEDDING_MODEL"]
+        var whisperModel = environment["MLX_SERVER_WHISPER_MODEL"]
         var servedModelName = environment["MLX_SERVER_SERVED_MODEL_NAME"]
         var batchV2 = environment["MLX_SERVER_BATCH_V2"]
         var maxConcurrency = environment["MLX_SERVER_MAX_CONCURRENCY"]
@@ -130,6 +134,8 @@ public enum MLXServerCLI {
                 )
             case "--embedding-model":
                 embeddingModel = try value(after: option, arguments: arguments, index: &index)
+            case "--whisper-model":
+                whisperModel = try value(after: option, arguments: arguments, index: &index)
             case "--served-model-name":
                 servedModelName = try value(after: option, arguments: arguments, index: &index)
             case "--batch-v2":
@@ -172,6 +178,7 @@ public enum MLXServerCLI {
                 toolCallParser: toolCallParser,
                 reasoningParser: reasoningParser,
                 embeddingModel: embeddingModel,
+                whisperModel: whisperModel,
                 servedModelName: servedModelName,
                 batchV2: enableBatchV2,
                 maxConcurrency: try positiveInteger(maxConcurrency, option: "--max-concurrency"),
@@ -193,6 +200,7 @@ public enum MLXServerCLI {
               --tool-call-parser <parser>  auto, json, lfm2, xml_function, glm4, gemma, gemma4, kimi_k2, minimax_m2, mistral, llama3_json, harmony
               --reasoning-parser <parser>  none, deepseek_r1, qwen3, harmony
               --embedding-model <id>       Optional embedding model id for /v1/embeddings
+              --whisper-model <id-or-path> Optional Whisper model for /v1/audio/transcriptions
               --batch-v2                   Enable continuous batching on supported text models
               --max-concurrency <N>        Maximum active continuous-batching requests
               --kv-cache-mb <N>            Continuous-batching KV budget in MiB
@@ -202,8 +210,8 @@ public enum MLXServerCLI {
         Environment:
           MLX_SERVER_MODEL, MLX_SERVER_REVISION, MLX_SERVER_HOST, MLX_SERVER_PORT,
           MLX_SERVER_MODEL_TYPE, MLX_SERVER_TOOL_CALL_PARSER, MLX_SERVER_REASONING_PARSER,
-          MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_SERVED_MODEL_NAME, MLX_SERVER_BATCH_V2,
-          MLX_SERVER_MAX_CONCURRENCY, MLX_SERVER_KV_CACHE_MB
+          MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_WHISPER_MODEL, MLX_SERVER_SERVED_MODEL_NAME,
+          MLX_SERVER_BATCH_V2, MLX_SERVER_MAX_CONCURRENCY, MLX_SERVER_KV_CACHE_MB
         """
 
     private static func value(

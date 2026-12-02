@@ -1,0 +1,295 @@
+import Foundation
+import Hummingbird
+import HummingbirdTesting
+import MLXLMCommon
+import Testing
+
+@testable import MLXLMServer
+
+struct TranscriptionEndpointTests {
+    @Test("route manifest exposes transcription endpoints")
+    func routeManifestExposesTranscriptionEndpoints() {
+        let pairs = Set(MLXServerRoute.manifest.map { "\($0.method.rawValue) \($0.path)" })
+        #expect(pairs.contains("POST /v1/audio/transcriptions"))
+        #expect(pairs.contains("POST /audio/transcriptions"))
+    }
+
+    @Test("CLI parses --whisper-model and MLX_SERVER_WHISPER_MODEL")
+    func cliParsesWhisperModelFlagAndEnvironment() throws {
+        let fromEnv = try MLXServerCLI.parse(
+            arguments: ["mlx-server", "--model", "demo/llm"],
+            environment: ["MLX_SERVER_WHISPER_MODEL": "LibraxisAI/whisper-large-v3-turbo-mlx-q8"]
+        )
+        guard case .run(let envConfig) = fromEnv else {
+            Issue.record("Expected .run configuration from environment")
+            return
+        }
+        #expect(envConfig.whisperModel == "LibraxisAI/whisper-large-v3-turbo-mlx-q8")
+
+        let fromFlag = try MLXServerCLI.parse(
+            arguments: ["mlx-server", "--model", "demo/llm", "--whisper-model", "/tmp/whisper-local"],
+            environment: ["MLX_SERVER_WHISPER_MODEL": "ignored/env"]
+        )
+        guard case .run(let flagConfig) = fromFlag else {
+            Issue.record("Expected .run configuration from flag")
+            return
+        }
+        #expect(flagConfig.whisperModel == "/tmp/whisper-local")
+    }
+
+    @Test("multipart parser handles binary file, audio alias, and prefers file over audio")
+    func multipartParserHandlesFileAudioAliasAndBinaryBytes() throws {
+        let boundary = "----x9busBoundary7MA4YWxkTrZu0gW"
+        let rawAudio = Data([0x52, 0x49, 0x46, 0x46, 0xFF, 0xFE, 0x00, 0x80, 0x7F])
+        let altAudio = Data([0x01, 0x02, 0x03])
+
+        let bodyBoth = multipartBody(
+            boundary: boundary,
+            parts: [
+                (name: "audio", filename: "alt.wav", contentType: "audio/wav", data: altAudio),
+                (name: "file", filename: "clip.m4a", contentType: "audio/mp4", data: rawAudio),
+                (name: "language", filename: nil, contentType: nil, data: Data("pl".utf8)),
+                (name: "response_format", filename: nil, contentType: nil, data: Data("verbose_json".utf8)),
+                (name: "prompt", filename: nil, contentType: nil, data: Data("LibraxisAI x9bus".utf8)),
+                (name: "temperature", filename: nil, contentType: nil, data: Data("0.2".utf8)),
+            ]
+        )
+        let parsed = try MultipartFormParser.parse(body: bodyBoth, boundary: boundary)
+        let req = try MultipartFormParser.transcriptionRequest(from: parsed)
+        #expect(req.fileData == rawAudio)
+        #expect(req.filename == "clip.m4a")
+        #expect(req.language == "pl")
+        #expect(req.prompt == "LibraxisAI x9bus")
+        #expect(req.responseFormat == .verboseJSON)
+        #expect(abs(req.temperature - 0.2) < 1e-5)
+
+        let bodyAudioOnly = multipartBody(
+            boundary: boundary,
+            parts: [
+                (name: "audio", filename: "router.wav", contentType: "audio/wav", data: rawAudio)
+            ]
+        )
+        let parsedAlias = try MultipartFormParser.parse(body: bodyAudioOnly, boundary: boundary)
+        let reqAlias = try MultipartFormParser.transcriptionRequest(from: parsedAlias)
+        #expect(reqAlias.fileData == rawAudio)
+        #expect(reqAlias.filename == "router.wav")
+        #expect(reqAlias.responseFormat == .json)
+    }
+
+    @Test("POST /v1/audio/transcriptions returns 501 when whisper model is not configured")
+    func unconfiguredWhisperReturnsNotImplemented() async throws {
+        let app = MLXServerApplication.buildApplication(
+            service: MLXOpenAIService(engine: StubChatEngine()),
+            host: "127.0.0.1",
+            port: 0
+        )
+        let boundary = "----unconfiguredBoundary"
+        let body = multipartBody(
+            boundary: boundary,
+            parts: [(name: "file", filename: "a.wav", contentType: "audio/wav", data: Data([0x01, 0x02]))]
+        )
+        try await app.test(.router) { client in
+            try await client.execute(
+                uri: "/v1/audio/transcriptions",
+                method: .post,
+                headers: [.contentType: "multipart/form-data; boundary=\(boundary)"],
+                body: ByteBuffer(data: body)
+            ) { response in
+                #expect(response.status == .notImplemented)
+                let error = try JSONDecoder().decode(
+                    OpenAIErrorResponse.self, from: Data(buffer: response.body))
+                #expect(error.error.type == "unsupported_endpoint")
+                #expect(error.error.code == "transcriptions_not_configured")
+            }
+        }
+    }
+
+    @Test("POST /v1/audio/transcriptions serves json, verbose_json, text, and lists whisper model")
+    func configuredWhisperServesAllResponseFormats() async throws {
+        let whisper = StubWhisperEngine(modelID: "LibraxisAI/whisper-large-v3-turbo-mlx-q8")
+        let service = MLXOpenAIService(engine: StubChatEngine(), whisperEngine: whisper)
+        let app = MLXServerApplication.buildApplication(service: service, host: "127.0.0.1", port: 0)
+        let boundary = "----whisperTestBoundary"
+        let wavBytes = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x02, 0x03])
+
+        try await app.test(.router) { client in
+            // GET /v1/models lists whisper model
+            try await client.execute(uri: "/v1/models", method: .get) { response in
+                #expect(response.status == .ok)
+                let models = try JSONDecoder().decode(
+                    OpenAIModelListResponse.self, from: Data(buffer: response.body))
+                #expect(models.data.contains { $0.id == "LibraxisAI/whisper-large-v3-turbo-mlx-q8" })
+            }
+
+            // json (default) with "whisper-1" alias
+            let jsonBody = multipartBody(
+                boundary: boundary,
+                parts: [
+                    (name: "file", filename: "take.wav", contentType: "audio/wav", data: wavBytes),
+                    (name: "model", filename: nil, contentType: nil, data: Data("whisper-1".utf8)),
+                    (name: "language", filename: nil, contentType: nil, data: Data("pl".utf8)),
+                ]
+            )
+            try await client.execute(
+                uri: "/v1/audio/transcriptions",
+                method: .post,
+                headers: [.contentType: "multipart/form-data; boundary=\(boundary)"],
+                body: ByteBuffer(data: jsonBody)
+            ) { response in
+                #expect(response.status == .ok)
+                let payload = try JSONDecoder().decode(
+                    OpenAITranscriptionJSONResponse.self, from: Data(buffer: response.body))
+                #expect(payload.text == "Cześć Maciej, testujemy Swift Whisper.")
+            }
+
+            // verbose_json via /audio/transcriptions using "audio" alias
+            let verboseBody = multipartBody(
+                boundary: boundary,
+                parts: [
+                    (name: "audio", filename: "take.wav", contentType: "audio/wav", data: wavBytes),
+                    (name: "response_format", filename: nil, contentType: nil, data: Data("verbose_json".utf8)),
+                ]
+            )
+            try await client.execute(
+                uri: "/audio/transcriptions",
+                method: .post,
+                headers: [.contentType: "multipart/form-data; boundary=\(boundary)"],
+                body: ByteBuffer(data: verboseBody)
+            ) { response in
+                #expect(response.status == .ok)
+                let raw = Data(buffer: response.body)
+                let payload = try JSONDecoder().decode(
+                    OpenAITranscriptionVerboseResponse.self, from: raw)
+                #expect(payload.task == "transcribe")
+                #expect(payload.language == "pl")
+                #expect(payload.duration == 4.25)
+                #expect(payload.segments.count == 1)
+                #expect(payload.usage.elapsedSeconds == 0.21)
+                #expect(payload.usage.promptTokens == 4)
+                #expect(payload.usage.generationTokens == 12)
+                #expect(payload.usage.peakMemoryBytes == 900_000_000)
+                let rawText = String(decoding: raw, as: UTF8.self)
+                #expect(rawText.contains("elapsed_seconds"))
+                #expect(rawText.contains("peak_memory_bytes"))
+            }
+
+            // text format
+            let textBody = multipartBody(
+                boundary: boundary,
+                parts: [
+                    (name: "file", filename: "take.wav", contentType: "audio/wav", data: wavBytes),
+                    (name: "response_format", filename: nil, contentType: nil, data: Data("text".utf8)),
+                ]
+            )
+            try await client.execute(
+                uri: "/v1/audio/transcriptions",
+                method: .post,
+                headers: [.contentType: "multipart/form-data; boundary=\(boundary)"],
+                body: ByteBuffer(data: textBody)
+            ) { response in
+                #expect(response.status == .ok)
+                #expect(String(buffer: response.body) == "Cześć Maciej, testujemy Swift Whisper.")
+            }
+
+            // missing file returns 400
+            let missingFileBody = multipartBody(
+                boundary: boundary,
+                parts: [(name: "language", filename: nil, contentType: nil, data: Data("pl".utf8))]
+            )
+            try await client.execute(
+                uri: "/v1/audio/transcriptions",
+                method: .post,
+                headers: [.contentType: "multipart/form-data; boundary=\(boundary)"],
+                body: ByteBuffer(data: missingFileBody)
+            ) { response in
+                #expect(response.status == .badRequest)
+            }
+        }
+    }
+}
+
+private func multipartBody(
+    boundary: String,
+    parts: [(name: String, filename: String?, contentType: String?, data: Data)]
+) -> Data {
+    var body = Data()
+    for part in parts {
+        body.append(Data("--\(boundary)\r\n".utf8))
+        if let filename = part.filename {
+            body.append(
+                Data(
+                    "Content-Disposition: form-data; name=\"\(part.name)\"; filename=\"\(filename)\"\r\n"
+                        .utf8))
+        } else {
+            body.append(Data("Content-Disposition: form-data; name=\"\(part.name)\"\r\n".utf8))
+        }
+        if let contentType = part.contentType {
+            body.append(Data("Content-Type: \(contentType)\r\n".utf8))
+        }
+        body.append(Data("\r\n".utf8))
+        body.append(part.data)
+        body.append(Data("\r\n".utf8))
+    }
+    body.append(Data("--\(boundary)--\r\n".utf8))
+    return body
+}
+
+private actor StubChatEngine: MLXServerEngine {
+    func availableModels() async throws -> [MLXServerModel] {
+        [MLXServerModel(id: "stub/llm")]
+    }
+
+    func streamChatCompletion(
+        request: OpenAIChatCompletionRequest
+    ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.yield(.content("ok"))
+            continuation.finish()
+        }
+    }
+
+    func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
+        TokenizeResponse(tokens: [])
+    }
+
+    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
+        DetokenizeResponse(text: "")
+    }
+
+    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
+        TokenizeResponse(tokens: [])
+    }
+}
+
+private actor StubWhisperEngine: MLXWhisperServerEngine {
+    let modelID: String
+
+    init(modelID: String) {
+        self.modelID = modelID
+    }
+
+    func availableModels() async throws -> [MLXServerModel] {
+        [MLXServerModel(id: modelID)]
+    }
+
+    func createTranscription(
+        request: OpenAITranscriptionRequest
+    ) async throws -> OpenAITranscriptionResponse {
+        OpenAITranscriptionResponse(
+            responseFormat: request.responseFormat,
+            text: "Cześć Maciej, testujemy Swift Whisper.",
+            language: request.language ?? "pl",
+            duration: 4.25,
+            segments: [
+                OpenAITranscriptionSegment(
+                    id: 0, start: 0.0, end: 4.25, text: "Cześć Maciej, testujemy Swift Whisper.")
+            ],
+            usage: OpenAITranscriptionUsage(
+                elapsedSeconds: 0.21,
+                promptTokens: 4,
+                generationTokens: 12,
+                peakMemoryBytes: 900_000_000
+            )
+        )
+    }
+}
