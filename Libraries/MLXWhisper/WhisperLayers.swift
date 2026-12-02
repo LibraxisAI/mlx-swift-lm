@@ -33,6 +33,58 @@ final class WhisperAttention: Module {
     func callAsFunction(
         _ hidden: MLXArray,
         keyValueInput: MLXArray,
+        cachedKeys: inout MLXArray?,
+        cachedValues: inout MLXArray?,
+        cacheOffset: inout Int,
+        maxCacheLength: Int,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode = .none
+    ) -> MLXArray {
+        let B = hidden.shape[0]
+        let Tq = hidden.shape[1]
+
+        let q = qProj(hidden).reshaped([B, Tq, numHeads, headDim]).transposed(0, 2, 1, 3)
+
+        let Tnew = keyValueInput.shape[1]
+        let newK =
+            kProj(keyValueInput).reshaped([B, Tnew, numHeads, headDim]).transposed(0, 2, 1, 3)
+        let newV =
+            vProj(keyValueInput).reshaped([B, Tnew, numHeads, headDim]).transposed(0, 2, 1, 3)
+
+        let prev = cacheOffset
+        let next = prev + Tnew
+        if cachedKeys == nil || next > (cachedKeys?.shape[2] ?? 0) {
+            let allocLen = max(maxCacheLength, next)
+            let newBufK = MLXArray.zeros([B, numHeads, allocLen, headDim], dtype: newK.dtype)
+            let newBufV = MLXArray.zeros([B, numHeads, allocLen, headDim], dtype: newV.dtype)
+            if prev > 0, let oldK = cachedKeys, let oldV = cachedValues {
+                newBufK[0..., 0..., 0 ..< prev, 0...] = oldK[0..., 0..., 0 ..< prev, 0...]
+                newBufV[0..., 0..., 0 ..< prev, 0...] = oldV[0..., 0..., 0 ..< prev, 0...]
+            }
+            cachedKeys = newBufK
+            cachedValues = newBufV
+        }
+        cachedKeys![0..., 0..., prev ..< next, 0...] = newK
+        cachedValues![0..., 0..., prev ..< next, 0...] = newV
+        cacheOffset = next
+
+        let keys = cachedKeys![0..., 0..., 0 ..< next, 0...]
+        let values = cachedValues![0..., 0..., 0 ..< next, 0...]
+
+        let attn = MLXFast.scaledDotProductAttention(
+            queries: q,
+            keys: keys,
+            values: values,
+            scale: scaling,
+            mask: mask
+        )
+
+        let merged = attn.transposed(0, 2, 1, 3).reshaped([B, Tq, embedDim])
+        return outProj(merged)
+    }
+
+    func callAsFunction(
+        _ hidden: MLXArray,
+        keyValueInput: MLXArray,
         cachedKeys: MLXArray? = nil,
         cachedValues: MLXArray? = nil,
         mask: MLXFast.ScaledDotProductAttentionMaskMode = .none
@@ -160,6 +212,7 @@ final class WhisperEncoder: Module {
 struct WhisperLayerCache {
     var selfKeys: MLXArray? = nil
     var selfValues: MLXArray? = nil
+    var selfOffset: Int = 0
     var crossKeys: MLXArray? = nil
     var crossValues: MLXArray? = nil
 }
@@ -194,19 +247,20 @@ final class WhisperDecoderLayer: Module {
         _ x: MLXArray,
         encoderHidden: MLXArray,
         selfMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        maxCacheLength: Int,
         cache: inout WhisperLayerCache
     ) -> MLXArray {
         var residual = x
         var h = selfAttnLayerNorm(x)
-        let (selfOut, newSelfK, newSelfV) = selfAttn(
+        let selfOut = selfAttn(
             h,
             keyValueInput: h,
-            cachedKeys: cache.selfKeys,
-            cachedValues: cache.selfValues,
+            cachedKeys: &cache.selfKeys,
+            cachedValues: &cache.selfValues,
+            cacheOffset: &cache.selfOffset,
+            maxCacheLength: maxCacheLength,
             mask: selfMask
         )
-        cache.selfKeys = newSelfK
-        cache.selfValues = newSelfV
         h = residual + selfOut
 
         residual = h
@@ -300,6 +354,7 @@ final class WhisperDecoder: Module {
                 h,
                 encoderHidden: encoderHidden,
                 selfMask: selfMask,
+                maxCacheLength: config.maxTargetPositions,
                 cache: &caches[index]
             )
         }

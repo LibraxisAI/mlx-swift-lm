@@ -444,8 +444,7 @@ final class WhisperModel: Module {
             encoderHidden: encoderHidden,
             caches: &caches
         )
-        var logitsArray = model.decoder.projectToVocab(hidden[0, -1])
-        eval(logitsArray)
+        var logitsArray = model.decoder.projectToVocab(hidden[0, -1]).asType(.float32)
 
         let timestampBegin = tokenizer.timestampBeginId
         let suppressIds = generationConfig?.suppressTokens ?? tokenizer.defaultSuppressTokens
@@ -474,7 +473,7 @@ final class WhisperModel: Module {
         for step in 0 ..< maxTokens {
             if Task.isCancelled { break }
 
-            var stepLogits = logitsArray.asType(.float32).asArray(Float.self)
+            var stepLogits = logitsArray.asArray(Float.self)
 
             // Check no_speech probability on step 0 BEFORE suppressing `<|nospeech|>`.
             if step == 0,
@@ -557,12 +556,7 @@ final class WhisperModel: Module {
                 encoderHidden: encoderHidden,
                 caches: &caches
             )
-            logitsArray = model.decoder.projectToVocab(hidden[0, -1])
-            eval(logitsArray)
-
-            if generated.count % 128 == 0 {
-                Memory.clearCache()
-            }
+            logitsArray = model.decoder.projectToVocab(hidden[0, -1]).asType(.float32)
         }
 
         if !withTimestamps, let onTokenDelta,

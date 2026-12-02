@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Accelerate)
+import Accelerate
+#endif
 
 /// CPU-side Whisper logit processing, timestamp rules, `no_speech` probability,
 /// window splitting, and repetition/cycle loop guard.
@@ -97,6 +100,45 @@ public enum WhisperDecoding {
 
         // Force a timestamp when the total probability mass of timestamps outweighs
         // any single text/EOT token.
+        #if canImport(Accelerate)
+        var maxVal: Float = -.infinity
+        var maxText: Float = -.infinity
+        logits.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_maxv(base, 1, &maxVal, vDSP_Length(length))
+            if timestampBegin > 0 {
+                vDSP_maxv(base, 1, &maxText, vDSP_Length(timestampBegin))
+            }
+        }
+        guard maxVal.isFinite else { return }
+
+        var shifted = [Float](repeating: 0, count: length)
+        var negMax = -maxVal
+        logits.withUnsafeBufferPointer { src in
+            shifted.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                vDSP_vsadd(s, 1, &negMax, d, 1, vDSP_Length(length))
+                var n = Int32(length)
+                vvexpf(d, d, &n)
+            }
+        }
+        var sumAllF: Float = 0
+        var sumTsF: Float = 0
+        shifted.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_sve(base, 1, &sumAllF, vDSP_Length(length))
+            let tsCount = length - timestampBegin
+            if tsCount > 0 {
+                vDSP_sve(base.advanced(by: timestampBegin), 1, &sumTsF, vDSP_Length(tsCount))
+            }
+        }
+        let sumAll = Double(sumAllF)
+        let sumTs = Double(sumTsF)
+        guard sumAll > 0, sumTs > 0 else { return }
+        let logZ = Double(maxVal) + log(sumAll)
+        let timestampLogprob = Double(maxVal) + log(sumTs) - logZ
+        let maxTextLogprob = Double(maxText) - logZ
+        #else
         var maxVal = -Float.infinity
         for v in logits where v > maxVal {
             maxVal = v
@@ -121,6 +163,7 @@ public enum WhisperDecoding {
         let logZ = Double(maxVal) + log(sumAll)
         let timestampLogprob = Double(maxVal) + log(sumTs) - logZ
         let maxTextLogprob = Double(maxText) - logZ
+        #endif
 
         if timestampLogprob > maxTextLogprob {
             suppress(&logits, range: 0 ..< timestampBegin)
