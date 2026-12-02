@@ -326,17 +326,19 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             indexed = try loadIndexedWeights(
                 from: modelDirectory, prefix: metadata.prefix)
         }
-        let sidecarScaledPaths = Set(indexed.keys.compactMap { key -> String? in
-            guard key.hasSuffix(".scales") else { return nil }
-            return String(key.dropLast(".scales".count))
-        })
-        let sourceQuantization = try resolvedQuantization(
-            metadata: metadata, weights: indexed, scaledPaths: sidecarScaledPaths)
         let assistant = try Qwen4ExpInlineMTPAssistant(
             configuration: metadata.textConfiguration,
             blockSize: metadata.blockSize,
             target: target,
             verificationMode: verificationMode)
+        let logicalInputDims = QwenMTPSidecar.logicalInputDimensions(in: assistant.mtp)
+        let sidecarScaledPaths = Set(indexed.keys.compactMap { key -> String? in
+            guard key.hasSuffix(".scales") else { return nil }
+            return String(key.dropLast(".scales".count))
+        })
+        let sourceQuantization = try resolvedQuantization(
+            metadata: metadata, weights: indexed, scaledPaths: sidecarScaledPaths,
+            logicalInputDims: logicalInputDims)
 
         // Prefix-stripped official Q4 assistant experts retain their stacked
         // gate/up layout. Re-key the packed tensors with their scales/biases;
@@ -353,7 +355,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             return String(key.dropLast(".scales".count))
         })
         let quantization = try resolvedQuantization(
-            metadata: metadata, weights: indexed, scaledPaths: scaledPaths)
+            metadata: metadata, weights: indexed, scaledPaths: scaledPaths,
+            logicalInputDims: logicalInputDims)
         for path in scaledPaths where quantization?.quantization(layer: path) == nil {
             throw Qwen4ExpInlineMTPError.missingQuantization(path)
         }
@@ -523,11 +526,13 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     private static func resolvedQuantization(
         metadata: Qwen4ExpInlineMTPMetadata,
         weights: [String: MLXArray],
-        scaledPaths: Set<String>
+        scaledPaths: Set<String>,
+        logicalInputDims: [String: Int] = [:]
     ) throws -> BaseConfiguration.PerLayerQuantization? {
         return try QwenMTPSidecar.inferredQuantization(
             sidecar: metadata.sidecar,
             explicit: metadata.quantization, weights: weights, scaledPaths: scaledPaths,
+            logicalInputDims: logicalInputDims,
             invalid: { Qwen4ExpInlineMTPError.invalidConfiguration($0) },
             missing: { Qwen4ExpInlineMTPError.missingQuantization($0) })
     }

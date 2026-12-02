@@ -13,6 +13,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     private let fallback: MLXModelContainerEngine
     private let engine: EngineV2?
     private let prefixCacheEnabled: Bool
+    private let supportsCausalVision: Bool
     private let requestIDs = RequestIDs()
 
     /// `false` means this loaded model is intentionally served by the generic engine.
@@ -35,9 +36,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let residentCapacity = totalCapacity - cacheCapacity
         let modelDir = fallback.modelDirectory
         let modelID = fallback.modelID
-        self.engine = try await fallback.model.perform { context -> EngineV2? in
+        let (engine, supportsCausalVision) = try await fallback.model.perform {
+            context -> (EngineV2?, Bool) in
             guard let hooks = Self.hooks(for: context.model) else {
-                return nil
+                return (nil, false)
             }
             let adapter = CBv2SteppableLanguageModelAdapter(hooks.model)
             let capabilities =
@@ -45,6 +47,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 ?? .attentionOnly
             let isHybridRecurrent =
                 (hooks.model as? any CBv2RecurrentLanguageModelForwardable) != nil
+            let causalVisionCapable =
+                (context.model as? any QwenVisionSeamModel) != nil
+                && ((context.model as? Qwen4Exp)?.servesVision ?? true)
+                && (hooks.model as? any CBv2PositionedRecurrentEmbeddingForwardable)?
+                    .supportsCausalVisionPrefill == true
 
             let backend: any CBv2KVBackend
             let caches: [any CBv2AttendingLayerCache]
@@ -56,14 +63,14 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                         CBv2LayerCache(layerIndex: layerIndex, kind: kind)
                     }
                 } catch {
-                    return nil
+                    return (nil, false)
                 }
                 let observed: CBv2NativeKVTypeProbe.Result
                 do {
                     observed = try CBv2NativeKVTypeProbe.run(
                         model: adapter, layerKinds: hooks.layerKinds, caches: probeCaches)
                 } catch {
-                    return nil
+                    return (nil, false)
                 }
                 let segmentBytes = max(4 << 20, min(64 << 20, residentCapacity / 32))
                 let paged: PagedKVBackend
@@ -77,11 +84,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                             segmentSizeBytes: segmentBytes,
                             layerDTypes: observed.layerDTypes))
                 } catch {
-                    return nil
+                    return (nil, false)
                 }
                 guard EngineV2.backendCapabilityViolation(
                     capabilities: capabilities, backend: paged) == nil
-                else { return nil }
+                else { return (nil, false) }
                 backend = paged
                 caches = paged.makeLayerCaches()
                 isPaged = true
@@ -90,13 +97,13 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     config: .init(bytesCapacity: residentCapacity))
                 guard EngineV2.backendCapabilityViolation(
                     capabilities: capabilities, backend: contiguous) == nil
-                else { return nil }
+                else { return (nil, false) }
                 do {
                     caches = try hooks.makeCaches { layerIndex, kind in
                         CBv2LayerCache(layerIndex: layerIndex, kind: kind)
                     }
                 } catch Gemma4TextModel.CBv2CompatibilityError.fullyBidirectionalAttentionUnsupported {
-                    return nil
+                    return (nil, false)
                 }
                 backend = contiguous
                 isPaged = false
@@ -131,14 +138,15 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 : nil
 
             let status =
-                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), maxConcurrency=\(maxConcurrency ?? 4), kvMB=\(totalCapacity / (1 << 20))).\n"
+                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), vision=\(causalVisionCapable), maxConcurrency=\(maxConcurrency ?? 4), kvMB=\(totalCapacity / (1 << 20))).\n"
             FileHandle.standardError.write(Data(status.utf8))
 
-            return EngineV2(
+            let built = EngineV2(
                 model: adapter,
                 layerKinds: hooks.layerKinds,
                 backend: backend,
-                cacheProvider: CBv2LayerCacheBank(caches: caches),
+                cacheProvider: CBv2LayerCacheBank(
+                    caches: caches, permitsCausalMedia: causalVisionCapable),
                 detokenizerFactory: CBv2TextDetokenizerFactory(tokenizer: context.tokenizer),
                 schedulerConfig: .init(
                     maxConcurrentRequests: maxConcurrency ?? 4,
@@ -148,7 +156,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 mtpDrafter: mtpAssistant,
                 mtpConfig: mtpConfig,
                 reasoningBudgetsEnabled: true)
+            return (built, causalVisionCapable)
         }
+        self.engine = engine
+        self.supportsCausalVision = supportsCausalVision
     }
 
     public func availableModels() async throws -> [MLXServerModel] {
@@ -177,7 +188,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         guard let engine else {
             return try await fallback.streamChatCompletion(request: request)
         }
-        if request.messages.contains(where: { $0.content.hasMedia }) {
+        let hasMedia = request.messages.contains(where: { $0.content.hasMedia })
+        if hasMedia && !supportsCausalVision {
             return try await fallback.streamChatCompletion(request: request)
         }
 
@@ -189,6 +201,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)
+            let multimodal = try Self.prepareCausalMultimodalInput(
+                for: input, promptTokens: promptTokens, model: context.model, hasMedia: hasMedia)
             let format = context.configuration.toolCallFormat ?? .json
             if request.responseFormat?.requiresJSONOutput == true {
                 guard let primaryEOS = context.tokenizer.eosTokenId else {
@@ -202,6 +216,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     fallbackTokenID: primaryEOS)
                 return PreparedRequest(
                     promptTokens: promptTokens,
+                    multimodal: multimodal,
                     stopTokens: [primaryEOS],
                     stopStrings: [],
                     tokenConstraint: constraint,
@@ -221,6 +236,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 .union(request.stop ?? []).sorted()
             return PreparedRequest(
                 promptTokens: promptTokens,
+                multimodal: multimodal,
                 stopTokens: stopTokens,
                 stopStrings: stopStrings,
                 tokenConstraint: nil,
@@ -245,7 +261,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             maxTokens: maxTokens,
             stopTokens: prepared.stopTokens,
             stopStrings: prepared.stopStrings,
-            prefixCacheEnabled: prefixCacheEnabled,
+            prefixCacheEnabled: prepared.multimodal == nil && prefixCacheEnabled,
+            multimodal: prepared.multimodal,
             tokenConstraint: prepared.tokenConstraint)
         cbv2Request.reasoningBudget = prepared.reasoningBudget
         let events = try engine.submit(cbv2Request)
@@ -395,17 +412,97 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         return nil
     }
 
+    private static func prepareCausalMultimodalInput(
+        for input: LMInput,
+        promptTokens: [Int],
+        model: any LanguageModel,
+        hasMedia: Bool
+    ) throws -> CBv2MultimodalInput? {
+        guard hasMedia else { return nil }
+        guard let seam = model as? any QwenVisionSeamModel else {
+            throw MLXModelContainerEngineError.mediaUnsupported
+        }
+        let imagePixels = input.image?.pixels
+        let imageGrids = input.image?.frames
+        let videoPixels = input.video?.pixels
+        let videoGrids = input.video?.frames
+        guard imagePixels != nil || videoPixels != nil else {
+            throw MLXModelContainerEngineError.mediaUnsupported
+        }
+        let posResult = try seam.positionResult(
+            tokens: input.text.tokens,
+            imageGrids: imageGrids,
+            videoGrids: videoGrids,
+            attentionMask: input.text.mask)
+        let vision = try seam.visionFeatures(
+            imagePixels: imagePixels,
+            imageGrids: imageGrids,
+            videoPixels: videoPixels,
+            videoGrids: videoGrids)
+        let imageToken = seam.imagePlaceholderTokenId
+        let videoToken = seam.videoPlaceholderTokenId
+        var spans: [CBv2ImageSpan] = []
+        var cursor = 0
+        while cursor < promptTokens.count {
+            let token = promptTokens[cursor]
+            guard token == imageToken || token == videoToken else {
+                cursor += 1
+                continue
+            }
+            var end = cursor + 1
+            while end < promptTokens.count, promptTokens[end] == token {
+                end += 1
+            }
+            spans.append(CBv2ImageSpan(tokenOffset: cursor, length: end - cursor))
+            cursor = end
+        }
+        let embeddings = vision.ordered.map(\.features)
+        guard !spans.isEmpty, spans.count == embeddings.count else {
+            throw MLXCBv2ServerEngineError.engine(
+                "Vision placeholder spans (\(spans.count)) did not match vision features (\(embeddings.count)).")
+        }
+        eval([posResult.promptPositionIds] + embeddings)
+        let positions = CBv2PositionState(
+            promptPositionIds: posResult.promptPositionIds,
+            decodeDeltas: posResult.decodeState.deltas)
+        return CBv2MultimodalInput(
+            spans: spans,
+            attention: .causal,
+            positionState: positions,
+            embeddings: { embeddings })
+    }
+
     private static func loadInlineMTPAssistant(
         for model: any LanguageModel, modelDirectory: URL?
     ) -> (any CBv2MTPDrafter)? {
         guard let modelDirectory else { return nil }
-        if model is Qwen35Model || model is Qwen35TextModel {
-            return try? Qwen35InlineMTPAssistant.load(
-                from: modelDirectory, target: model, verificationMode: .rectangular)
-        }
-        if model is Qwen4ExpModel || model is Qwen4ExpTextModel {
-            return try? Qwen4ExpInlineMTPAssistant.load(
-                from: modelDirectory, target: model, verificationMode: .rectangular)
+        let declaresMTP: Bool = {
+            let configURL = modelDirectory.appendingPathComponent("config.json")
+            guard let data = try? Data(contentsOf: configURL),
+                let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return false }
+            if let inline = root["mtplx_mtp"] as? [String: Any], inline["included"] as? Bool == true {
+                return true
+            }
+            if let extra = root["mlx_lm_extra_tensors"] as? [String: Any], extra["mtp_file"] != nil {
+                return true
+            }
+            return false
+        }()
+        do {
+            if model is Qwen35Model || model is Qwen35TextModel {
+                return try Qwen35InlineMTPAssistant.load(
+                    from: modelDirectory, target: model, verificationMode: .rectangular)
+            }
+            if model is Qwen4ExpModel || model is Qwen4ExpTextModel {
+                return try Qwen4ExpInlineMTPAssistant.load(
+                    from: modelDirectory, target: model, verificationMode: .rectangular)
+            }
+        } catch {
+            if declaresMTP {
+                let msg = "mlx-server: inline MTP declared but failed to load: \(error)\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+            }
         }
         return nil
     }
@@ -551,6 +648,7 @@ private extension MLXCBv2ServerEngine {
 
     struct PreparedRequest: Sendable {
         let promptTokens: [Int]
+        let multimodal: CBv2MultimodalInput?
         let stopTokens: Set<Int>
         let stopStrings: [String]
         let tokenConstraint: (any CBv2TokenConstraint)?

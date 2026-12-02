@@ -88,9 +88,36 @@ struct QwenMTPSidecar: Sendable {
         return object.isEmpty ? nil : object
     }
 
+    static func logicalInputDimensions(in root: Module) -> [String: Int] {
+        var dims: [String: Int] = [:]
+        for (path, module) in root.namedModules() {
+            let inputDim: Int?
+            if let linear = module as? Linear {
+                inputDim = linear.weight.dim(-1)
+            } else if let switchLinear = module as? SwitchLinear {
+                inputDim = switchLinear.weight.dim(-1)
+            } else {
+                inputDim = nil
+            }
+            guard let inputDim, inputDim > 0 else { continue }
+            dims[path] = inputDim
+            if path.hasSuffix(".switch_mlp.gate_up_proj") {
+                let prefix = String(path.dropLast("gate_up_proj".count))
+                dims["\(prefix)gate_proj"] = inputDim
+                dims["\(prefix)up_proj"] = inputDim
+            } else if path.hasSuffix(".switch_mlp.gate_proj") {
+                let prefix = String(path.dropLast("gate_proj".count))
+                dims["\(prefix)gate_up_proj"] = inputDim
+            }
+        }
+        return dims
+    }
+
     static func inferredQuantization(
         sidecar: QwenMTPSidecar?, explicit: BaseConfiguration.PerLayerQuantization?,
-        weights: [String: MLXArray], scaledPaths: Set<String>, invalid: (String) -> Error,
+        weights: [String: MLXArray], scaledPaths: Set<String>,
+        logicalInputDims: [String: Int] = [:],
+        invalid: (String) -> Error,
         missing: (String) -> Error
     ) throws -> BaseConfiguration.PerLayerQuantization? {
         guard explicit == nil, let sidecar else { return explicit }
@@ -100,17 +127,37 @@ struct QwenMTPSidecar: Sendable {
                 let biases = weights["\(path).biases"], weight.ndim > 0, scales.ndim > 0,
                 biases.shape == scales.shape
             else { throw missing(path) }
-            let (denominator, denominatorOverflow) = scales.dim(-1).multipliedReportingOverflow(
-                by: sidecar.groupSize)
-            let (numerator, numeratorOverflow) = weight.dim(-1).multipliedReportingOverflow(by: 32)
-            guard !denominatorOverflow, !numeratorOverflow, denominator > 0,
-                numerator % denominator == 0, [4, 6, 8].contains(numerator / denominator),
-                weight.dtype == .uint32, weight.ndim == 2 || weight.ndim == 3,
+            guard weight.dtype == .uint32, weight.ndim == 2 || weight.ndim == 3,
                 scales.ndim == weight.ndim, scales.shape.dropLast() == weight.shape.dropLast(),
                 scales.dtype == biases.dtype, scales.dtype.isFloatingPoint
             else { throw invalid("cannot infer affine bits for \(path)") }
+            let scaleCols = scales.dim(-1)
+            let (numerator, numeratorOverflow) = weight.dim(-1).multipliedReportingOverflow(by: 32)
+            guard !numeratorOverflow, scaleCols > 0 else {
+                throw invalid("cannot infer affine bits for \(path)")
+            }
+            let groupSize: Int
+            let bits: Int
+            if let inDim = logicalInputDims[path], inDim > 0 {
+                guard inDim % scaleCols == 0, numerator % inDim == 0 else {
+                    throw invalid("cannot infer mixed-precision affine quantization for \(path)")
+                }
+                groupSize = inDim / scaleCols
+                bits = numerator / inDim
+                guard [32, 64, 128].contains(groupSize), [2, 3, 4, 6, 8].contains(bits) else {
+                    throw invalid("unsupported inferred affine quantization (\(bits)b g\(groupSize)) for \(path)")
+                }
+            } else {
+                let (denominator, denominatorOverflow) = scaleCols.multipliedReportingOverflow(
+                    by: sidecar.groupSize)
+                guard !denominatorOverflow, denominator > 0,
+                    numerator % denominator == 0, [4, 6, 8].contains(numerator / denominator)
+                else { throw invalid("cannot infer affine bits for \(path)") }
+                groupSize = sidecar.groupSize
+                bits = numerator / denominator
+            }
             perLayer[path] = .quantize(.init(
-                groupSize: sidecar.groupSize, bits: numerator / denominator, mode: .affine))
+                groupSize: groupSize, bits: bits, mode: .affine))
         }
         return .init(perLayerQuantization: perLayer)
     }
@@ -636,13 +683,15 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
         // checked stream drain. Existing path-based callers keep their policy.
         retainDuringLoad?(assistant)
 
+        let logicalInputDims = QwenMTPSidecar.logicalInputDimensions(in: assistant.mtp)
         let scaledPaths = Set(
             indexed.keys.compactMap { key -> String? in
                 guard key.hasSuffix(".scales") else { return nil }
                 return String(key.dropLast(".scales".count))
             })
         let quantization = try resolvedQuantization(
-            metadata: metadata, weights: indexed, scaledPaths: scaledPaths)
+            metadata: metadata, weights: indexed, scaledPaths: scaledPaths,
+            logicalInputDims: logicalInputDims)
         for path in scaledPaths where quantization?.quantization(layer: path) == nil {
             throw Qwen35InlineMTPError.missingQuantization(path)
         }
@@ -875,11 +924,13 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
     private static func resolvedQuantization(
         metadata: Qwen35InlineMTPMetadata,
         weights: [String: MLXArray],
-        scaledPaths: Set<String>
+        scaledPaths: Set<String>,
+        logicalInputDims: [String: Int] = [:]
     ) throws -> BaseConfiguration.PerLayerQuantization? {
         return try QwenMTPSidecar.inferredQuantization(
             sidecar: metadata.sidecar,
             explicit: metadata.quantization, weights: weights, scaledPaths: scaledPaths,
+            logicalInputDims: logicalInputDims,
             invalid: { Qwen35InlineMTPError.invalidConfiguration($0) },
             missing: { Qwen35InlineMTPError.missingQuantization($0) })
     }

@@ -1631,7 +1631,11 @@ public class Qwen4ExpTextModel:
         }
         var sanitized: [String: MLXArray] = [:]
         sanitized.reserveCapacity(weights.count)
-        for (key, value) in weights {
+        for (rawKey, value) in weights {
+            var key = rawKey
+            if key.hasSuffix(".ple.conv_weight") {
+                key = String(key.dropLast("conv_weight".count)) + "conv1d.weight"
+            }
             var value = value
             if key.contains("conv1d.weight") && value.ndim == 3 && value.dim(-1) != 1 {
                 value = value.movedAxis(source: 2, destination: 1)

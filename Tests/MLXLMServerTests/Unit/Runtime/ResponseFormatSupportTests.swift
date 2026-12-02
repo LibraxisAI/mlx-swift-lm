@@ -39,19 +39,19 @@ extension UnitTests {
         }
 
         @Test
-        func preparedRequestInsertsTheInstructionAfterSystemMessages() throws {
+        func preparedRequestMergesInstructionIntoLeadingSystemMessage() throws {
             let request = OpenAIChatCompletionRequest(
                 model: "m",
                 messages: [
                     .init(role: .system, content: .text("s1")),
-                    .init(role: .system, content: .text("s2")),
                     .init(role: .user, content: .text("q")),
                 ],
                 responseFormat: .jsonObject())
             let prepared = try Support.preparedRequest(request)
-            #expect(prepared.messages.map(\.role) == [.system, .system, .system, .user])
+            #expect(prepared.messages.map(\.role) == [.system, .user])
+            #expect(prepared.messages[0].textContent.hasPrefix("s1\n\n"))
             #expect(
-                prepared.messages[2].textContent.hasPrefix(
+                prepared.messages[0].textContent.contains(
                     "You must respond with a single valid JSON object."))
         }
 
@@ -61,7 +61,9 @@ extension UnitTests {
                 model: "m", messages: [.init(role: .system, content: .text("only system"))],
                 responseFormat: schemaFormat(.object(["type": .string("object")]), strict: true))
             let prepared = try Support.preparedRequest(request)
-            let instruction = try #require(prepared.messages.last).textContent
+            #expect(prepared.messages.count == 1)
+            let instruction = try #require(prepared.messages.first).textContent
+            #expect(instruction.hasPrefix("only system\n\n"))
             #expect(instruction.contains("Schema name: s."))
             #expect(instruction.contains("Description: d"))
             #expect(instruction.contains("The output must strictly conform to the schema."))

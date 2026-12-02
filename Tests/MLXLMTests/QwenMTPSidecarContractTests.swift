@@ -1,11 +1,13 @@
 // 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
 import Foundation
+import MLX
+import MLXLMCommon
 import Testing
 
 @testable import MLXLLM
 
-@Suite("Qwen35 & Qwen4Exp grant-ai MTPLX Sidecar Contract")
+@Suite("Qwen35 & Qwen4Exp grant-ai MTPLX Sidecar Contract", .serialized)
 struct QwenMTPSidecarContractTests {
     private static func baseTextConfig() -> [String: Any] {
         [
@@ -62,5 +64,138 @@ struct QwenMTPSidecarContractTests {
                     root: root, invalid: { Qwen35InlineMTPError.invalidConfiguration($0) })
             }
         }
+    }
+
+    @Test("Qwen4Exp sanitize remaps grant-ai ple.conv_weight to ple.conv1d.weight")
+    func qwen4ExpSanitizeRemapsPLEConvWeight() {
+        var text = Qwen4ExpTextConfiguration()
+        text.hiddenLayers = 2
+        text.layerTypes = ["linear_attention", "linear_attention"]
+        text.hiddenSize = 16
+        text.hcCount = 2
+        text.hcLowrank = 8
+        text.pleLayerIds = [2]
+        text.pleEmbedDim = 16
+        text.pleConvKernelSize = 4
+        text.numExperts = 0
+        let model = Qwen4ExpModel(Qwen4ExpConfiguration(textConfig: text))
+
+        let mlxLayout = MLXArray.zeros([32, 4, 1], dtype: .bfloat16)
+        let sanitizedMLX = model.sanitize(weights: [
+            "language_model.model.layers.1.ple.conv_weight": mlxLayout
+        ])
+        #expect(sanitizedMLX["language_model.model.layers.1.ple.conv_weight"] == nil)
+        #expect(sanitizedMLX["language_model.model.layers.1.ple.conv1d.weight"]?.shape == [32, 4, 1])
+
+        let ptLayout = MLXArray.zeros([32, 1, 4], dtype: .bfloat16)
+        let sanitizedPT = model.sanitize(weights: [
+            "language_model.model.layers.1.ple.conv_weight": ptLayout
+        ])
+        #expect(sanitizedPT["language_model.model.layers.1.ple.conv1d.weight"]?.shape == [32, 4, 1])
+    }
+
+    @Test("QwenMTPSidecar infers mixed-precision 4-bit g32 and 8-bit g64 from logical input dims")
+    func sidecarInfersMixedPrecision4BitG32And8BitG64() throws {
+        let sidecar = QwenMTPSidecar(file: "mtp.safetensors", groupSize: 64)
+        let weights: [String: MLXArray] = [
+            "layers.0.self_attn.q_proj.weight": MLXArray.zeros([128, 320], dtype: .uint32),
+            "layers.0.self_attn.q_proj.scales": MLXArray.ones([128, 80], dtype: .bfloat16),
+            "layers.0.self_attn.q_proj.biases": MLXArray.zeros([128, 80], dtype: .bfloat16),
+            "layers.0.mlp.gate.weight": MLXArray.zeros([16, 640], dtype: .uint32),
+            "layers.0.mlp.gate.scales": MLXArray.ones([16, 40], dtype: .bfloat16),
+            "layers.0.mlp.gate.biases": MLXArray.zeros([16, 40], dtype: .bfloat16),
+            "layers.0.mlp.switch_mlp.down_proj.weight": MLXArray.zeros([4, 2560, 80], dtype: .uint32),
+            "layers.0.mlp.switch_mlp.down_proj.scales": MLXArray.ones([4, 2560, 20], dtype: .bfloat16),
+            "layers.0.mlp.switch_mlp.down_proj.biases": MLXArray.zeros([4, 2560, 20], dtype: .bfloat16),
+        ]
+        let dims: [String: Int] = [
+            "layers.0.self_attn.q_proj": 2560,
+            "layers.0.mlp.gate": 2560,
+            "layers.0.mlp.switch_mlp.down_proj": 640,
+        ]
+        let scaled = Set(dims.keys)
+        let quant = try QwenMTPSidecar.inferredQuantization(
+            sidecar: sidecar,
+            explicit: nil,
+            weights: weights,
+            scaledPaths: scaled,
+            logicalInputDims: dims,
+            invalid: { Qwen4ExpInlineMTPError.invalidConfiguration($0) },
+            missing: { Qwen4ExpInlineMTPError.missingQuantization($0) })
+        let qProj = quant?.quantization(layer: "layers.0.self_attn.q_proj")
+        #expect(qProj?.bits == 4)
+        #expect(qProj?.groupSize == 32)
+        let gate = quant?.quantization(layer: "layers.0.mlp.gate")
+        #expect(gate?.bits == 8)
+        #expect(gate?.groupSize == 64)
+        let switchDown = quant?.quantization(layer: "layers.0.mlp.switch_mlp.down_proj")
+        #expect(switchDown?.bits == 4)
+        #expect(switchDown?.groupSize == 32)
+    }
+
+    @Test("Qwen4Exp PLE mmap loads monolithic grant-ai ngram-table.safetensors sidecar")
+    func qwen4ExpPLEMonolithicNgramSidecarMmapGather() throws {
+        var text = Qwen4ExpTextConfiguration()
+        text.hiddenLayers = 2
+        text.pleLayerIds = [2]
+        text.ngramSize = 3
+        text.headsPerNgram = 2
+        text.pleEmbedDim = 128
+        text.ngramVocabSizeBase = 10
+        text.makeNgramVocabSizeDivisibleBy = 16
+        text.splitNgramParts = 4
+        let tables = Qwen4ExpNGramTables(text, pleIndex: 0)
+        let rows = tables.paddedVocabSize
+        let headDim = tables.headEmbedDim
+        #expect(headDim == 32)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-ngram-sidecar-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            Qwen4ExpPLEResidency.reset()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let config: [String: Any] = [
+            "model_type": "qwen4_exp",
+            "mlx_lm_extra_tensors": ["ngram_file": "ngram-table.safetensors"],
+        ]
+        try JSONSerialization.data(withJSONObject: config)
+            .write(to: dir.appendingPathComponent("config.json"))
+
+        let rawFloat = MLXArray(
+            (0 ..< (rows * headDim)).map { Float($0 % 17) * 0.125 - 1.0 },
+            [rows, headDim]
+        ).asType(.bfloat16)
+        let (qWeight, qScales, qBiases) = quantized(rawFloat, groupSize: 32, bits: 4, mode: .affine)
+        let sidecarURL = dir.appendingPathComponent("ngram-table.safetensors")
+        try MLX.save(
+            arrays: [
+                "ngram.weight": qWeight,
+                "ngram.scales": qScales,
+                "ngram.biases": qBiases!,
+            ],
+            metadata: ["ngram_bits": "4", "ngram_group_size": "32"],
+            url: sidecarURL)
+
+        Qwen4ExpPLEResidency.modelDirectory = dir
+        let embedding = Qwen4ExpNGramEmbedding(text, layerIndex: 1, pleIndex: 0, mmap: true)
+        defer { embedding.releaseExternalResources() }
+        try embedding.validateExternalResources()
+
+        let expectedFull = dequantized(
+            qWeight, scales: qScales, biases: qBiases, groupSize: 32, bits: 4, mode: .affine
+        ).asType(.bfloat16)
+        let sampleIds = [0, 3, rows - 1, 7]
+        let gathered = embedding.gather(ids: [sampleIds])
+        let expected = expectedFull[MLXArray(sampleIds)].reshaped(1, tables.embedDim)
+        eval(gathered, expected)
+        #expect(allClose(gathered, expected, rtol: 0, atol: 0).item(Bool.self))
+
+        let deferred = try #require(embedding.deferredGather(tokenRows: 1))
+        deferred.fill(sampleIds)
+        eval(deferred.values)
+        #expect(allClose(deferred.values, expected, rtol: 0, atol: 0).item(Bool.self))
     }
 }

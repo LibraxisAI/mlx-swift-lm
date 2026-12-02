@@ -310,13 +310,23 @@ extension Array where Element == OpenAIChatMessage {
     fileprivate func insertingResponseFormatInstruction(_ instruction: String)
         -> [OpenAIChatMessage]
     {
-        let message = OpenAIChatMessage(
-            role: .system,
-            content: .text(instruction)
-        )
-        let insertionIndex = firstIndex { $0.role != .system } ?? endIndex
         var messages = self
-        messages.insert(message, at: insertionIndex)
+        if let lastLeadingSystemIndex = messages.prefix(while: { $0.role == .system }).indices.last
+        {
+            let existing = messages[lastLeadingSystemIndex]
+            let existingText = existing.textContent
+            let merged = existingText.isEmpty ? instruction : "\(existingText)\n\n\(instruction)"
+            messages[lastLeadingSystemIndex] = OpenAIChatMessage(
+                role: .system,
+                content: .text(merged),
+                name: existing.name
+            )
+            return messages
+        }
+        messages.insert(
+            OpenAIChatMessage(role: .system, content: .text(instruction)),
+            at: 0
+        )
         return messages
     }
 }
