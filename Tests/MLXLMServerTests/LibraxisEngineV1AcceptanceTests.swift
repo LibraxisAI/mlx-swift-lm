@@ -3,6 +3,9 @@
 import Foundation
 import Hummingbird
 import HummingbirdTesting
+import MLX
+import MLXLMCommon
+import MLXNN
 import Testing
 
 @testable import MLXLMServer
@@ -117,6 +120,71 @@ struct LibraxisEngineV1AcceptanceTests {
             }
         }
     }
+
+    @Test("MLXCBv2ServerEngine clamps maxConcurrency to Qwen4 batch capability rows")
+    func cbv2ClampsConcurrencyForQwen4BatchPolicy() {
+        let serialQwen4 = StubQwen4BatchModel(batchedEnabled: false)
+        let batchedQwen4 = StubQwen4BatchModel(batchedEnabled: true)
+        let plainModel = StubPlainModel()
+
+        #expect(
+            MLXCBv2ServerEngine.effectiveMaxConcurrency(
+                requested: 8, contextModel: serialQwen4, hooksModel: serialQwen4) == 1)
+        #expect(
+            MLXCBv2ServerEngine.effectiveMaxConcurrency(
+                requested: 8, contextModel: batchedQwen4, hooksModel: batchedQwen4)
+                == CBv2Qwen4BatchPolicy.maximumCandidateRows)
+        #expect(
+            MLXCBv2ServerEngine.effectiveMaxConcurrency(
+                requested: 2, contextModel: batchedQwen4, hooksModel: batchedQwen4) == 2)
+        #expect(
+            MLXCBv2ServerEngine.effectiveMaxConcurrency(
+                requested: 8, contextModel: plainModel, hooksModel: serialQwen4) == 1)
+        #expect(
+            MLXCBv2ServerEngine.effectiveMaxConcurrency(
+                requested: 8, contextModel: plainModel, hooksModel: plainModel) == 8)
+    }
+
+    @Test("MLXServer.advertisedModelID strips local filesystem paths without leaking host dirs")
+    func advertisedModelIDSanitizesLocalPaths() {
+        #expect(
+            MLXServer.advertisedModelID(
+                for: "/Users/polyversai/.cache/huggingface/hub/models--libraxisai--whisper-large-v3-mlx-q8/snapshots/5d93afbef880702ff2a7f102353b133068444990"
+            ) == "libraxisai/whisper-large-v3-mlx-q8")
+        #expect(
+            MLXServer.advertisedModelID(for: "/tmp/local-whisper-model") == "local-whisper-model")
+        #expect(
+            MLXServer.advertisedModelID(for: "libraxisai/whisper-large-v3-mlx-q8")
+                == "libraxisai/whisper-large-v3-mlx-q8")
+    }
+}
+
+private final class StubPlainModel: Module, LanguageModel, KVCacheDimensionProvider {
+    var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray { inputs }
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult { .tokens(input.text) }
+}
+
+private final class StubQwen4BatchModel: Module, LanguageModel, KVCacheDimensionProvider,
+    CBv2Qwen4BatchCapabilityConfiguring
+{
+    var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
+    var cbv2Qwen4BatchedAttentionEnabled: Bool
+    init(batchedEnabled: Bool) { self.cbv2Qwen4BatchedAttentionEnabled = batchedEnabled }
+    func cbv2ConfigureQwen4BatchedAttention(enabled: Bool) throws {
+        cbv2Qwen4BatchedAttentionEnabled = enabled
+    }
+    func cbv2InstallQwen4BatchedAttention(enabled: Bool) throws {
+        cbv2Qwen4BatchedAttentionEnabled = enabled
+    }
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray { inputs }
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult { .tokens(input.text) }
 }
 
 private struct AcceptanceStubEngine: MLXServerEngine {

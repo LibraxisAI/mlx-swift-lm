@@ -137,8 +137,15 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     permitsPagedStorage: isPaged)
                 : nil
 
+            let requestedConcurrency = maxConcurrency ?? 4
+            let effectiveConcurrency = Self.effectiveMaxConcurrency(
+                requested: requestedConcurrency,
+                contextModel: context.model,
+                hooksModel: hooks.model
+            )
+
             let status =
-                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), vision=\(causalVisionCapable), maxConcurrency=\(maxConcurrency ?? 4), kvMB=\(totalCapacity / (1 << 20))).\n"
+                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20))).\n"
             FileHandle.standardError.write(Data(status.utf8))
 
             let built = EngineV2(
@@ -149,7 +156,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     caches: caches, permitsCausalMedia: causalVisionCapable),
                 detokenizerFactory: CBv2TextDetokenizerFactory(tokenizer: context.tokenizer),
                 schedulerConfig: .init(
-                    maxConcurrentRequests: maxConcurrency ?? 4,
+                    maxConcurrentRequests: effectiveConcurrency,
                     enablePrefixCache: enablePrefixCache),
                 prefixCache: attentionPrefixCache,
                 hybridPrefixCache: hybridPrefixCache,
@@ -160,6 +167,20 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
         self.engine = engine
         self.supportsCausalVision = supportsCausalVision
+    }
+
+    static func effectiveMaxConcurrency(
+        requested: Int,
+        contextModel: any LanguageModel,
+        hooksModel: any LanguageModel
+    ) -> Int {
+        let clampedRequested = max(1, requested)
+        if let batchCap = (contextModel as? any CBv2Qwen4BatchCapabilityConfiguring)
+            ?? (hooksModel as? any CBv2Qwen4BatchCapabilityConfiguring)
+        {
+            return max(1, min(clampedRequested, batchCap.cbv2Qwen4MaximumBatchRows))
+        }
+        return clampedRequested
     }
 
     public func availableModels() async throws -> [MLXServerModel] {

@@ -17,7 +17,7 @@ public enum MLXServer {
             preferCBv2Text: configuration.batchV2
         )
         let containerEngine = MLXModelContainerEngine(
-            modelID: configuration.servedModelName ?? configuration.model,
+            modelID: configuration.servedModelName ?? advertisedModelID(for: configuration.model),
             model: loaded.model,
             modelType: configuration.modelType,
             supportsVision: loaded.supportsVision,
@@ -30,7 +30,7 @@ public enum MLXServer {
                 configuration: modelConfiguration(for: embeddingModelID)
             )
             embeddingEngine = MLXEmbedderContainerEngine(
-                modelID: embeddingModelID,
+                modelID: advertisedModelID(for: embeddingModelID),
                 model: embeddingModel
             )
         } else {
@@ -61,7 +61,7 @@ public enum MLXServer {
                 configuration: modelConfiguration(for: whisperModelID)
             )
             whisperEngine = MLXWhisperContainerEngine(
-                modelID: whisperModelID,
+                modelID: advertisedModelID(for: whisperModelID),
                 engine: whisperModel
             )
         } else {
@@ -111,5 +111,30 @@ public enum MLXServer {
         }
 
         return .init(id: idOrPath, revision: revision)
+    }
+
+    /// Sanitizes local filesystem paths so `/v1/models` never leaks host directories.
+    /// Recognizes Hugging Face hub snapshot layouts (`models--org--repo/snapshots/<rev>`)
+    /// and restores `org/repo`; other local paths fall back to their final directory name.
+    static func advertisedModelID(for idOrPath: String) -> String {
+        let trimmed = idOrPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.hasPrefix("./")
+            || trimmed.hasPrefix("../")
+        else {
+            return trimmed
+        }
+        let components = URL(fileURLWithPath: trimmed).standardized.pathComponents
+        if let modelsComponent = components.last(where: { $0.hasPrefix("models--") }) {
+            let repoPart = String(modelsComponent.dropFirst("models--".count))
+            let segments = repoPart.components(separatedBy: "--").filter { !$0.isEmpty }
+            if segments.count >= 2 {
+                return segments.joined(separator: "/")
+            }
+            if let only = segments.first {
+                return only
+            }
+        }
+        let base = URL(fileURLWithPath: trimmed).standardized.lastPathComponent
+        return base.isEmpty ? trimmed : base
     }
 }
