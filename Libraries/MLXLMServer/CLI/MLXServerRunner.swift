@@ -52,9 +52,23 @@ public enum MLXServer {
         } else {
             embeddingEngine = nil
         }
+
+        let whisperEngine: MLXWhisperContainerEngine?
+        if let whisperModelID = configuration.whisperModel {
+            let whisperModel = try await MLXServerWhisperLoader.load(
+                configuration: modelConfiguration(for: whisperModelID)
+            )
+            whisperEngine = MLXWhisperContainerEngine(
+                modelID: whisperModelID,
+                engine: whisperModel
+            )
+        } else {
+            whisperEngine = nil
+        }
         let service = MLXOpenAIService(
             engine: engine,
             embeddingEngine: embeddingEngine,
+            whisperEngine: whisperEngine,
             defaultReasoningParser: configuration.reasoningParser
         )
         let app = MLXServerApplication.buildApplication(

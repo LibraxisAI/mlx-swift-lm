@@ -6,6 +6,7 @@ import MLXLMCommon
 public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
     case responseNotFound(String)
     case embeddingsNotConfigured
+    case transcriptionsNotConfigured
     case invalidResponseFormatOutput(String)
     case multipleToolCallsNotAllowed
     /// A `response_format` completion that stopped at `max_tokens` before its
@@ -21,6 +22,9 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
         case .embeddingsNotConfigured:
             return
                 "Embeddings require an embedding model engine; this server instance was started without one."
+        case .transcriptionsNotConfigured:
+            return
+                "Transcriptions require a Whisper model; this server instance was started without --whisper-model."
         case .invalidResponseFormatOutput(let message):
             return "Generated output did not satisfy response_format: \(message)"
         case .responseFormatCutOffByMaxTokens:
@@ -51,6 +55,7 @@ public struct MLXOpenAIService: Sendable {
 
     private let engine: any MLXServerEngine
     private let embeddingEngine: (any MLXEmbeddingServerEngine)?
+    private let whisperEngine: (any MLXWhisperServerEngine)?
     private let responseStore: InMemoryResponseStore
     private let metrics: ServerMetrics
     private let defaultReasoningParser: ReasoningParserFormat?
@@ -59,6 +64,7 @@ public struct MLXOpenAIService: Sendable {
     public init(
         engine: any MLXServerEngine,
         embeddingEngine: (any MLXEmbeddingServerEngine)? = nil,
+        whisperEngine: (any MLXWhisperServerEngine)? = nil,
         responseStore: InMemoryResponseStore = .init(),
         metrics: ServerMetrics = .init(),
         defaultReasoningParser: ReasoningParserFormat? = nil,
@@ -68,6 +74,7 @@ public struct MLXOpenAIService: Sendable {
     ) {
         self.engine = engine
         self.embeddingEngine = embeddingEngine
+        self.whisperEngine = whisperEngine
         self.responseStore = responseStore
         self.metrics = metrics
         self.defaultReasoningParser = defaultReasoningParser
@@ -79,6 +86,9 @@ public struct MLXOpenAIService: Sendable {
         var models = try await engine.availableModels()
         if let embeddingEngine {
             models.append(contentsOf: try await embeddingEngine.availableModels())
+        }
+        if let whisperEngine {
+            models.append(contentsOf: try await whisperEngine.availableModels())
         }
         return .init(
             data: models.map { model in
@@ -454,6 +464,28 @@ public struct MLXOpenAIService: Sendable {
         do {
             let response = try await embeddingEngine.createEmbedding(request: request)
             await metrics.recordUsage(response.usage)
+            return response
+        } catch {
+            await metrics.recordError()
+            throw error
+        }
+    }
+
+    public func createTranscription(
+        request: OpenAITranscriptionRequest
+    ) async throws -> OpenAITranscriptionResponse {
+        await metrics.recordOtherRequest()
+        guard let whisperEngine else {
+            await metrics.recordError()
+            throw MLXOpenAIServiceError.transcriptionsNotConfigured
+        }
+        do {
+            let response = try await whisperEngine.createTranscription(request: request)
+            await metrics.recordUsage(
+                OpenAIUsage(
+                    promptTokens: response.usage.promptTokens,
+                    completionTokens: response.usage.generationTokens
+                ))
             return response
         } catch {
             await metrics.recordError()

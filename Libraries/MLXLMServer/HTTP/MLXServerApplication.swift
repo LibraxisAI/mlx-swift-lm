@@ -65,6 +65,7 @@ public enum MLXServerApplication {
         registerResponseRoutes(router, service: service)
         registerTokenRoutes(router, service: service)
         registerEmbeddingRoutes(router, service: service)
+        registerTranscriptionRoutes(router, service: service)
 
         return router
     }
@@ -228,6 +229,61 @@ public enum MLXServerApplication {
         router.post("/embeddings", use: handler)
         router.post("/embedding", use: handler)
     }
+
+    private static func registerTranscriptionRoutes(
+        _ router: Router<BasicRequestContext>,
+        service: MLXOpenAIService
+    ) {
+        let handler:
+            @Sendable (Request, BasicRequestContext) async throws -> Response =
+            { request, _ in
+                let boundary = try MultipartFormParser.boundary(
+                    fromContentType: request.headers[.contentType])
+                let body = try await collectBody(request, upTo: MultipartFormParser.maxBytes)
+                let transcriptionRequest = try MultipartFormParser.transcriptionRequest(
+                    from: MultipartFormParser.parse(body: body, boundary: boundary))
+                do {
+                    let transcription = try await service.createTranscription(
+                        request: transcriptionRequest)
+                    switch transcription.responseFormat {
+                    case .text:
+                        return textResponse(
+                            transcription.text, contentType: "text/plain; charset=utf-8")
+                    case .json:
+                        return try jsonResponse(transcription.jsonResponse())
+                    case .verboseJSON:
+                        return try jsonResponse(transcription.verboseResponse())
+                    }
+                } catch MLXOpenAIServiceError.transcriptionsNotConfigured {
+                    return try jsonResponse(
+                        OpenAIErrorResponse(
+                            message: MLXOpenAIServiceError.transcriptionsNotConfigured
+                                .localizedDescription,
+                            type: "unsupported_endpoint",
+                            code: "transcriptions_not_configured"
+                        ),
+                        status: .notImplemented
+                    )
+                }
+            }
+        router.post("/v1/audio/transcriptions", use: handler)
+        router.post("/audio/transcriptions", use: handler)
+    }
+}
+
+/// Reads the whole request body, refusing one larger than `limit` bytes.
+private func collectBody(_ request: Request, upTo limit: Int) async throws -> Data {
+    if let declared = request.headers[.contentLength].flatMap({ Int($0) }), declared > limit {
+        throw MultipartFormError.bodyTooLarge(limit: limit)
+    }
+    var data = Data()
+    for try await buffer in request.body {
+        guard data.count + buffer.readableBytes <= limit else {
+            throw MultipartFormError.bodyTooLarge(limit: limit)
+        }
+        data.append(contentsOf: buffer.readableBytesView)
+    }
+    return data
 }
 
 private func jsonResponse<T: Encodable>(

@@ -11,6 +11,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var toolCallParser: String?
     public var reasoningParser: ReasoningParserFormat?
     public var embeddingModel: String?
+    public var whisperModel: String?
 
     public init(
         model: String,
@@ -20,7 +21,8 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         modelType: String? = nil,
         toolCallParser: String? = nil,
         reasoningParser: ReasoningParserFormat? = nil,
-        embeddingModel: String? = nil
+        embeddingModel: String? = nil,
+        whisperModel: String? = nil
     ) {
         self.model = model
         self.revision = revision
@@ -30,6 +32,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         self.toolCallParser = toolCallParser
         self.reasoningParser = reasoningParser
         self.embeddingModel = embeddingModel
+        self.whisperModel = whisperModel
     }
 }
 
@@ -71,6 +74,7 @@ public enum MLXServerCLI {
         var modelType = environment["MLX_SERVER_MODEL_TYPE"]
         var toolCallParser = environment["MLX_SERVER_TOOL_CALL_PARSER"]
         var embeddingModel = environment["MLX_SERVER_EMBEDDING_MODEL"]
+        var whisperModel = environment["MLX_SERVER_WHISPER_MODEL"]
         var reasoningParser: ReasoningParserFormat?
         if let raw = environment["MLX_SERVER_REASONING_PARSER"] {
             reasoningParser = try decodeReasoningParser(raw)
@@ -105,6 +109,8 @@ public enum MLXServerCLI {
                 )
             case "--embedding-model":
                 embeddingModel = try value(after: option, arguments: arguments, index: &index)
+            case "--whisper-model":
+                whisperModel = try value(after: option, arguments: arguments, index: &index)
             default:
                 if option.hasPrefix("-") {
                     throw MLXServerCLIError.unknownOption(option)
@@ -123,7 +129,8 @@ public enum MLXServerCLI {
                 modelType: modelType,
                 toolCallParser: toolCallParser,
                 reasoningParser: reasoningParser,
-                embeddingModel: embeddingModel
+                embeddingModel: embeddingModel,
+                whisperModel: whisperModel
             )
         )
     }
@@ -140,13 +147,14 @@ public enum MLXServerCLI {
               --tool-call-parser <parser>  auto, json, lfm2, xml_function, glm4, gemma, gemma4, kimi_k2, minimax_m2, mistral, llama3_json, harmony
               --reasoning-parser <parser>  none, deepseek_r1, qwen3, harmony
               --embedding-model <id>       Optional embedding model id for /v1/embeddings
+              --whisper-model <id-or-path> Optional Whisper model for /v1/audio/transcriptions
               --list-routes                Print the server route manifest
           -h, --help                       Print this help
 
         Environment:
           MLX_SERVER_MODEL, MLX_SERVER_REVISION, MLX_SERVER_HOST, MLX_SERVER_PORT,
           MLX_SERVER_MODEL_TYPE, MLX_SERVER_TOOL_CALL_PARSER, MLX_SERVER_REASONING_PARSER,
-          MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_ENGINE_KIND
+          MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_WHISPER_MODEL, MLX_SERVER_ENGINE_KIND
         """
 
     private static func value(
