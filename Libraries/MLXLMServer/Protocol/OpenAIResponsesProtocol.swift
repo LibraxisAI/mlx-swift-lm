@@ -69,6 +69,56 @@ public struct OpenAIResponseReasoningOptions: Codable, Sendable, Equatable {
     }
 }
 
+public struct OpenAIResponseTextFormat: Codable, Sendable, Equatable {
+    public var type: OpenAIResponseFormatType
+    public var name: String?
+    public var description: String?
+    public var schema: JSONValue?
+    public var strict: Bool?
+
+    public init(
+        type: OpenAIResponseFormatType,
+        name: String? = nil,
+        description: String? = nil,
+        schema: JSONValue? = nil,
+        strict: Bool? = nil
+    ) {
+        self.type = type
+        self.name = name
+        self.description = description
+        self.schema = schema
+        self.strict = strict
+    }
+
+    var responseFormat: OpenAIResponseFormat {
+        switch type {
+        case .text:
+            .text()
+        case .jsonObject:
+            .jsonObject()
+        case .jsonSchema:
+            .init(
+                type: .jsonSchema,
+                jsonSchema: schema.map {
+                    .init(name: name, description: description, strict: strict, schema: $0)
+                }
+            )
+        }
+    }
+}
+
+public struct OpenAIResponseTextOptions: Codable, Sendable, Equatable {
+    public var format: OpenAIResponseTextFormat?
+
+    public init(format: OpenAIResponseTextFormat? = nil) {
+        self.format = format
+    }
+
+    public func asResponseFormat() -> OpenAIResponseFormat? {
+        format?.responseFormat
+    }
+}
+
 public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
     public var model: String
     public var input: OpenAIResponseInput
@@ -77,6 +127,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
     public var toolChoice: OpenAIToolChoice?
     public var parallelToolCalls: Bool?
     public var reasoning: OpenAIResponseReasoningOptions?
+    public var text: OpenAIResponseTextOptions?
     public var stream: Bool?
     public var store: Bool?
     public var temperature: Float?
@@ -92,6 +143,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         case toolChoice = "tool_choice"
         case parallelToolCalls = "parallel_tool_calls"
         case reasoning
+        case text
         case stream
         case store
         case temperature
@@ -108,6 +160,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         toolChoice: OpenAIToolChoice? = nil,
         parallelToolCalls: Bool? = nil,
         reasoning: OpenAIResponseReasoningOptions? = nil,
+        text: OpenAIResponseTextOptions? = nil,
         stream: Bool? = nil,
         store: Bool? = nil,
         temperature: Float? = nil,
@@ -122,6 +175,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         self.toolChoice = toolChoice
         self.parallelToolCalls = parallelToolCalls
         self.reasoning = reasoning
+        self.text = text
         self.stream = stream
         self.store = store
         self.temperature = temperature
@@ -139,6 +193,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
             parallelToolCalls: parallelToolCalls,
             reasoningParser: reasoning?.parser,
             reasoning: reasoning.flatMap(\.effort).map { .init(effort: $0) },
+            responseFormat: text?.asResponseFormat(),
             stream: stream,
             temperature: temperature,
             topP: topP,
@@ -248,25 +303,62 @@ public struct OpenAIResponseOutputItem: Codable, Sendable, Equatable {
 }
 
 public struct OpenAIResponseUsage: Codable, Sendable, Equatable {
+    public struct OutputTokenDetails: Codable, Sendable, Equatable {
+        public var reasoningTokens: Int
+
+        private enum CodingKeys: String, CodingKey { case reasoningTokens = "reasoning_tokens" }
+
+        public init(reasoningTokens: Int = 0) { self.reasoningTokens = max(0, reasoningTokens) }
+    }
+
     public var inputTokens: Int
     public var outputTokens: Int
     public var totalTokens: Int
     public var inputTokensDetails: OpenAICachedTokenDetails?
+    public var outputTokensDetails: OutputTokenDetails
 
     private enum CodingKeys: String, CodingKey {
         case inputTokens = "input_tokens"
         case outputTokens = "output_tokens"
         case totalTokens = "total_tokens"
         case inputTokensDetails = "input_tokens_details"
+        case outputTokensDetails = "output_tokens_details"
     }
 
-    public init(inputTokens: Int, outputTokens: Int, cachedInputTokens: Int? = nil) {
+    public init(
+        inputTokens: Int,
+        outputTokens: Int,
+        cachedInputTokens: Int? = nil,
+        reasoningTokens: Int? = nil
+    ) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.totalTokens = inputTokens + outputTokens
         self.inputTokensDetails = cachedInputTokens.map {
             .init(cachedTokens: min(max(0, $0), max(0, inputTokens)))
         }
+        self.outputTokensDetails = .init(reasoningTokens: reasoningTokens ?? 0)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        inputTokens = try container.decode(Int.self, forKey: .inputTokens)
+        outputTokens = try container.decode(Int.self, forKey: .outputTokens)
+        totalTokens = try container.decode(Int.self, forKey: .totalTokens)
+        inputTokensDetails = try container.decodeIfPresent(
+            OpenAICachedTokenDetails.self, forKey: .inputTokensDetails)
+        outputTokensDetails = try container.decodeIfPresent(
+            OutputTokenDetails.self, forKey: .outputTokensDetails) ?? .init()
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(inputTokens, forKey: .inputTokens)
+        try container.encode(outputTokens, forKey: .outputTokens)
+        try container.encode(totalTokens, forKey: .totalTokens)
+        try container.encode(
+            inputTokensDetails ?? .init(cachedTokens: 0), forKey: .inputTokensDetails)
+        try container.encode(outputTokensDetails, forKey: .outputTokensDetails)
     }
 
     public init(chatUsage: OpenAIUsage) {

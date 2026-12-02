@@ -1,0 +1,477 @@
+// 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+
+/// ContinuousBatchingV2 serving for the text models with native cache geometry.
+public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
+    private static let defaultKVCacheBytes = 2 << 30
+
+    private let fallback: MLXModelContainerEngine
+    private let engine: EngineV2?
+    private let prefixCacheEnabled: Bool
+    private let requestIDs = RequestIDs()
+
+    /// `false` means this loaded model is intentionally served by the generic engine.
+    public var usesBatching: Bool { engine != nil }
+
+    public init(
+        fallback: MLXModelContainerEngine,
+        maxConcurrency: Int? = nil,
+        kvCacheMB: Int? = nil,
+        enablePrefixCache: Bool = false
+    ) async throws {
+        self.fallback = fallback
+        self.prefixCacheEnabled = enablePrefixCache
+        if let maxConcurrency, maxConcurrency <= 0 {
+            throw MLXServerCLIError.invalidPositiveInteger(
+                "--max-concurrency", String(maxConcurrency))
+        }
+        let totalCapacity = try Self.kvCapacity(kvCacheMB)
+        let cacheCapacity = enablePrefixCache ? totalCapacity / 8 : 0
+        let residentCapacity = totalCapacity - cacheCapacity
+        self.engine = try await fallback.model.perform { context -> EngineV2? in
+            guard !fallback.supportsVision, let hooks = Self.hooks(for: context.model) else {
+                return nil
+            }
+            let backend = CBv2ContiguousKVBackend(config: .init(bytesCapacity: residentCapacity))
+            let capabilities =
+                (hooks.model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities
+                ?? .attentionOnly
+            guard EngineV2.backendCapabilityViolation(
+                capabilities: capabilities, backend: backend) == nil
+            else { return nil }
+            let caches: [any CBv2AttendingLayerCache]
+            do {
+                caches = try hooks.makeCaches { layerIndex, kind in
+                    CBv2LayerCache(layerIndex: layerIndex, kind: kind)
+                }
+            } catch Gemma4TextModel.CBv2CompatibilityError.fullyBidirectionalAttentionUnsupported {
+                return nil
+            }
+            return EngineV2(
+                model: CBv2SteppableLanguageModelAdapter(hooks.model),
+                layerKinds: hooks.layerKinds,
+                backend: backend,
+                cacheProvider: CBv2LayerCacheBank(caches: caches),
+                detokenizerFactory: CBv2TextDetokenizerFactory(tokenizer: context.tokenizer),
+                schedulerConfig: .init(
+                    maxConcurrentRequests: maxConcurrency ?? 4,
+                    enablePrefixCache: enablePrefixCache),
+                prefixCache: enablePrefixCache
+                    ? PrefixCacheV2(config: .init(
+                        scopeID: "mlx-server-loopback", maxBytes: cacheCapacity))
+                    : nil,
+                reasoningBudgetsEnabled: true)
+        }
+    }
+
+    public func availableModels() async throws -> [MLXServerModel] {
+        try await fallback.availableModels()
+    }
+
+    public func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
+        try await fallback.tokenize(request)
+    }
+
+    public func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
+        try await fallback.detokenize(request)
+    }
+
+    public func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
+        try await fallback.applyTemplate(request)
+    }
+
+    public func shutdown() async {
+        await engine?.shutdown()
+    }
+
+    public func streamChatCompletion(
+        request: OpenAIChatCompletionRequest
+    ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
+        guard let engine else {
+            return try await fallback.streamChatCompletion(request: request)
+        }
+        if request.messages.contains(where: { $0.content.hasMedia }) {
+            throw MLXModelContainerEngineError.mediaUnsupported
+        }
+
+        try await fallback.validateToolParserOverride(for: request)
+        let userInput = try fallback.prepareUserInput(for: request)
+        let maxTokens = request.maxTokens ?? 1_024
+        let effort = try MLXModelContainerEngine.reasoningEffort(for: request)
+        let guided = fallback.guided
+        let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
+            let input = try await context.processor.prepare(input: input)
+            let promptTokens = input.text.tokens.asArray(Int.self)
+            let format = context.configuration.toolCallFormat ?? .json
+            if request.responseFormat?.requiresJSONOutput == true {
+                guard let primaryEOS = context.tokenizer.eosTokenId else {
+                    throw MLXCBv2ServerEngineError.missingEOSToken
+                }
+                let constraint = try await guided.tokenConstraint(
+                    for: request.responseFormat,
+                    tokenizer: context.tokenizer,
+                    configuration: context.configuration,
+                    maxTokens: maxTokens,
+                    fallbackTokenID: primaryEOS)
+                return PreparedRequest(
+                    promptTokens: promptTokens,
+                    stopTokens: [primaryEOS],
+                    stopStrings: [],
+                    tokenConstraint: constraint,
+                    reasoningBudget: nil,
+                    reasoningConfig: nil,
+                    toolFormat: format,
+                    tokenizer: context.tokenizer)
+            }
+            var stopTokens = context.configuration.eosTokenIds
+            if let primaryEOS = context.tokenizer.eosTokenId { stopTokens.insert(primaryEOS) }
+            for token in context.configuration.extraEOSTokens {
+                if let id = Self.atomicTokenID(token, tokenizer: context.tokenizer) {
+                    stopTokens.insert(id)
+                }
+            }
+            let stopStrings = context.configuration.effectiveStopStrings
+                .union(request.stop ?? []).sorted()
+            return PreparedRequest(
+                promptTokens: promptTokens,
+                stopTokens: stopTokens,
+                stopStrings: stopStrings,
+                tokenConstraint: nil,
+                reasoningBudget: Self.reasoningBudget(
+                    effort: effort,
+                    configuration: context.configuration,
+                    tokenizer: context.tokenizer,
+                    promptTokens: promptTokens,
+                    maxTokens: maxTokens),
+                reasoningConfig: MLXModelContainerEngine.taggedReasoningConfig(
+                    for: request.reasoningParser, configuration: context.configuration),
+                toolFormat: format,
+                tokenizer: context.tokenizer)
+        }
+
+        try Task.checkCancellation()
+        let id = requestIDs.next()
+        var cbv2Request = CBv2Request(
+            id: id,
+            promptTokens: prepared.promptTokens,
+            sampling: Self.sampling(for: request),
+            maxTokens: maxTokens,
+            stopTokens: prepared.stopTokens,
+            stopStrings: prepared.stopStrings,
+            prefixCacheEnabled: prefixCacheEnabled,
+            tokenConstraint: prepared.tokenConstraint)
+        cbv2Request.reasoningBudget = prepared.reasoningBudget
+        let events = try engine.submit(cbv2Request)
+        let toolHandler = prepared.tokenConstraint == nil && request.tools?.isEmpty == false
+            ? BatchedToolStreamHandler(
+                format: prepared.toolFormat,
+                tools: request.tools?.map { $0.toolSpec() },
+                streaming: request.streamToolCallDeltas
+                    ? .init(exposesName: { _ in true })
+                    : nil)
+            : nil
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                var reasoning = prepared.reasoningConfig.map {
+                    MLXModelContainerEngine.reasoningEmitter(
+                        config: $0, tokenizer: prepared.tokenizer,
+                        promptTail: Array(prepared.promptTokens.suffix(64)))
+                }
+                var nextToolCallIndex = 0
+                var activeToolCallIndex: Int?
+
+                func emitText(_ text: String) {
+                    guard !text.isEmpty else { return }
+                    if prepared.tokenConstraint != nil {
+                        continuation.yield(.parsed(.init(content: text, reasoningContent: nil)))
+                    } else if let segments = reasoning?.process(text) {
+                        for segment in segments { continuation.yield(segment.serverEvent) }
+                    } else {
+                        continuation.yield(.content(text))
+                    }
+                }
+
+                func flushReasoning() {
+                    if let segments = reasoning?.finalize() {
+                        for segment in segments { continuation.yield(segment.serverEvent) }
+                    }
+                }
+
+                func beginToolFrame() {
+                    flushReasoning()
+                    reasoning = prepared.reasoningConfig.map { .init(config: $0, primedInside: false) }
+                }
+
+                func emitToolSegment(_ segment: ToolCallStreamSegment) {
+                    switch segment {
+                    case .text(let text):
+                        emitText(text)
+                    case .callStarted(let name):
+                        beginToolFrame()
+                        let index = nextToolCallIndex
+                        activeToolCallIndex = index
+                        nextToolCallIndex += 1
+                        continuation.yield(.toolCallDelta(.init(index: index, name: name)))
+                    case .callArguments(let arguments):
+                        if let index = activeToolCallIndex, !arguments.isEmpty {
+                            continuation.yield(.toolCallDelta(.init(index: index, arguments: arguments)))
+                        }
+                    case .callCompleted(let call, let remaining):
+                        if let index = activeToolCallIndex {
+                            continuation.yield(.toolCallDelta(.init(
+                                index: index, arguments: remaining, completed: call)))
+                        } else {
+                            continuation.yield(.toolCall(call))
+                        }
+                        activeToolCallIndex = nil
+                    case .call(let call):
+                        beginToolFrame()
+                        continuation.yield(.toolCall(call))
+                    case .callFailed:
+                        activeToolCallIndex = nil
+                    }
+                }
+
+                for await event in events {
+                    guard !Task.isCancelled else {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
+                    switch event {
+                    case .delta(let text, _, let logprobs):
+                        if let logprobs {
+                            continuation.yield(.logprobs(
+                                Self.logprobs(logprobs, tokenizer: prepared.tokenizer)))
+                        }
+                        if let toolHandler {
+                            if toolHandler.streamsCalls {
+                                for segment in toolHandler.processChunkSegments(text) {
+                                    emitToolSegment(segment)
+                                }
+                            } else if let visible = toolHandler.processChunk(text) {
+                                emitText(visible)
+                            }
+                        } else {
+                            emitText(text)
+                        }
+                    case .finished(let reason, let usage):
+                        switch reason {
+                        case .stop, .length:
+                            if let toolHandler {
+                                if toolHandler.streamsCalls {
+                                    for segment in toolHandler.finishSegments() {
+                                        emitToolSegment(segment)
+                                    }
+                                } else {
+                                    let calls = toolHandler.finish()
+                                    if let residual = toolHandler.takeResidualText() {
+                                        emitText(residual)
+                                    }
+                                    for call in calls { emitToolSegment(.call(call)) }
+                                }
+                            }
+                            flushReasoning()
+                            continuation.yield(.info(Self.info(usage, reason: reason)))
+                            continuation.finish()
+                        case .cancelled:
+                            continuation.finish(throwing: CancellationError())
+                        case .error(let message), .terminal(_, let message):
+                            continuation.finish(throwing: MLXCBv2ServerEngineError.engine(message))
+                        }
+                        return
+                    }
+                }
+                if Task.isCancelled {
+                    continuation.finish(throwing: CancellationError())
+                } else {
+                    continuation.finish(throwing: MLXCBv2ServerEngineError.missingTerminalEvent)
+                }
+            }
+            continuation.onTermination = { termination in
+                if case .cancelled = termination {
+                    engine.cancel(id)
+                    task.cancel()
+                }
+            }
+        }
+    }
+
+    private static func hooks(for model: any LanguageModel) -> Hooks? {
+        if let model = model as? Gemma4TextModel { return Hooks(model) }
+        if let model = model as? Qwen35Model { return Hooks(model) }
+        if let model = model as? Qwen35TextModel { return Hooks(model) }
+        if let model = model as? GPTOSSModel { return Hooks(model) }
+        return nil
+    }
+
+    private static func sampling(for request: OpenAIChatCompletionRequest) -> CBv2SamplingParams {
+        let parameters = request.generationParameters
+        let bias = (request.logitBias ?? [:]).reduce(into: [Int: Float]()) { result, pair in
+            if let token = Int(pair.key) { result[token] = pair.value }
+        }
+        return .init(
+            temperature: parameters.temperature,
+            topP: parameters.topP,
+            topK: parameters.topK,
+            minP: parameters.minP,
+            repetitionPenalty: parameters.repetitionPenalty ?? 1,
+            frequencyPenalty: parameters.frequencyPenalty ?? 0,
+            presencePenalty: parameters.presencePenalty ?? 0,
+            seed: request.seed,
+            logitBias: bias)
+    }
+
+    private static func reasoningBudget(
+        effort: String?,
+        configuration: ModelConfiguration,
+        tokenizer: any Tokenizer,
+        promptTokens: [Int],
+        maxTokens: Int
+    ) -> CBv2ReasoningBudget? {
+        guard let effort, effort != "none", maxTokens > 2,
+            let reasoning = configuration.reasoningConfig,
+            let open = atomicTokenID(reasoning.startDelimiter, tokenizer: tokenizer),
+            let close = atomicTokenID(reasoning.endDelimiter, tokenizer: tokenizer), open != close
+        else { return nil }
+        let requested: Int
+        switch effort {
+        case "minimal": requested = 16
+        case "low": requested = 64
+        case "medium": requested = 256
+        case "high": requested = 1024
+        default: return nil
+        }
+        let tail = tokenizer.decode(
+            tokenIds: Array(promptTokens.suffix(64)), skipSpecialTokens: false)
+        let startsInsideThought = ReasoningEventEmitter.promptEndsInsideReasoning(
+            renderedPromptTail: tail, config: reasoning)
+        return try? CBv2ReasoningBudget(
+            maximumTokens: min(requested, maxTokens - 2),
+            openTokenID: open,
+            closeTokenID: close,
+            startsInsideThought: startsInsideThought)
+    }
+
+    private static func atomicTokenID(_ text: String, tokenizer: any Tokenizer) -> Int? {
+        if let token = tokenizer.convertTokenToId(text) { return token }
+        let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
+        return tokens.count == 1 ? tokens[0] : nil
+    }
+
+    private static func logprobs(
+        _ logprobs: [CBv2TokenLogprob], tokenizer: any Tokenizer
+    ) -> [OpenAITokenLogprob] {
+        logprobs.map { metadata in
+            .init(
+                token: tokenizer.decode(tokenIds: [metadata.token]), logprob: metadata.logprob, bytes: nil,
+                topLogprobs: metadata.topLogprobs.map {
+                    .init(token: tokenizer.decode(tokenIds: [$0.token]), logprob: $0.logprob, bytes: nil)
+                })
+        }
+    }
+
+    private static func info(
+        _ usage: CBv2Usage, reason: CBv2FinishReason
+    ) -> ServerGenerationInfo {
+        let promptNanos = usage.timing.promptComputedNanos >= usage.timing.prefillFirstLaunchNanos
+            ? usage.timing.promptComputedNanos - usage.timing.prefillFirstLaunchNanos
+            : 0
+        let finished = usage.timing.finishedNanos
+        let generationNanos = finished >= usage.timing.promptComputedNanos
+            ? finished - usage.timing.promptComputedNanos
+            : 0
+        return .init(
+            promptTokens: usage.promptTokens,
+            completionTokens: usage.completionTokens,
+            promptTime: Double(promptNanos) / 1_000_000_000,
+            generationTime: Double(generationNanos) / 1_000_000_000,
+            stopReason: reason == .length ? "length" : "stop",
+            cachedPromptTokens: usage.prefixCachePrefillTokensSaved)
+    }
+
+    private static func kvCapacity(_ megabytes: Int?) throws -> Int {
+        guard let megabytes else { return defaultKVCacheBytes }
+        guard megabytes > 0, megabytes <= Int.max / (1 << 20) else {
+            throw MLXCBv2ServerEngineError.invalidKVCacheMB(megabytes)
+        }
+        return megabytes * (1 << 20)
+    }
+}
+
+private extension MLXCBv2ServerEngine {
+    struct Hooks {
+        let model: any LanguageModel
+        let layerKinds: [CBv2LayerKind]
+        let makeCaches:
+            (@escaping (Int, CBv2LayerKind) throws -> any CBv2AttendingLayerCache) throws ->
+                [any CBv2AttendingLayerCache]
+
+        init(_ model: Gemma4TextModel) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+
+        init(_ model: Qwen35Model) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+
+        init(_ model: Qwen35TextModel) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+
+        init(_ model: GPTOSSModel) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+    }
+
+    struct PreparedRequest: Sendable {
+        let promptTokens: [Int]
+        let stopTokens: Set<Int>
+        let stopStrings: [String]
+        let tokenConstraint: (any CBv2TokenConstraint)?
+        let reasoningBudget: CBv2ReasoningBudget?
+        let reasoningConfig: ReasoningConfig?
+        let toolFormat: ToolCallFormat
+        let tokenizer: any Tokenizer
+    }
+
+    final class RequestIDs: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+
+        func next() -> CBv2RequestID {
+            lock.withLock {
+                value &+= 1
+                return CBv2RequestID(value)
+            }
+        }
+    }
+}
+
+private enum MLXCBv2ServerEngineError: LocalizedError {
+    case invalidKVCacheMB(Int)
+    case missingEOSToken
+    case missingTerminalEvent
+    case engine(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidKVCacheMB(let value): "kvCacheMB must be a positive number of MiB, got \(value)."
+        case .missingEOSToken: "The loaded model does not define an EOS token."
+        case .missingTerminalEvent: "The batching stream ended without a terminal event."
+        case .engine(let message): message
+        }
+    }
+}

@@ -2,30 +2,32 @@
 
 import Foundation
 import HuggingFace
+import MLX
 import MLXHuggingFace
+import MLXLLM
 import MLXLMCommon
+import MLXVLM
 import Tokenizers
 
-/// Single-request server engine backed by `MLXLMCommon.ModelContainer`'s serial actor.
-/// Concurrent ``streamChatCompletion(request:)`` calls serialise; batched
-/// concurrent serving lives downstream in the Darkbloom provider's
-/// ContinuousBatchingV2 bridge, not in this CLI engine.
+/// Container-backed serving for language and vision-language models.
 public struct MLXModelContainerEngine: MLXServerEngine {
     private let modelID: String
-    private let model: ModelContainer
+    let model: ModelContainer
     private let modelType: String?
-    private let defaultToolCallParser: String?
+    let supportsVision: Bool
+    let guided = MLXServerGuidedGeneration()
 
     public init(
         modelID: String,
         model: ModelContainer,
         modelType: String? = nil,
-        defaultToolCallParser: String? = nil
+        defaultToolCallParser: String? = nil,
+        supportsVision: Bool = false
     ) {
         self.modelID = modelID
         self.model = model
         self.modelType = modelType
-        self.defaultToolCallParser = defaultToolCallParser
+        self.supportsVision = supportsVision
     }
 
     public func availableModels() async throws -> [MLXServerModel] {
@@ -35,18 +37,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     public func streamChatCompletion(
         request: OpenAIChatCompletionRequest
     ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
-        // This engine builds its prompt by flattening each message to text via
-        // `chatMessage()`, which discards `image_url`/`video_url` parts. Rather
-        // than accept media and silently ignore it, fail loud — real media
-        // serving lives in the downstream VLM path, not this text-only engine.
-        // Checked before any model state is mutated so a rejected request is a
-        // no-op.
-        if request.messages.contains(where: { $0.content.hasMedia }) {
-            throw MLXModelContainerEngineError.mediaUnsupported
-        }
-
         try Self.validateSamplingControls(request)
-        try Self.validateReasoningControls(request)
+        let userInput = try prepareUserInput(for: request)
         do {
             try await model.perform { context in
                 try (context.model as? any GenericGenerationValidating)?.validateGenericGeneration()
@@ -56,47 +48,57 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         }
 
         try await validateToolParserOverride(for: request)
-
-        // Multi-turn tool-use history (assistant `tool_calls`,
-        // `tool_call_id`, `reasoning_content`) is not representable in
-        // `Chat.Message` (role + text content only) — flattening through
-        // `chatMessage()` silently drops those fields before the chat
-        // template renders, corrupting tool-call conversations. When any
-        // message carries them, feed the template the full
-        // `templateMessage()` dictionaries instead (`UserInput(messages:)`
-        // hands them to `applyChatTemplate` verbatim). Plain chats keep
-        // the structured `.chat` path unchanged.
-        let toolSpecs = request.tools?.map { $0.toolSpec() }
-        let userInput: UserInput
-        if Self.requiresTemplateMessages(request.messages) {
-            userInput = UserInput(
-                messages: request.messages.map { $0.templateMessage() },
-                tools: toolSpecs
-            )
-        } else {
-            userInput = UserInput(
-                chat: request.messages.map { $0.chatMessage() },
-                tools: toolSpecs
-            )
-        }
         let input = try await model.prepare(input: userInput)
+        if request.messages.contains(where: { $0.content.hasMedia }), input.image == nil {
+            throw MLXModelContainerEngineError.mediaUnsupported
+        }
+        let configuration = await model.configuration
+        let tokenizer = await model.tokenizer
+        if let constraint = try await guided.constraint(
+            for: request.responseFormat, tokenizer: tokenizer, configuration: configuration)
+        {
+            return MLXServerGuidedGeneration.serialStream(
+                model: model, input: input, parameters: request.generationParameters,
+                constraint: constraint)
+        }
+        let taggedReasoning = Self.taggedReasoningConfig(
+            for: request.reasoningParser, configuration: configuration)
+        let emitter = taggedReasoning.map {
+            Self.reasoningEmitter(
+                config: $0, tokenizer: tokenizer,
+                promptTail: Array(input.text.tokens.asArray(Int.self).suffix(64)))
+        }
+
         // Declared-tool schemas flow into the streaming ToolCallProcessor
         // (the deleted v1 adapter did this via BatchedToolStreamHandler):
         // with schemas present, parsers reject undeclared function names and
         // JSON-looking non-tool output instead of surfacing them as tool
         // calls.
         let stream = try await model.generate(
-            input: input, parameters: request.generationParameters, tools: toolSpecs)
+            input: input, parameters: request.generationParameters,
+            tools: request.tools?.map { $0.toolSpec() })
 
         return AsyncThrowingStream { continuation in
             let task = Task {
+                var reasoning = emitter
                 for await item in stream {
                     switch item {
                     case .chunk(let text):
-                        continuation.yield(.content(text))
+                        if let segments = reasoning?.process(text) {
+                            for segment in segments { continuation.yield(segment.serverEvent) }
+                        } else {
+                            continuation.yield(.content(text))
+                        }
                     case .toolCall(let toolCall):
+                        if let segments = reasoning?.finalize(), let taggedReasoning {
+                            for segment in segments { continuation.yield(segment.serverEvent) }
+                            reasoning = .init(config: taggedReasoning, primedInside: false)
+                        }
                         continuation.yield(.toolCall(toolCall))
                     case .info(let info):
+                        if let segments = reasoning?.finalize() {
+                            for segment in segments { continuation.yield(segment.serverEvent) }
+                        }
                         continuation.yield(.info(.init(info)))
                     case .rejectedToolCall:
                         // The default frame state machine returns failed calls as
@@ -112,6 +114,34 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 task.cancel()
             }
         }
+    }
+
+    func prepareUserInput(for request: OpenAIChatCompletionRequest) throws -> sending UserInput {
+        let context: [String: any Sendable]? = try Self.reasoningEffort(for: request).map {
+            ["enable_thinking": $0 != "none"]
+        }
+        let tools = request.tools?.map { $0.toolSpec() }
+        if supportsVision {
+            let images = try MLXServerMediaDecoder.imagesByMessage(request.messages)
+            let chat = zip(request.messages, images).map { message, images in
+                var entry = message.chatMessage()
+                entry.images = images
+                entry.templateFields = message.templateMessage()
+                return entry
+            }
+            return UserInput(chat: chat, tools: tools, additionalContext: context)
+        }
+        if request.messages.contains(where: { $0.content.hasMedia }) {
+            throw MLXModelContainerEngineError.mediaUnsupported
+        }
+        if Self.requiresTemplateMessages(request.messages) {
+            return UserInput(
+                messages: request.messages.map { $0.templateMessage() },
+                tools: tools, additionalContext: context)
+        }
+        return UserInput(
+            chat: request.messages.map { $0.chatMessage() },
+            tools: tools, additionalContext: context)
     }
 
     /// True when any message carries a field that `Chat.Message` (role +
@@ -142,17 +172,39 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         }
     }
 
-    /// This generic engine has no model-specific thinking-template contract.
-    /// Output parsing is supported, but it cannot implement inference controls
-    /// such as `effort: "none"` by merely changing the response parser. Keep
-    /// this refusal engine-local so native engines can honor these controls.
     static func validateReasoningControls(_ request: OpenAIChatCompletionRequest) throws {
-        if request.reasoning?.effort != nil {
-            throw MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.effort")
+        _ = try reasoningEffort(for: request)
+    }
+
+    static func reasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {
+        let effort = request.reasoning?.effort?.lowercased()
+        if let effort, !["none", "minimal", "low", "medium", "high"].contains(effort) {
+            throw MLXModelContainerEngineError.unsupportedReasoningControl(
+                "reasoning.effort (expected none, minimal, low, medium, or high)")
         }
         if request.reasoning?.enabled != nil {
             throw MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.enabled")
         }
+        return effort
+    }
+
+    static func taggedReasoningConfig(
+        for parser: ReasoningParserFormat?, configuration: ModelConfiguration
+    ) -> ReasoningConfig? {
+        guard parser == .qwen3 || parser == .deepseekR1,
+            let config = configuration.reasoningConfig,
+            config.startDelimiter == "<think>", config.endDelimiter == "</think>"
+        else { return nil }
+        return config
+    }
+
+    static func reasoningEmitter(
+        config: ReasoningConfig, tokenizer: any MLXLMCommon.Tokenizer, promptTail: [Int]
+    ) -> ReasoningEventEmitter {
+        let tail = tokenizer.decode(tokenIds: promptTail, skipSpecialTokens: false)
+        return ReasoningEventEmitter(
+            config: config, primedInside: ReasoningEventEmitter.promptEndsInsideReasoning(
+                renderedPromptTail: tail, config: config))
     }
 
     public func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
@@ -201,7 +253,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     /// Accept `nil`/`"auto"` (trust the server) and any override that
     /// RESOLVES to the pinned format; reject a conflicting one, exactly as
     /// the deleted v1 batched adapter did (`validateToolCallParserOverride`).
-    private func validateToolParserOverride(
+    func validateToolParserOverride(
         for request: OpenAIChatCompletionRequest
     ) async throws {
         // The pinned format MUST mirror what the generation loop actually
@@ -236,11 +288,61 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     }
 }
 
+extension ReasoningEventEmitter.Segment {
+    var serverEvent: MLXServerGenerationEvent {
+        switch self {
+        case .response(let text): .parsed(.init(content: text, reasoningContent: nil))
+        case .reasoning(let text): .parsed(.init(content: "", reasoningContent: text))
+        }
+    }
+}
+
 public enum MLXServerModelLoader {
     public static func load(
         configuration: ModelConfiguration
     ) async throws -> ModelContainer {
-        try await #huggingFaceLoadModelContainer(configuration: configuration)
+        try await load(configuration: configuration, toolCallParser: nil, modelType: nil).model
+    }
+
+    static func load(
+        configuration: ModelConfiguration, toolCallParser: String?, modelType: String?
+    ) async throws -> (model: ModelContainer, supportsVision: Bool) {
+        var resolved = try await MLXLMCommon.resolve(
+            configuration: configuration, from: #hubDownloader(), useLatest: false,
+            progressHandler: { _ in })
+        let configURL = resolved.modelDirectory.appendingPathComponent("config.json")
+        let kind = try JSONDecoder.json5().decode(
+            ModelKind.self, from: Data(contentsOf: configURL))
+
+        let qwenToolTypes: Set<String> = [
+            "qwen3_5", "qwen3_5_moe", "qwen3_5_text",
+            "qwen3_8", "qwen3_8_moe", "qwen3_8_text", "qwen4_exp",
+        ]
+        if let toolCallParser, toolCallParser.lowercased() != "auto" {
+            resolved.toolCallFormat = try ServerToolParser.resolve(
+                requested: toolCallParser, modelType: modelType ?? kind.modelType)
+        } else if resolved.toolCallFormat == nil,
+            qwenToolTypes.contains(kind.modelType)
+                || modelType.map({ qwenToolTypes.contains($0.lowercased()) }) == true
+        {
+            resolved.toolCallFormat = .xmlFunction
+        }
+
+        let vlmRegistered = await VLMTypeRegistry.shared.contains(kind.modelType)
+        let llmRegistered = await LLMTypeRegistry.shared.contains(kind.modelType)
+        let useVLM = vlmRegistered && (kind.hasVisionConfig || !llmRegistered)
+        let tokenizerLoader = #huggingFaceTokenizerLoader()
+        if useVLM {
+            let context = try await VLMModelFactory.shared._load(
+                configuration: resolved, tokenizerLoader: tokenizerLoader)
+            return (
+                ModelContainer(context: context),
+                !resolved.excludedComponents.contains(.vision)
+            )
+        }
+        let context = try await LLMModelFactory.shared._load(
+            configuration: resolved, tokenizerLoader: tokenizerLoader)
+        return (ModelContainer(context: context), false)
     }
 
     /// Load a model and return the raw `MLXLMCommon.ModelContext` for
@@ -249,5 +351,25 @@ public enum MLXServerModelLoader {
         configuration: ModelConfiguration
     ) async throws -> sending ModelContext {
         try await #huggingFaceLoadModel(configuration: configuration)
+    }
+
+    private struct ModelKind: Decodable {
+        let modelType: String
+        let hasVisionConfig: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case modelType = "model_type"
+            case visionConfig = "vision_config"
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            modelType = try values.decode(String.self, forKey: .modelType)
+            if values.contains(.visionConfig) {
+                hasVisionConfig = try !values.decodeNil(forKey: .visionConfig)
+            } else {
+                hasVisionConfig = false
+            }
+        }
     }
 }

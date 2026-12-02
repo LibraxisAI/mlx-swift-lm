@@ -11,6 +11,10 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var toolCallParser: String?
     public var reasoningParser: ReasoningParserFormat?
     public var embeddingModel: String?
+    public var servedModelName: String?
+    public var batchV2: Bool
+    public var maxConcurrency: Int?
+    public var kvCacheMB: Int?
 
     public init(
         model: String,
@@ -20,7 +24,11 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         modelType: String? = nil,
         toolCallParser: String? = nil,
         reasoningParser: ReasoningParserFormat? = nil,
-        embeddingModel: String? = nil
+        embeddingModel: String? = nil,
+        servedModelName: String? = nil,
+        batchV2: Bool = false,
+        maxConcurrency: Int? = nil,
+        kvCacheMB: Int? = nil
     ) {
         self.model = model
         self.revision = revision
@@ -30,6 +38,10 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         self.toolCallParser = toolCallParser
         self.reasoningParser = reasoningParser
         self.embeddingModel = embeddingModel
+        self.servedModelName = servedModelName
+        self.batchV2 = batchV2
+        self.maxConcurrency = maxConcurrency
+        self.kvCacheMB = kvCacheMB
     }
 }
 
@@ -44,6 +56,9 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
     case invalidPort(String)
     case unknownOption(String)
     case invalidEngineKind(String)
+    case invalidBoolean(String, String)
+    case invalidPositiveInteger(String, String)
+    case emptyServedModelName
 
     public var errorDescription: String? {
         switch self {
@@ -55,6 +70,12 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
             return "Unknown option '\(option)'"
         case .invalidEngineKind(let value):
             return "Invalid engine kind '\(value)'"
+        case .invalidBoolean(let option, let value):
+            return "\(option) requires 1, true, 0, or false (got '\(value)')"
+        case .invalidPositiveInteger(let option, let value):
+            return "\(option) requires a positive integer (got '\(value)')"
+        case .emptyServedModelName:
+            return "The served model name must not be empty"
         }
     }
 }
@@ -71,6 +92,10 @@ public enum MLXServerCLI {
         var modelType = environment["MLX_SERVER_MODEL_TYPE"]
         var toolCallParser = environment["MLX_SERVER_TOOL_CALL_PARSER"]
         var embeddingModel = environment["MLX_SERVER_EMBEDDING_MODEL"]
+        var servedModelName = environment["MLX_SERVER_SERVED_MODEL_NAME"]
+        var batchV2 = environment["MLX_SERVER_BATCH_V2"]
+        var maxConcurrency = environment["MLX_SERVER_MAX_CONCURRENCY"]
+        var kvCacheMB = environment["MLX_SERVER_KV_CACHE_MB"]
         var reasoningParser: ReasoningParserFormat?
         if let raw = environment["MLX_SERVER_REASONING_PARSER"] {
             reasoningParser = try decodeReasoningParser(raw)
@@ -105,6 +130,14 @@ public enum MLXServerCLI {
                 )
             case "--embedding-model":
                 embeddingModel = try value(after: option, arguments: arguments, index: &index)
+            case "--served-model-name":
+                servedModelName = try value(after: option, arguments: arguments, index: &index)
+            case "--batch-v2":
+                batchV2 = "true"
+            case "--max-concurrency":
+                maxConcurrency = try value(after: option, arguments: arguments, index: &index)
+            case "--kv-cache-mb":
+                kvCacheMB = try value(after: option, arguments: arguments, index: &index)
             default:
                 if option.hasPrefix("-") {
                     throw MLXServerCLIError.unknownOption(option)
@@ -112,6 +145,21 @@ public enum MLXServerCLI {
                 model = option
             }
             index += 1
+        }
+
+        if let servedModelName,
+            servedModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            throw MLXServerCLIError.emptyServedModelName
+        }
+        let enableBatchV2: Bool
+        switch batchV2?.lowercased() {
+        case nil, "0", "false":
+            enableBatchV2 = false
+        case "1", "true":
+            enableBatchV2 = true
+        case .some(let raw):
+            throw MLXServerCLIError.invalidBoolean("MLX_SERVER_BATCH_V2", raw)
         }
 
         return .run(
@@ -123,7 +171,11 @@ public enum MLXServerCLI {
                 modelType: modelType,
                 toolCallParser: toolCallParser,
                 reasoningParser: reasoningParser,
-                embeddingModel: embeddingModel
+                embeddingModel: embeddingModel,
+                servedModelName: servedModelName,
+                batchV2: enableBatchV2,
+                maxConcurrency: try positiveInteger(maxConcurrency, option: "--max-concurrency"),
+                kvCacheMB: try positiveInteger(kvCacheMB, option: "--kv-cache-mb")
             )
         )
     }
@@ -132,7 +184,8 @@ public enum MLXServerCLI {
         Usage: mlx-server [options] [model-id]
 
         Options:
-          -m, --model <id>                 Hugging Face model id to load
+          -m, --model <id-or-path>         Hugging Face model id or local snapshot
+              --served-model-name <name>   Advertised name for the generation model
               --revision <revision>        Model revision (default: main)
               --host <host>                Bind host (default: 127.0.0.1)
               --port <port>                Bind port (default: 8080)
@@ -140,13 +193,17 @@ public enum MLXServerCLI {
               --tool-call-parser <parser>  auto, json, lfm2, xml_function, glm4, gemma, gemma4, kimi_k2, minimax_m2, mistral, llama3_json, harmony
               --reasoning-parser <parser>  none, deepseek_r1, qwen3, harmony
               --embedding-model <id>       Optional embedding model id for /v1/embeddings
+              --batch-v2                   Enable continuous batching on supported text models
+              --max-concurrency <N>        Maximum active continuous-batching requests
+              --kv-cache-mb <N>            Continuous-batching KV budget in MiB
               --list-routes                Print the server route manifest
           -h, --help                       Print this help
 
         Environment:
           MLX_SERVER_MODEL, MLX_SERVER_REVISION, MLX_SERVER_HOST, MLX_SERVER_PORT,
           MLX_SERVER_MODEL_TYPE, MLX_SERVER_TOOL_CALL_PARSER, MLX_SERVER_REASONING_PARSER,
-          MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_ENGINE_KIND
+          MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_SERVED_MODEL_NAME, MLX_SERVER_BATCH_V2,
+          MLX_SERVER_MAX_CONCURRENCY, MLX_SERVER_KV_CACHE_MB
         """
 
     private static func value(
@@ -165,6 +222,14 @@ public enum MLXServerCLI {
     private static func decodeReasoningParser(_ raw: String) throws -> ReasoningParserFormat {
         let data = try JSONEncoder().encode(raw)
         return try JSONDecoder().decode(ReasoningParserFormat.self, from: data)
+    }
+
+    private static func positiveInteger(_ raw: String?, option: String) throws -> Int? {
+        guard let raw else { return nil }
+        guard let value = Int(raw), value > 0 else {
+            throw MLXServerCLIError.invalidPositiveInteger(option, raw)
+        }
+        return value
     }
 
 }

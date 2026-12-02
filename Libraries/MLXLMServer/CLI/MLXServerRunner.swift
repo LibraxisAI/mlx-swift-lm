@@ -6,38 +6,20 @@ import MLXLMCommon
 
 public enum MLXServer {
     public static func run(configuration: MLXServerConfiguration) async throws {
-        var primaryModelConfiguration = modelConfiguration(
+        let primaryModelConfiguration = modelConfiguration(
             for: configuration.model,
             revision: configuration.revision
         )
-        // Pin the tool-call format ONCE, at load time. An explicit
-        // --tool-call-parser wins here; otherwise the field stays nil so
-        // LLMModelFactory's load-time inference (model_type + config.json
-        // secondary detection, e.g. Llama 3 via vocab_size/rope_scaling)
-        // fills it. Either way the LOADED configuration is the single source
-        // of truth the container engine's streaming tool parser reads;
-        // per-request overrides are validated against it, never applied by
-        // mutating shared model state (that raced across concurrent
-        // requests — see MLXModelContainerEngine).
-        if let parser = configuration.toolCallParser {
-            primaryModelConfiguration.toolCallFormat = try ServerToolParser.resolve(
-                requested: parser,
-                modelType: configuration.modelType
-            )
-        }
-
-        // v0.7.5 one-engine: the legacy continuous-batching adapter
-        // (`MLXBatchedEngineServerEngine`) died with the v1 engine. The CLI
-        // serves through the single-request container engine; batched
-        // serving lives in the Darkbloom provider (ContinuousBatchingV2).
-        let model = try await MLXServerModelLoader.load(
-            configuration: primaryModelConfiguration
+        let loaded = try await MLXServerModelLoader.load(
+            configuration: primaryModelConfiguration,
+            toolCallParser: configuration.toolCallParser,
+            modelType: configuration.modelType
         )
-        let engine: any MLXServerEngine = MLXModelContainerEngine(
-            modelID: configuration.model,
-            model: model,
+        let containerEngine = MLXModelContainerEngine(
+            modelID: configuration.servedModelName ?? configuration.model,
+            model: loaded.model,
             modelType: configuration.modelType,
-            defaultToolCallParser: configuration.toolCallParser
+            supportsVision: loaded.supportsVision
         )
 
         let embeddingEngine: MLXEmbedderContainerEngine?
@@ -52,10 +34,30 @@ public enum MLXServer {
         } else {
             embeddingEngine = nil
         }
+
+        let batchEngine: MLXCBv2ServerEngine?
+        if configuration.batchV2 {
+            let batch = try await MLXCBv2ServerEngine(
+                fallback: containerEngine, maxConcurrency: configuration.maxConcurrency,
+                kvCacheMB: configuration.kvCacheMB,
+                enablePrefixCache: configuration.host == "127.0.0.1" || configuration.host == "::1")
+            batchEngine = batch
+            if !batch.usesBatching {
+                let message =
+                    "mlx-server: --batch-v2 is unavailable for this model. Using container serving.\n"
+                FileHandle.standardError.write(Data(message.utf8))
+            }
+        } else {
+            batchEngine = nil
+        }
+        let engine: any MLXServerEngine = batchEngine.map { $0 as any MLXServerEngine }
+            ?? containerEngine
+
         let service = MLXOpenAIService(
             engine: engine,
             embeddingEngine: embeddingEngine,
-            defaultReasoningParser: configuration.reasoningParser
+            defaultReasoningParser: configuration.reasoningParser,
+            servedModelName: configuration.servedModelName
         )
         let app = MLXServerApplication.buildApplication(
             service: service,
@@ -63,7 +65,13 @@ public enum MLXServer {
             port: configuration.port
         )
 
-        try await app.runService()
+        do {
+            try await app.runService()
+        } catch {
+            await batchEngine?.shutdown()
+            throw error
+        }
+        await batchEngine?.shutdown()
     }
 
     static func modelConfiguration(for idOrPath: String, revision: String = "main") -> ModelConfiguration {
