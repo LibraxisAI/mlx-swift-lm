@@ -2904,7 +2904,10 @@ public func quantizedScaledDotProductAttention(
         // head axis. The reshape stays outside the compiled core so the core
         // never bakes in a head-count constant. The fused, numerically-stable
         // softmax then folds the sink into the denominator.
-        let sinkLogits = sinks.reshaped([1, nQHeads, 1, 1])
+        precondition(
+            sinks.ndim == 1 && sinks.dim(0) == nQHeads,
+            "sinks must have one value per query head")
+        let sinkLogits = sinks.asType(scores.dtype).reshaped([1, nQHeads, 1, 1])
         attentionWeights4D = compiledQuantizedAttentionSoftmaxWithSink(scores, sinkLogits)
     } else {
         // Fused, stable no-sink softmax. Unlike the generic softmax, this keeps
