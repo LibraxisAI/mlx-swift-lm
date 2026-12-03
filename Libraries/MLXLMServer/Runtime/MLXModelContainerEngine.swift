@@ -2,6 +2,7 @@
 
 import Foundation
 import HuggingFace
+import MLX
 import MLXHuggingFace
 import MLXLMCommon
 import Tokenizers
@@ -90,6 +91,11 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
         return AsyncThrowingStream { continuation in
             let task = Task {
+                defer {
+                    if MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                        MLX.Memory.clearCache()
+                    }
+                }
                 for await item in stream {
                     switch item {
                     case .chunk(let text):

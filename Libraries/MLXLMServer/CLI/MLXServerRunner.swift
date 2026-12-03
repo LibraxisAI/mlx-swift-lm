@@ -2,10 +2,12 @@
 
 import Foundation
 import Hummingbird
+import MLX
 import MLXLMCommon
 
 public enum MLXServer {
     public static func run(configuration: MLXServerConfiguration) async throws {
+        let memoryGuardConfig = MLXServerMemoryGuard.applyAllocatorLimits()
         var primaryModelConfiguration = modelConfiguration(
             for: configuration.model,
             revision: configuration.revision
@@ -52,6 +54,18 @@ public enum MLXServer {
         } else {
             embeddingEngine = nil
         }
+        let memoryGuard = MLXServerMemoryGuard(
+            config: memoryGuardConfig,
+            onWarn: { reason in
+                let msg =
+                    "mlx-server: memory_guard WARN (\(reason)) — clearing Metal buffer cache.\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+                MLX.Memory.clearCache()
+            }
+        )
+        memoryGuard.start()
+        defer { memoryGuard.stop() }
+
         let service = MLXOpenAIService(
             engine: engine,
             embeddingEngine: embeddingEngine,
@@ -66,12 +80,15 @@ public enum MLXServer {
         try await app.runService()
     }
 
-    static func modelConfiguration(for idOrPath: String, revision: String = "main") -> ModelConfiguration {
+    static func modelConfiguration(for idOrPath: String, revision: String = "main")
+        -> ModelConfiguration
+    {
         let expandedPath: String
         if idOrPath == "~" {
             expandedPath = FileManager.default.homeDirectoryForCurrentUser.path
         } else if idOrPath.hasPrefix("~/") {
-            expandedPath = FileManager.default.homeDirectoryForCurrentUser
+            expandedPath =
+                FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: String(idOrPath.dropFirst(2)))
                 .path
         } else {
