@@ -311,7 +311,7 @@ public struct OpenAITool: Codable, Sendable, Equatable {
             functionObject["description"] = description
         }
         if let parameters = function.parameters {
-            functionObject["parameters"] = parameters.sendableValue
+            functionObject["parameters"] = parameters.sanitizedToolSchema(isRoot: true).sendableValue
         }
         if let strict = function.strict {
             functionObject["strict"] = strict
@@ -324,6 +324,91 @@ public struct OpenAITool: Codable, Sendable, Equatable {
 }
 
 extension JSONValue {
+    /// Normalize JSON Schema nodes so strict chat templates (such as Gemma-4's
+    /// `format_parameters` macro, which evaluates `value['type'] | upper` on
+    /// every property and recurses on `object` entries lacking `properties`)
+    /// never fail with a template runtime error on valid MCP/OpenAI tool specs.
+    func sanitizedToolSchema(isRoot: Bool = false) -> JSONValue {
+        guard case .object(var dict) = self else { return self }
+
+        if case .array(let types) = dict["type"] {
+            let stringTypes = types.compactMap { entry -> String? in
+                if case .string(let s) = entry { return s }
+                return nil
+            }
+            let nonNull = stringTypes.filter { $0.lowercased() != "null" }
+            dict["type"] = .string(nonNull.first ?? "string")
+            if stringTypes.contains(where: { $0.lowercased() == "null" }) {
+                dict["nullable"] = .bool(true)
+            }
+        } else if case .string(let existingType) = dict["type"], !existingType.isEmpty {
+            // Keep explicit non-empty string type verbatim.
+        } else {
+            var resolvedBranch: [String: JSONValue]? = nil
+            var hasNullBranch = false
+            for unionKey in ["anyOf", "oneOf"] {
+                if case .array(let branches) = dict[unionKey] {
+                    for branch in branches {
+                        guard case .object(let branchObj) = branch else { continue }
+                        if case .string(let btype) = branchObj["type"] {
+                            if btype.lowercased() == "null" {
+                                hasNullBranch = true
+                            } else if resolvedBranch == nil && !btype.isEmpty {
+                                resolvedBranch = branchObj
+                            }
+                        }
+                    }
+                }
+            }
+            if let branch = resolvedBranch, let branchType = branch["type"] {
+                dict["type"] = branchType
+                for key in ["properties", "required", "items", "enum"] {
+                    if dict[key] == nil, let inherited = branch[key] {
+                        dict[key] = inherited
+                    }
+                }
+                if hasNullBranch {
+                    dict["nullable"] = .bool(true)
+                }
+            } else if isRoot || dict["properties"] != nil {
+                dict["type"] = .string("object")
+            } else if dict["items"] != nil {
+                dict["type"] = .string("array")
+            } else if dict["enum"] != nil {
+                dict["type"] = .string("string")
+            } else {
+                dict["type"] = .string("object")
+            }
+        }
+
+        if case .string(let normType) = dict["type"] {
+            switch normType.lowercased() {
+            case "object":
+                if case .object(let props) = dict["properties"] {
+                    var sanitizedProps: [String: JSONValue] = [:]
+                    for (key, value) in props {
+                        if case .object = value {
+                            sanitizedProps[key] = value.sanitizedToolSchema(isRoot: false)
+                        } else {
+                            sanitizedProps[key] = .object(["type": .string("string")])
+                        }
+                    }
+                    dict["properties"] = .object(sanitizedProps)
+                } else {
+                    dict["properties"] = .object([:])
+                }
+            case "array":
+                if case .object = dict["items"] {
+                    dict["items"] = dict["items"]?.sanitizedToolSchema(isRoot: false)
+                }
+            default:
+                break
+            }
+        }
+
+        return .object(dict)
+    }
+
     fileprivate var sendableValue: any Sendable {
         switch self {
         case .null:
