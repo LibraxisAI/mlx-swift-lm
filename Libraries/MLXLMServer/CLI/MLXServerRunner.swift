@@ -2,10 +2,12 @@
 
 import Foundation
 import Hummingbird
+import MLX
 import MLXLMCommon
 
 public enum MLXServer {
     public static func run(configuration: MLXServerConfiguration) async throws {
+        let memoryGuardConfig = MLXServerMemoryGuard.applyAllocatorLimits()
         let primaryModelConfiguration = modelConfiguration(
             for: configuration.model,
             revision: configuration.revision
@@ -79,6 +81,19 @@ public enum MLXServer {
         } else {
             whisperEngine = nil
         }
+
+        let memoryGuard = MLXServerMemoryGuard(
+            config: memoryGuardConfig,
+            onWarn: { reason in
+                let msg =
+                    "mlx-server: memory_guard WARN (\(reason)) — clearing prefix & Metal buffer cache.\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+                containerEngine.clearPromptCache()
+                MLX.Memory.clearCache()
+            }
+        )
+        memoryGuard.start()
+        defer { memoryGuard.stop() }
 
         let service = MLXOpenAIService(
             engine: engine,

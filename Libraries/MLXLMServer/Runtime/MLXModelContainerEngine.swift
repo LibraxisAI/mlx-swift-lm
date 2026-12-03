@@ -45,6 +45,12 @@ private final class ContainerPromptCacheStore: @unchecked Sendable {
             )
         }
     }
+
+    func clear() {
+        lock.withLock {
+            cache.trimTo(sequences: 0, bytes: 0)
+        }
+    }
 }
 
 /// Container-backed serving for language and vision-language models.
@@ -89,6 +95,11 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
     public func availableModels() async throws -> [MLXServerModel] {
         [.init(id: modelID)]
+    }
+
+    /// Drops all cached KV prefix snapshots to relieve unified-memory pressure.
+    public func clearPromptCache() {
+        promptCache?.clear()
     }
 
     public func streamChatCompletion(
@@ -181,6 +192,11 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
         return AsyncThrowingStream { continuation in
             let task = Task {
+                defer {
+                    if MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                        MLX.Memory.clearCache()
+                    }
+                }
                 var reasoning = emitter
                 for await item in stream {
                     switch item {
@@ -354,6 +370,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 if !cache.isEmpty {
                     activeCache = cache
                     for checkpoint in checkpoints where checkpoint.length > cursor {
+                        try Task.checkCancellation()
                         let slice = LMInput(
                             tokens: preparedInput.text.tokens[.ellipsis, cursor ..< checkpoint.length]
                         )
@@ -363,7 +380,20 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         case .logits(let out):
                             activeState = out.state
                         case .tokens(let remaining):
-                            let out = context.model(remaining, cache: cache, state: activeState)
+                            let totalRemaining = remaining.tokens.size
+                            let chunked = try parameters.prefill.forEachChunk(
+                                total: totalRemaining, reserving: 1
+                            ) { range in
+                                let out = context.model(
+                                    remaining[.newAxis, range], cache: cache, state: activeState)
+                                activeState = out.state
+                                eval(cache)
+                                if MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                                    MLX.Memory.clearCache()
+                                }
+                            }
+                            let tail = chunked > 0 ? remaining[chunked...] : remaining
+                            let out = context.model(tail, cache: cache, state: activeState)
                             activeState = out.state
                         }
                         for layer in cache {
@@ -372,6 +402,9 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         let arrays = cache.flatMap(\.state)
                         if !arrays.isEmpty {
                             eval(arrays)
+                        }
+                        if MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                            MLX.Memory.clearCache()
                         }
                         cursor = checkpoint.length
                         if cache.allSatisfy({ $0.offset == checkpoint.length }) {

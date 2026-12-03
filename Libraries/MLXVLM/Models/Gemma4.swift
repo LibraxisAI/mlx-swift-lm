@@ -1621,9 +1621,14 @@ private func gemma4PrepareTextOnly(
 
     let processed = try prefill.forEachChunk(total: totalPositions) { range in
         _ = languageModel(y[0..., range], cache: convertedCache)
-        asyncEval(cache)
+        // Evaluate each prefill chunk synchronously before allocating the next:
+        // asyncEval queues dozens of overlapping attention/MLP Metal graphs on
+        // 30k-60k token prompts, causing >100 GB transient Metal spikes.
+        eval(cache)
+        if Memory.cacheMemory > Memory.cacheLimit {
+            Memory.clearCache()
+        }
     }
-    if processed > 0 { eval(cache) }
     let result = languageModel(y[0..., processed...], cache: convertedCache)
     prefill.progress?(totalPositions, totalPositions)
     return .logits(result)
