@@ -778,6 +778,39 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
     public func prepare(
         _ input: LMInput, cache: [any KVCache], state _: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
+        let typedCache = castCache(cache)
+
+        // Text-only fast path: run chunked prefill directly through the text
+        // tower instead of materializing a full [1, L, hidden] embedding tensor
+        // and running all 30k-60k tokens in one forward pass (which spikes
+        // Metal allocations past 200 GB and exhausts macOS VM compressor
+        // segments).
+        if input.image == nil, input.video == nil, input.audio == nil,
+            config.textConfig.useBidirectionalAttention != "all"
+        {
+            let y = gemma4TextOnlyPromptTokens(input).expandedDimensions(axis: 0)
+            let totalPositions = y.dim(1)
+            let stepSize = prefill.resolvedStepSize()
+            if totalPositions <= stepSize || prefill.chunking == .unchunked {
+                let out = languageModel(y, cache: typedCache)
+                prefill.progress?(totalPositions, totalPositions)
+                return .logits(.init(logits: out))
+            }
+            let processed = try prefill.forEachChunk(total: totalPositions) { range in
+                _ = languageModel(y[0..., range], cache: typedCache)
+                // Evaluate each prefill chunk synchronously before allocating
+                // the next so transient attention/MoE buffers are reclaimed per
+                // 512-token slice rather than stacking across the whole prompt.
+                eval(cache)
+                if Memory.cacheMemory > Memory.cacheLimit {
+                    Memory.clearCache()
+                }
+            }
+            let out = languageModel(y[0..., processed...], cache: typedCache)
+            prefill.progress?(totalPositions, totalPositions)
+            return .logits(.init(logits: out))
+        }
+
         var emb = languageModel.scaledInputEmbeddings(input.text.tokens)
 
         // Accumulate the image+video soft-token positions so the text tower can
@@ -831,12 +864,42 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
             emb = try maskedScatter(input: emb, mask: audioMaskExp, source: compact)
         }
 
-        let out = languageModel(
-            input.text.tokens, inputEmbedding: emb, cache: castCache(cache),
-            imageTokenMask: visualTokenMask)
-        // The whole prompt runs in one forward, so the progress sequence is
-        // only the terminal report.
         let totalPositions = input.text.tokens.dim(-1)
+        if visualTokenMask == nil,
+            config.textConfig.useBidirectionalAttention != "all",
+            totalPositions > prefill.resolvedStepSize(),
+            prefill.chunking != .unchunked
+        {
+            let tokens2D =
+                input.text.tokens.ndim == 1
+                ? input.text.tokens.expandedDimensions(axis: 0)
+                : input.text.tokens
+            let emb2D = emb.ndim == 2 ? emb.expandedDimensions(axis: 0) : emb
+            let processed = try prefill.forEachChunk(total: totalPositions) { range in
+                _ = languageModel(
+                    tokens2D[0..., range],
+                    inputEmbedding: emb2D[0..., range, 0...],
+                    cache: typedCache,
+                    imageTokenMask: nil)
+                eval(cache)
+                if Memory.cacheMemory > Memory.cacheLimit {
+                    Memory.clearCache()
+                }
+            }
+            let out = languageModel(
+                tokens2D[0..., processed...],
+                inputEmbedding: emb2D[0..., processed..., 0...],
+                cache: typedCache,
+                imageTokenMask: nil)
+            prefill.progress?(totalPositions, totalPositions)
+            return .logits(.init(logits: out))
+        }
+
+        let out = languageModel(
+            input.text.tokens, inputEmbedding: emb, cache: typedCache,
+            imageTokenMask: visualTokenMask)
+        // Multimodal prompts with visual spans currently evaluate in one
+        // forward to preserve blockwise bidirectional vision attention.
         prefill.progress?(totalPositions, totalPositions)
         return .logits(.init(logits: out))
     }

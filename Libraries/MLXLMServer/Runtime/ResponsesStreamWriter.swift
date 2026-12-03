@@ -156,7 +156,12 @@ struct ResponsesStreamWriter {
         if item.type == "function_call" {
             try emit(
                 "response.function_call_arguments.done",
-                itemFields(item, ["arguments": .string(item.arguments ?? "")]))
+                itemFields(
+                    item,
+                    [
+                        "name": .string(item.name ?? ""),
+                        "arguments": .string(item.arguments ?? ""),
+                    ]))
         } else {
             let reasoning = item.type == "reasoning"
             let part = reasoning ? item.summary![0] : item.content![0]

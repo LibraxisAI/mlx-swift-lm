@@ -79,6 +79,7 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(try await service.retrieveResponse(id: response.id) == response)
         #expect(events[2]["output_index"] as? Int == 0)
         #expect((events[2]["item"] as? [String: Any])?["call_id"] as? String == call.callID)
+        #expect(events[4]["name"] as? String == "record")
     }
 
     @Test func streamAndCollectionPreserveNativeChannelsWithoutReparsing() async throws {

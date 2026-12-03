@@ -2181,6 +2181,9 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         ) { range in
             _ = self(y[.newAxis, range], cache: cache.isEmpty ? nil : cache, state: nil)
             eval(cache)
+            if Memory.cacheMemory > Memory.cacheLimit {
+                Memory.clearCache()
+            }
         }
         return .tokens(y[processed...])
     }

@@ -13,12 +13,18 @@ import MLX
 /// Enforces bounded MLX allocator limits at startup and continuously monitors
 /// Darwin kernel VM pressure (`kern.memorystatus_vm_pressure_level`),
 /// VM compressor segment saturation (`vm.compressor.segment.total / limit`),
-/// and own Metal footprint (`Memory.activeMemory + Memory.cacheMemory`) on a
-/// dedicated background GCD queue independent of Swift's cooperative pool.
+/// and process physical footprint (`proc_pid_rusage` `ri_phys_footprint`, plus
+/// MLX Metal memory as a secondary signal) on a dedicated background GCD queue
+/// independent of Swift's cooperative thread pool.
 ///
-/// Under `warn`, prefix and Metal buffer caches are purged immediately.
-/// Under `critical`, the process purges caches and self-exits with `EX_TEMPFAIL`
-/// (75) BEFORE macOS exhausts VM compressor segments or freezes WindowServer.
+/// **Lock-free critical path invariant:**
+/// During an active Metal eval, MLX's internal allocator mutex may be held by
+/// the inference thread. Sampling `proc_pid_rusage` and `sysctlbyname` uses
+/// pure Darwin kernel syscalls (zero MLX or Swift actor locks), and under
+/// `.critical` the guard writes directly to `STDERR_FILENO` via POSIX `write`
+/// and invokes `Darwin._exit(75)` (`EX_TEMPFAIL`) immediately WITHOUT calling
+/// `MLX.Memory.clearCache()` or acquiring any engine lock. The kernel reclaims
+/// all GPU/wired buffers immediately upon process termination.
 public final class MLXServerMemoryGuard: @unchecked Sendable {
     public static let exitTempFail: Int32 = 75
     private static let gib: Int = 1 << 30
@@ -53,20 +59,27 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
 
     public struct Snapshot: Sendable, Equatable {
         public let metalBytes: Int
+        public let physFootprintBytes: Int?
         public let vmPressureLevel: Int?
         public let compressorSegmentTotal: Int?
         public let compressorSegmentLimit: Int?
 
         public init(
             metalBytes: Int,
+            physFootprintBytes: Int? = nil,
             vmPressureLevel: Int?,
             compressorSegmentTotal: Int?,
             compressorSegmentLimit: Int?
         ) {
             self.metalBytes = metalBytes
+            self.physFootprintBytes = physFootprintBytes
             self.vmPressureLevel = vmPressureLevel
             self.compressorSegmentTotal = compressorSegmentTotal
             self.compressorSegmentLimit = compressorSegmentLimit
+        }
+
+        public var effectiveFootprintBytes: Int {
+            max(metalBytes, physFootprintBytes ?? 0)
         }
 
         public var compressorSegmentRatio: Double? {
@@ -102,8 +115,8 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         hostBytes: Int = hostPhysicalMemoryBytes()
     ) -> Config {
         let defaultCache = min(2 * gib, max(512 << 20, hostBytes / 64))
-        let defaultMemory = min(64 * gib, max(8 * gib, hostBytes / 5))
-        let defaultCeiling = min(64 * gib, max(8 * gib, hostBytes / 5))
+        let defaultMemory = min(48 * gib, max(8 * gib, hostBytes / 8))
+        let defaultCeiling = min(48 * gib, max(8 * gib, hostBytes / 8))
 
         func envBytes(_ key: String, defaultValue: Int) -> Int {
             guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -141,7 +154,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             "mlx-server: memory_guard limits cacheLimitMB=\(config.cacheLimitBytes / (1 << 20)) "
             + "memoryLimitMB=\(config.memoryLimitBytes / (1 << 20)) "
             + "footprintCeilingMB=\(config.footprintCeilingBytes / (1 << 20)).\n"
-        FileHandle.standardError.write(Data(msg.utf8))
+        writeStderrLockFree(msg)
         return config
     }
 
@@ -153,10 +166,14 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             let pct = Int((ratio * 100).rounded())
             return .critical("vm.compressor.segment ratio=\(pct)%")
         }
-        if config.footprintCeilingBytes > 0, snapshot.metalBytes > config.footprintCeilingBytes {
-            let usedMB = snapshot.metalBytes / (1 << 20)
+        let footprint = snapshot.effectiveFootprintBytes
+        if config.footprintCeilingBytes > 0, footprint > config.footprintCeilingBytes {
+            let usedMB = footprint / (1 << 20)
             let capMB = config.footprintCeilingBytes / (1 << 20)
-            return .critical("metal_footprint=\(usedMB)MB > ceiling=\(capMB)MB")
+            let source =
+                (snapshot.physFootprintBytes ?? 0) >= snapshot.metalBytes
+                ? "phys_footprint" : "metal_footprint"
+            return .critical("\(source)=\(usedMB)MB > ceiling=\(capMB)MB")
         }
         if let pressure = snapshot.vmPressureLevel, pressure >= 2 {
             return .warn("kern.memorystatus_vm_pressure_level=\(pressure)")
@@ -186,9 +203,40 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         #endif
     }
 
+    /// True Darwin process physical footprint (`ri_phys_footprint`), including
+    /// wired Metal buffers and compressed pages. Pure kernel syscall — never
+    /// touches MLX allocator locks.
+    public static func readProcessFootprintBytes() -> Int? {
+        #if canImport(Darwin)
+            var info = rusage_info_v4()
+            let status: Int32 = withUnsafeMutablePointer(to: &info) { ptr in
+                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rusagePtr in
+                    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, rusagePtr)
+                }
+            }
+            guard status == 0 else { return nil }
+            return Int(info.ri_phys_footprint)
+        #else
+            return nil
+        #endif
+    }
+
+    /// Lock-free kernel-only sample (no MLX mutexes, safe even if a Metal eval
+    /// is wedged inside the allocator).
+    public static func sampleKernelSnapshot() -> Snapshot {
+        Snapshot(
+            metalBytes: 0,
+            physFootprintBytes: readProcessFootprintBytes(),
+            vmPressureLevel: readSysctlInt("kern.memorystatus_vm_pressure_level"),
+            compressorSegmentTotal: readSysctlInt("vm.compressor.segment.total"),
+            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit")
+        )
+    }
+
     public static func sampleSnapshot() -> Snapshot {
         Snapshot(
             metalBytes: MLX.Memory.activeMemory + MLX.Memory.cacheMemory,
+            physFootprintBytes: readProcessFootprintBytes(),
             vmPressureLevel: readSysctlInt("kern.memorystatus_vm_pressure_level"),
             compressorSegmentTotal: readSysctlInt("vm.compressor.segment.total"),
             compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit")
@@ -205,16 +253,61 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         self.onCritical = onCritical
     }
 
+    private static func writeStderrLockFree(_ message: String) {
+        #if canImport(Darwin)
+            message.withCString { cStr in
+                let length = strlen(cStr)
+                _ = Darwin.write(STDERR_FILENO, cStr, length)
+            }
+        #else
+            FileHandle.standardError.write(Data(message.utf8))
+        #endif
+    }
+
+    /// Lock-free immediate process termination. Never calls MLX.Memory.clearCache()
+    /// or acquires Swift/engine locks — MLX may hold its global allocator mutex
+    /// during an active Metal forward pass, which would deadlock a cache purge.
     public static let defaultCriticalExit: @Sendable (String) -> Void = { reason in
         let msg =
-            "mlx-server: memory_guard CRITICAL (\(reason)) — purging Metal cache and exiting \(exitTempFail) to protect host.\n"
-        FileHandle.standardError.write(Data(msg.utf8))
-        MLX.Memory.clearCache()
+            "mlx-server: memory_guard CRITICAL (\(reason)) — immediate _exit(\(exitTempFail)) to protect host.\n"
+        writeStderrLockFree(msg)
         #if canImport(Darwin)
             Darwin._exit(exitTempFail)
         #else
             Foundation.exit(exitTempFail)
         #endif
+    }
+
+    /// Evaluates one poll step: checks pure kernel syscalls FIRST so `.critical`
+    /// fires immediately without ever waiting on an MLX mutex or calling `onWarn`.
+    internal func evaluatePollStep(
+        kernelSample: () -> Snapshot = MLXServerMemoryGuard.sampleKernelSnapshot,
+        metalBytesSample: () -> Int = { MLX.Memory.activeMemory + MLX.Memory.cacheMemory }
+    ) -> Verdict {
+        let kernelSnap = kernelSample()
+        let kernelVerdict = Self.classify(snapshot: kernelSnap, config: config)
+        switch kernelVerdict {
+        case .critical(let reason):
+            onCritical(reason)
+            return kernelVerdict
+        case .warn(let reason):
+            onWarn(reason)
+            return kernelVerdict
+        case .ok:
+            break
+        }
+
+        if config.footprintCeilingBytes > 0 {
+            let metalBytes = metalBytesSample()
+            if metalBytes > config.footprintCeilingBytes {
+                let usedMB = metalBytes / (1 << 20)
+                let capMB = config.footprintCeilingBytes / (1 << 20)
+                let reason = "metal_footprint=\(usedMB)MB > ceiling=\(capMB)MB"
+                onCritical(reason)
+                return .critical(reason)
+            }
+        }
+        return .ok
     }
 
     public func start() {
@@ -227,7 +320,8 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
                     guard let self, !self.stopped else { return }
                     let event = source.data
                     if event.contains(.critical) {
-                        self.onWarn("dispatch_memory_pressure=critical")
+                        // Lock-free: never call onWarn (which touches MLX/prefix cache locks)
+                        // before onCritical on a kernel critical memory pressure event.
                         self.onCritical("dispatch_memory_pressure=critical")
                     } else if event.contains(.warning) {
                         self.onWarn("dispatch_memory_pressure=warning")
@@ -245,16 +339,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             )
             timer.setEventHandler { [weak self] in
                 guard let self, !self.stopped else { return }
-                let snap = Self.sampleSnapshot()
-                switch Self.classify(snapshot: snap, config: self.config) {
-                case .ok:
-                    break
-                case .warn(let reason):
-                    self.onWarn(reason)
-                case .critical(let reason):
-                    self.onWarn(reason)
-                    self.onCritical(reason)
-                }
+                _ = self.evaluatePollStep()
             }
             timer.resume()
             self.timer = timer
