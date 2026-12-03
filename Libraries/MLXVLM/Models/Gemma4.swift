@@ -754,6 +754,30 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
         // Gemma4 VLM does not implement audio. Our `LMInput` carries no audio
         // field, and the `sanitize` path drops `audio_tower.*` / `embed_audio.*`
         // weights, so there is nothing to guard here.
+        let typedCache = castCache(cache)
+
+        if input.image == nil, input.video == nil,
+            config.textConfig.useBidirectionalAttention != "all"
+        {
+            let y = gemma4TextOnlyPromptTokens(input).expandedDimensions(axis: 0)
+            let totalPositions = y.dim(1)
+            if totalPositions <= prefill.resolvedStepSize() || prefill.chunking == .unchunked {
+                let out = languageModel(y, cache: typedCache)
+                prefill.progress?(totalPositions, totalPositions)
+                return .logits(.init(logits: out))
+            }
+            let processed = try prefill.forEachChunk(total: totalPositions) { range in
+                _ = languageModel(y[0..., range], cache: typedCache)
+                eval(cache)
+                if Memory.cacheMemory > Memory.cacheLimit {
+                    Memory.clearCache()
+                }
+            }
+            let out = languageModel(y[0..., processed...], cache: typedCache)
+            prefill.progress?(totalPositions, totalPositions)
+            return .logits(.init(logits: out))
+        }
+
         var emb = languageModel.scaledInputEmbeddings(input.text.tokens)
 
         // Accumulate the image+video soft-token positions so the text tower can
@@ -782,7 +806,7 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
         }
 
         let out = languageModel(
-            input.text.tokens, inputEmbedding: emb, cache: castCache(cache),
+            input.text.tokens, inputEmbedding: emb, cache: typedCache,
             imageTokenMask: visualTokenMask)
         // The whole prompt runs in one forward, so the progress sequence is
         // only the terminal report.
@@ -1485,9 +1509,11 @@ private func gemma4PrepareTextOnly(
 
     let processed = try prefill.forEachChunk(total: totalPositions) { range in
         _ = languageModel(y[0..., range], cache: convertedCache)
-        asyncEval(cache)
+        eval(cache)
+        if Memory.cacheMemory > Memory.cacheLimit {
+            Memory.clearCache()
+        }
     }
-    if processed > 0 { eval(cache) }
     let result = languageModel(y[0..., processed...], cache: convertedCache)
     prefill.progress?(totalPositions, totalPositions)
     return .logits(result)

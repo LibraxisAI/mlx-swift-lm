@@ -141,6 +141,7 @@ struct Gemma4ChunkedPrefillTests {
         _ = try model.prepare(
             input, cache: try model.newCache(parameters: nil), state: nil, prefill: prefill)
 
+        #expect(log.events.count > 1)
         #expect(log.events.last == [tokens.count, tokens.count])
         #expect(log.events.map { $0[0] } == log.events.map { $0[0] }.sorted())
         #expect(log.events.allSatisfy { $0[1] == tokens.count })
