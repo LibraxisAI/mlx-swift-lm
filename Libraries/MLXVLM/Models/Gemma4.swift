@@ -865,8 +865,7 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
         }
 
         let totalPositions = input.text.tokens.dim(-1)
-        if visualTokenMask == nil,
-            config.textConfig.useBidirectionalAttention != "all",
+        if config.textConfig.useBidirectionalAttention != "all",
             totalPositions > prefill.resolvedStepSize(),
             prefill.chunking != .unchunked
         {
@@ -875,33 +874,121 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
                 ? input.text.tokens.expandedDimensions(axis: 0)
                 : input.text.tokens
             let emb2D = emb.ndim == 2 ? emb.expandedDimensions(axis: 0) : emb
-            let processed = try prefill.forEachChunk(total: totalPositions) { range in
-                _ = languageModel(
-                    tokens2D[0..., range],
-                    inputEmbedding: emb2D[0..., range, 0...],
+            if let visualTokenMask {
+                let mask2D =
+                    visualTokenMask.ndim == 1
+                    ? visualTokenMask.expandedDimensions(axis: 0)
+                    : visualTokenMask
+                let chunks = Self.multimodalPrefillChunks(
+                    visualMask: mask2D,
+                    totalPositions: totalPositions,
+                    stepSize: prefill.resolvedStepSize()
+                )
+                if chunks.count > 1 {
+                    for chunk in chunks.dropLast() {
+                        try Task.checkCancellation()
+                        let range = chunk.start ..< chunk.end
+                        _ = languageModel(
+                            tokens2D[0..., range],
+                            inputEmbedding: emb2D[0..., range, 0...],
+                            cache: typedCache,
+                            imageTokenMask: chunk.hasVisual ? mask2D[0..., range] : nil)
+                        eval(cache)
+                        if Memory.cacheMemory > Memory.cacheLimit {
+                            Memory.clearCache()
+                        }
+                        prefill.progress?(chunk.end, totalPositions)
+                    }
+                    let tail = chunks.last!
+                    let tailRange = tail.start ..< tail.end
+                    let out = languageModel(
+                        tokens2D[0..., tailRange],
+                        inputEmbedding: emb2D[0..., tailRange, 0...],
+                        cache: typedCache,
+                        imageTokenMask: tail.hasVisual ? mask2D[0..., tailRange] : nil)
+                    prefill.progress?(totalPositions, totalPositions)
+                    return .logits(.init(logits: out))
+                }
+            } else {
+                let processed = try prefill.forEachChunk(total: totalPositions) { range in
+                    _ = languageModel(
+                        tokens2D[0..., range],
+                        inputEmbedding: emb2D[0..., range, 0...],
+                        cache: typedCache,
+                        imageTokenMask: nil)
+                    eval(cache)
+                    if Memory.cacheMemory > Memory.cacheLimit {
+                        Memory.clearCache()
+                    }
+                }
+                let out = languageModel(
+                    tokens2D[0..., processed...],
+                    inputEmbedding: emb2D[0..., processed..., 0...],
                     cache: typedCache,
                     imageTokenMask: nil)
-                eval(cache)
-                if Memory.cacheMemory > Memory.cacheLimit {
-                    Memory.clearCache()
-                }
+                prefill.progress?(totalPositions, totalPositions)
+                return .logits(.init(logits: out))
             }
-            let out = languageModel(
-                tokens2D[0..., processed...],
-                inputEmbedding: emb2D[0..., processed..., 0...],
-                cache: typedCache,
-                imageTokenMask: nil)
-            prefill.progress?(totalPositions, totalPositions)
-            return .logits(.init(logits: out))
         }
 
         let out = languageModel(
             input.text.tokens, inputEmbedding: emb, cache: typedCache,
             imageTokenMask: visualTokenMask)
-        // Multimodal prompts with visual spans currently evaluate in one
-        // forward to preserve blockwise bidirectional vision attention.
         prefill.progress?(totalPositions, totalPositions)
         return .logits(.init(logits: out))
+    }
+
+    struct MultimodalPrefillChunk: Equatable {
+        let start: Int
+        let end: Int
+        let hasVisual: Bool
+    }
+
+    /// Partition a multimodal sequence into prefill chunks of ~`stepSize`
+    /// without ever splitting a contiguous visual-token span across two chunks.
+    /// Gemma-4's blockwise bidirectional vision attention operates within each
+    /// contiguous visual block, so keeping every block whole inside one chunk
+    /// preserves exact numerical equivalence with single-pass prefill while
+    /// bounding peak Metal attention/MoE memory.
+    static func multimodalPrefillChunks(
+        visualMask: MLXArray,
+        totalPositions: Int,
+        stepSize: Int
+    ) -> [MultimodalPrefillChunk] {
+        guard totalPositions > 0 else { return [] }
+        let collapsed = visualMask.dim(0) == 1 ? visualMask[0] : visualMask.any(axis: 0)
+        let flags = collapsed.asArray(Bool.self)
+        guard flags.count == totalPositions else {
+            return [.init(start: 0, end: totalPositions, hasVisual: true)]
+        }
+        return multimodalPrefillChunks(flags: flags, stepSize: stepSize)
+    }
+
+    static func multimodalPrefillChunks(
+        flags: [Bool],
+        stepSize: Int
+    ) -> [MultimodalPrefillChunk] {
+        let total = flags.count
+        guard total > 0 else { return [] }
+        let step = max(1, stepSize)
+        var chunks: [MultimodalPrefillChunk] = []
+        var start = 0
+        while start < total {
+            var end = min(start + step, total)
+            if end < total, flags[end - 1], flags[end] {
+                while end < total && flags[end] {
+                    end += 1
+                }
+            }
+            var hasVisual = false
+            for idx in start ..< end where flags[idx] {
+                hasVisual = true
+                break
+            }
+            chunks.append(.init(start: start, end: end, hasVisual: hasVisual))
+            start = end
+        }
+        return chunks
     }
 
     /// Encode one batch of images / video frames through the vision tower and

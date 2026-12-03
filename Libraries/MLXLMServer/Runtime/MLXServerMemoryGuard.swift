@@ -34,6 +34,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         public let cacheLimitBytes: Int
         public let memoryLimitBytes: Int
         public let footprintCeilingBytes: Int
+        public let warnFootprintRatio: Double
         public let warnCompressorRatio: Double
         public let criticalCompressorRatio: Double
         public let checkIntervalSeconds: TimeInterval
@@ -43,6 +44,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             cacheLimitBytes: Int,
             memoryLimitBytes: Int,
             footprintCeilingBytes: Int,
+            warnFootprintRatio: Double = 0.75,
             warnCompressorRatio: Double = 0.50,
             criticalCompressorRatio: Double = 0.75,
             checkIntervalSeconds: TimeInterval = 2.0
@@ -51,6 +53,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             self.cacheLimitBytes = cacheLimitBytes
             self.memoryLimitBytes = memoryLimitBytes
             self.footprintCeilingBytes = footprintCeilingBytes
+            self.warnFootprintRatio = warnFootprintRatio
             self.warnCompressorRatio = warnCompressorRatio
             self.criticalCompressorRatio = criticalCompressorRatio
             self.checkIntervalSeconds = checkIntervalSeconds
@@ -182,6 +185,17 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             let pct = Int((ratio * 100).rounded())
             return .warn("vm.compressor.segment ratio=\(pct)%")
         }
+        if config.footprintCeilingBytes > 0, config.warnFootprintRatio > 0 {
+            let warnBytes = Int(Double(config.footprintCeilingBytes) * config.warnFootprintRatio)
+            if warnBytes > 0, footprint >= warnBytes {
+                let usedMB = footprint / (1 << 20)
+                let warnMB = warnBytes / (1 << 20)
+                let source =
+                    (snapshot.physFootprintBytes ?? 0) >= snapshot.metalBytes
+                    ? "phys_footprint" : "metal_footprint"
+                return .warn("\(source)=\(usedMB)MB >= warn=\(warnMB)MB")
+            }
+        }
         return .ok
     }
 
@@ -305,6 +319,16 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
                 let reason = "metal_footprint=\(usedMB)MB > ceiling=\(capMB)MB"
                 onCritical(reason)
                 return .critical(reason)
+            }
+            if config.warnFootprintRatio > 0 {
+                let warnBytes = Int(Double(config.footprintCeilingBytes) * config.warnFootprintRatio)
+                if warnBytes > 0, metalBytes >= warnBytes {
+                    let usedMB = metalBytes / (1 << 20)
+                    let warnMB = warnBytes / (1 << 20)
+                    let reason = "metal_footprint=\(usedMB)MB >= warn=\(warnMB)MB"
+                    onWarn(reason)
+                    return .warn(reason)
+                }
             }
         }
         return .ok

@@ -174,4 +174,25 @@ struct Gemma4ChunkedPrefillTests {
             drift.item(Float.self) < 5e-3,
             "1-D and [1, N] token inputs must produce identical logits.")
     }
+
+    @Test("Multimodal prefill chunking never splits a contiguous visual-token span")
+    func multimodalChunkBoundariesPreserveVisualSpans() {
+        // 3 text, 5 visual (indices 3..7), 6 text (8..13), 4 visual (14..17), 3 text (18..20)
+        var flags = Array(repeating: false, count: 21)
+        for i in 3 ..< 8 { flags[i] = true }
+        for i in 14 ..< 18 { flags[i] = true }
+
+        let chunks = Gemma4.multimodalPrefillChunks(flags: flags, stepSize: 5)
+        #expect(chunks.count == 4)
+        #expect(chunks[0] == .init(start: 0, end: 8, hasVisual: true))
+        #expect(chunks[1] == .init(start: 8, end: 13, hasVisual: false))
+        #expect(chunks[2] == .init(start: 13, end: 18, hasVisual: true))
+        #expect(chunks[3] == .init(start: 18, end: 21, hasVisual: false))
+
+        // No chunk boundary may have visual tokens on both sides.
+        for pair in zip(chunks, chunks.dropFirst()) {
+            let boundary = pair.0.end
+            #expect(!(flags[boundary - 1] && flags[boundary]))
+        }
+    }
 }

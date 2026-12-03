@@ -53,6 +53,90 @@ private final class ContainerPromptCacheStore: @unchecked Sendable {
     }
 }
 
+/// Cancellable FIFO serial gate ensuring at most one generation owns the
+/// underlying `ModelContainer` and Metal execution graph at a time.
+///
+/// `ModelContainer.generate(...)` releases its container lock as soon as it
+/// returns an `AsyncStream`, leaving the spawned `generateLoopTask` unguarded.
+/// Concurrent decode streams on the same model race inside `compile()` /
+/// `Gemma4CompiledFeedforwardCache` (`SIGSEGV` in `mlx_array_dtype` and
+/// `[eval] Attempting to eval an array without a primitive`) and multiply
+/// peak Metal memory during parallel VLM prefills.
+private final class AsyncSerialGate: @unchecked Sendable {
+    private struct Waiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let lock = NSLock()
+    private var isLocked = false
+    private var nextID: UInt64 = 1
+    private var waiters: [Waiter] = []
+
+    func acquire() async throws {
+        try Task.checkCancellation()
+        let waiterID: UInt64? = lock.withLock {
+            if !isLocked {
+                isLocked = true
+                return nil
+            }
+            let id = nextID
+            nextID &+= 1
+            return id
+        }
+        guard let waiterID else { return }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, Error>) in
+                enum Action {
+                    case acquireNow
+                    case cancelNow
+                    case enqueued
+                }
+                let action: Action = lock.withLock {
+                    if Task.isCancelled {
+                        return .cancelNow
+                    }
+                    if !isLocked {
+                        isLocked = true
+                        return .acquireNow
+                    }
+                    waiters.append(Waiter(id: waiterID, continuation: continuation))
+                    return .enqueued
+                }
+                switch action {
+                case .acquireNow:
+                    continuation.resume()
+                case .cancelNow:
+                    continuation.resume(throwing: CancellationError())
+                case .enqueued:
+                    break
+                }
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<Void, Error>? = lock.withLock {
+                guard let idx = waiters.firstIndex(where: { $0.id == waiterID }) else {
+                    return nil
+                }
+                return waiters.remove(at: idx).continuation
+            }
+            cancelled?.resume(throwing: CancellationError())
+        }
+    }
+
+    func release() {
+        let next: CheckedContinuation<Void, Error>? = lock.withLock {
+            if !waiters.isEmpty {
+                return waiters.removeFirst().continuation
+            }
+            isLocked = false
+            return nil
+        }
+        next?.resume()
+    }
+}
+
 /// Container-backed serving for language and vision-language models.
 public struct MLXModelContainerEngine: MLXServerEngine {
     public static let defaultPromptCacheMaxBytes = 4 << 30
@@ -66,6 +150,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     let modelDirectory: URL?
     let guided = MLXServerGuidedGeneration()
     private let promptCache: ContainerPromptCacheStore?
+    private let executionGate = AsyncSerialGate()
 
     public init(
         modelID: String,
@@ -122,13 +207,52 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         }
         let configuration = await model.configuration
         let tokenizer = await model.tokenizer
-        if let constraint = try await guided.constraint(
+        let guidedConstraint = try await guided.constraint(
             for: request.responseFormat, tokenizer: tokenizer, configuration: configuration)
-        {
-            return MLXServerGuidedGeneration.serialStream(
+        let carriesMedia =
+            request.messages.contains(where: { $0.content.hasMedia })
+            || input.image != nil || input.video != nil || input.audio != nil
+
+        // Serialize model/GPU ownership across concurrent HTTP requests so
+        // `compile()` / `Gemma4CompiledFeedforwardCache` never race across
+        // threads and parallel VLM prefills never stack unified memory.
+        try await executionGate.acquire()
+        var gateTransferred = false
+        defer {
+            if !gateTransferred {
+                executionGate.release()
+            }
+        }
+
+        if let constraint = guidedConstraint {
+            let guidedStream = MLXServerGuidedGeneration.serialStream(
                 model: model, input: input, parameters: request.generationParameters,
                 constraint: constraint)
+            let gate = executionGate
+            gateTransferred = true
+            return AsyncThrowingStream { continuation in
+                let task = Task {
+                    defer {
+                        if carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                            MLX.Memory.clearCache()
+                        }
+                        gate.release()
+                    }
+                    do {
+                        for try await event in guidedStream {
+                            continuation.yield(event)
+                        }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in
+                    task.cancel()
+                }
+            }
         }
+
         let promptTokens = input.text.tokens.asArray(Int.self)
         let totalPromptTokens = promptTokens.count
         let taggedReasoning = Self.taggedReasoningConfig(
@@ -141,11 +265,9 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
         let parameters = request.generationParameters
         let tools = request.tools?.map { $0.toolSpec() }
-        let carriesMedia =
-            request.messages.contains(where: { $0.content.hasMedia })
-            || input.image != nil || input.video != nil || input.audio != nil
 
         let stream: AsyncStream<Generation>
+        let generationTask: Task<Void, Never>
         let cachedPromptTokenCount: Int
         let prefixPrefillTime: TimeInterval
 
@@ -165,7 +287,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 cachedPrefixLength: hitCount,
                 minCheckpointTokens: promptCache.minCheckpointTokens
             )
-            let (cachedStream, extraPrefillTime) = try await generateWithPrefixCache(
+            let (cachedStream, cachedTask, extraPrefillTime) = try await generateWithPrefixCache(
                 input: input,
                 promptTokens: promptTokens,
                 parameters: parameters,
@@ -177,6 +299,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 promptCache: promptCache
             )
             stream = cachedStream
+            generationTask = cachedTask
             prefixPrefillTime = extraPrefillTime
         } else {
             // Declared-tool schemas flow into the streaming ToolCallProcessor
@@ -184,19 +307,18 @@ public struct MLXModelContainerEngine: MLXServerEngine {
             // with schemas present, parsers reject undeclared function names and
             // JSON-looking non-tool output instead of surfacing them as tool
             // calls.
-            stream = try await model.generate(
+            let (rawStream, rawTask) = try await model.generateTask(
                 input: input, parameters: parameters, tools: tools)
+            stream = rawStream
+            generationTask = rawTask
             cachedPromptTokenCount = 0
             prefixPrefillTime = 0
         }
 
+        let gate = executionGate
+        gateTransferred = true
         return AsyncThrowingStream { continuation in
             let task = Task {
-                defer {
-                    if MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
-                        MLX.Memory.clearCache()
-                    }
-                }
                 var reasoning = emitter
                 for await item in stream {
                     switch item {
@@ -242,10 +364,20 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         continue
                     }
                 }
+                // Wait for the underlying MLX worker + `Stream.defaultStream.synchronize()`
+                // to finish before releasing the gate so the next request never
+                // overlaps with a cancelling generation's final eval.
+                generationTask.cancel()
+                await generationTask.value
+                if carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                    MLX.Memory.clearCache()
+                }
+                gate.release()
                 continuation.finish()
             }
             continuation.onTermination = { _ in
                 task.cancel()
+                generationTask.cancel()
             }
         }
     }
@@ -353,7 +485,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         cachedPrefixLength: Int,
         checkpoints: [PrefixCheckpoint],
         promptCache: ContainerPromptCacheStore
-    ) async throws -> (AsyncStream<Generation>, TimeInterval) {
+    ) async throws -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval) {
         let initialCache = hitSnapshot?.cache
         let initialState = hitSnapshot?.state
         let payload = (input, initialCache, initialState)
@@ -425,7 +557,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 cursor > 0
                 ? LMInput(tokens: preparedInput.text.tokens[.ellipsis, cursor...])
                 : preparedInput
-            let stream = try MLXLMCommon.generate(
+            let (stream, generationTask) = try MLXLMCommon.generateTask(
                 input: generationInput,
                 cache: activeCache,
                 state: activeState,
@@ -433,7 +565,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 context: context,
                 tools: tools
             )
-            return (stream, extraPrefillTime)
+            return (stream, generationTask, extraPrefillTime)
         }
     }
 
@@ -499,9 +631,11 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
     static func reasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {
         let effort = request.reasoning?.effort?.lowercased()
-        if let effort, !["none", "minimal", "low", "medium", "high", "xhigh"].contains(effort) {
+        if let effort,
+            !["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(effort)
+        {
             throw MLXModelContainerEngineError.unsupportedReasoningControl(
-                "reasoning.effort (expected none, minimal, low, medium, high, or xhigh)")
+                "reasoning.effort (expected none, minimal, low, medium, high, xhigh, or max)")
         }
         if request.reasoning?.enabled != nil {
             throw MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.enabled")

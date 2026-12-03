@@ -121,6 +121,20 @@ struct MLXServerMemoryGuardTests {
         } else {
             Issue.record("Expected .critical when Metal footprint exceeds ceiling")
         }
+
+        if case .warn(let reason) = MLXServerMemoryGuard.classify(
+            snapshot: .init(
+                metalBytes: 38 * gib,
+                vmPressureLevel: 0,
+                compressorSegmentTotal: 0,
+                compressorSegmentLimit: 1000
+            ),
+            config: cfg
+        ) {
+            #expect(reason.contains("metal_footprint="))
+        } else {
+            Issue.record("Expected .warn when Metal footprint reaches 75% of ceiling")
+        }
     }
 
     @Test("Critical kernel verdict triggers onCritical directly without invoking onWarn or Metal sampler")

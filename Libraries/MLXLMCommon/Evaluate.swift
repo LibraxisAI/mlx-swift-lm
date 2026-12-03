@@ -2187,10 +2187,28 @@ public func generate(
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     tools: [[String: any Sendable]]? = nil
 ) throws -> AsyncStream<Generation> {
+    let (stream, _) = try generateTask(
+        input: input, cache: cache, state: state,
+        parameters: parameters, context: context,
+        components: components, wiredMemoryTicket: wiredMemoryTicket,
+        tools: tools)
+    return stream
+}
+
+/// Generates text and tool calls asynchronously, returning both the stream and
+/// the underlying generation `Task` so callers can await complete GPU drain
+/// (`Stream.defaultStream.synchronize()`) before starting the next generation.
+public func generateTask(
+    input: LMInput, cache: [KVCache]? = nil, state: LMOutput.State? = nil,
+    parameters: GenerateParameters, context: ModelContext,
+    components: GenerationComponents = .init(),
+    wiredMemoryTicket: WiredMemoryTicket? = nil,
+    tools: [[String: any Sendable]]? = nil
+) throws -> (AsyncStream<Generation>, Task<Void, Never>) {
     let iterator = try makeTokenIterator(
         input: input, model: context.model, cache: cache, state: state,
         parameters: parameters, components: components)
-    let (stream, _) = generateTask(
+    return generateTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
         tokenizer: context.tokenizer,
@@ -2198,7 +2216,6 @@ public func generate(
         wiredMemoryTicket: wiredMemoryTicket,
         tools: tools,
         toolCallPolicy: parameters.toolCallPolicy)
-    return stream
 }
 
 /// Generates text and tool calls asynchronously using speculative decoding with a draft model.
