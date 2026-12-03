@@ -16,12 +16,19 @@ public enum MLXServer {
             modelType: configuration.modelType,
             preferCBv2Text: configuration.batchV2
         )
+        let loopbackPrefixCache =
+            configuration.host == "127.0.0.1" || configuration.host == "::1"
+        let containerPrefixCacheBytes =
+            configuration.kvCacheMB.map { max(1, $0) * (1 << 20) / 2 }
+            ?? MLXModelContainerEngine.defaultPromptCacheMaxBytes
         let containerEngine = MLXModelContainerEngine(
             modelID: configuration.servedModelName ?? advertisedModelID(for: configuration.model),
             model: loaded.model,
             modelType: configuration.modelType,
             supportsVision: loaded.supportsVision,
-            modelDirectory: loaded.modelDirectory
+            modelDirectory: loaded.modelDirectory,
+            enablePrefixCache: loopbackPrefixCache,
+            promptCacheMaxBytes: containerPrefixCacheBytes
         )
 
         let embeddingEngine: MLXEmbedderContainerEngine?
@@ -42,7 +49,7 @@ public enum MLXServer {
             let batch = try await MLXCBv2ServerEngine(
                 fallback: containerEngine, maxConcurrency: configuration.maxConcurrency,
                 kvCacheMB: configuration.kvCacheMB,
-                enablePrefixCache: configuration.host == "127.0.0.1" || configuration.host == "::1")
+                enablePrefixCache: loopbackPrefixCache)
             batchEngine = batch
             if !batch.usesBatching {
                 let message =
@@ -51,6 +58,11 @@ public enum MLXServer {
             }
         } else {
             batchEngine = nil
+        }
+        if (batchEngine == nil || batchEngine?.usesBatching == false) && loopbackPrefixCache {
+            let msg =
+                "mlx-server: container prefix cache active (maxMB=\(containerPrefixCacheBytes / (1 << 20)), maxEntries=\(MLXModelContainerEngine.defaultPromptCacheMaxSize)).\n"
+            FileHandle.standardError.write(Data(msg.utf8))
         }
         let engine: any MLXServerEngine = batchEngine.map { $0 as any MLXServerEngine }
             ?? containerEngine

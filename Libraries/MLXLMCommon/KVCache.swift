@@ -1146,6 +1146,24 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         "\(String(describing: Self.self)) offset: \(offset), maxSize: \(maxCacheSize.description), keep: \(keep), idx: \(idx), wrapped: \(wrapped)"
     }
 
+    /// Compact oversized prefill buffers down to ``storageCapacity`` while
+    /// preserving ``keep``, ``offset``, and exact continuation semantics for
+    /// subsequent prefill or decode steps.
+    ///
+    /// A single-pass multi-token prefill into an empty rotating cache retains
+    /// the full prompt tensor until the first single-token decode step trims it.
+    /// Calling this before snapshotting a prefix cache avoids pinning O(prompt)
+    /// memory for sliding-window layers whose attention window is fixed.
+    public func compactToWindow() {
+        guard let keys = self.keys, let values = self.values else { return }
+        let trimSize = keys.dim(2) - storageCapacity
+        guard trimSize > 0 else { return }
+        self.keys = trim(trimSize: trimSize, keys)
+        self.values = trim(trimSize: trimSize, values)
+        self.idx = storageCapacity
+        self.wrappedFlag = false
+    }
+
     public override func copy() -> any KVCache {
         let new = RotatingKVCache(maxSize: maxCacheSize, keep: keep, step: step)
         let s = self.state

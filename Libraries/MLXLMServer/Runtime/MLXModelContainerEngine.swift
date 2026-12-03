@@ -9,14 +9,57 @@ import MLXLMCommon
 import MLXVLM
 import Tokenizers
 
+/// Thread-safe cross-request LRU prompt cache owned by ``MLXModelContainerEngine``.
+private final class ContainerPromptCacheStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private let cache: LRUPromptCache<String>
+    let minCheckpointTokens: Int
+
+    init(maxSize: Int, maxBytes: Int, minCheckpointTokens: Int) {
+        self.cache = LRUPromptCache(maxSize: max(1, maxSize), maxBytes: max(1, maxBytes))
+        self.minCheckpointTokens = max(1, minCheckpointTokens)
+    }
+
+    func fetchNearest(model: String, tokens: [Int]) -> (
+        snapshot: PromptCacheSnapshot?, remainder: [Int]
+    ) {
+        lock.withLock {
+            cache.fetchNearestCache(model: model, tokens: tokens)
+        }
+    }
+
+    func insert(
+        model: String,
+        tokens: [Int],
+        cache kvCache: [KVCache],
+        state: LMOutput.State?,
+        role: LRUPromptCache<String>.Role
+    ) {
+        lock.withLock {
+            cache.insertCache(
+                model: model,
+                tokens: tokens,
+                cache: kvCache,
+                state: state,
+                role: role
+            )
+        }
+    }
+}
+
 /// Container-backed serving for language and vision-language models.
 public struct MLXModelContainerEngine: MLXServerEngine {
+    public static let defaultPromptCacheMaxBytes = 4 << 30
+    public static let defaultPromptCacheMaxSize = 16
+    public static let defaultMinPrefixCacheTokens = 128
+
     let modelID: String
     let model: ModelContainer
     private let modelType: String?
     let supportsVision: Bool
     let modelDirectory: URL?
     let guided = MLXServerGuidedGeneration()
+    private let promptCache: ContainerPromptCacheStore?
 
     public init(
         modelID: String,
@@ -24,13 +67,24 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         modelType: String? = nil,
         defaultToolCallParser: String? = nil,
         supportsVision: Bool = false,
-        modelDirectory: URL? = nil
+        modelDirectory: URL? = nil,
+        enablePrefixCache: Bool = false,
+        promptCacheMaxBytes: Int = defaultPromptCacheMaxBytes,
+        promptCacheMaxSize: Int = defaultPromptCacheMaxSize,
+        minPrefixCacheTokens: Int = defaultMinPrefixCacheTokens
     ) {
         self.modelID = modelID
         self.model = model
         self.modelType = modelType
         self.supportsVision = supportsVision
         self.modelDirectory = modelDirectory
+        self.promptCache =
+            enablePrefixCache
+            ? ContainerPromptCacheStore(
+                maxSize: promptCacheMaxSize,
+                maxBytes: promptCacheMaxBytes,
+                minCheckpointTokens: minPrefixCacheTokens)
+            : nil
     }
 
     public func availableModels() async throws -> [MLXServerModel] {
@@ -64,22 +118,66 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 model: model, input: input, parameters: request.generationParameters,
                 constraint: constraint)
         }
+        let promptTokens = input.text.tokens.asArray(Int.self)
+        let totalPromptTokens = promptTokens.count
         let taggedReasoning = Self.taggedReasoningConfig(
             for: request.reasoningParser, configuration: configuration)
         let emitter = taggedReasoning.map {
             Self.reasoningEmitter(
                 config: $0, tokenizer: tokenizer,
-                promptTail: Array(input.text.tokens.asArray(Int.self).suffix(64)))
+                promptTail: Array(promptTokens.suffix(64)))
         }
 
-        // Declared-tool schemas flow into the streaming ToolCallProcessor
-        // (the deleted v1 adapter did this via BatchedToolStreamHandler):
-        // with schemas present, parsers reject undeclared function names and
-        // JSON-looking non-tool output instead of surfacing them as tool
-        // calls.
-        let stream = try await model.generate(
-            input: input, parameters: request.generationParameters,
-            tools: request.tools?.map { $0.toolSpec() })
+        let parameters = request.generationParameters
+        let tools = request.tools?.map { $0.toolSpec() }
+        let carriesMedia =
+            request.messages.contains(where: { $0.content.hasMedia })
+            || input.image != nil || input.video != nil || input.audio != nil
+
+        let stream: AsyncStream<Generation>
+        let cachedPromptTokenCount: Int
+        let prefixPrefillTime: TimeInterval
+
+        if let promptCache,
+            !carriesMedia,
+            !input.text.carriesPaddingMask,
+            totalPromptTokens >= 2
+        {
+            let cacheKey = Self.promptCacheKey(modelID: modelID, parameters: parameters)
+            let (hitSnapshot, hitRemainder) = promptCache.fetchNearest(
+                model: cacheKey, tokens: promptTokens)
+            let hitCount = totalPromptTokens - hitRemainder.count
+            cachedPromptTokenCount = hitCount
+            let checkpoints = await computePrefixCheckpoints(
+                request: request,
+                promptTokens: promptTokens,
+                cachedPrefixLength: hitCount,
+                minCheckpointTokens: promptCache.minCheckpointTokens
+            )
+            let (cachedStream, extraPrefillTime) = try await generateWithPrefixCache(
+                input: input,
+                promptTokens: promptTokens,
+                parameters: parameters,
+                tools: tools,
+                cacheKey: cacheKey,
+                hitSnapshot: hitSnapshot,
+                cachedPrefixLength: hitCount,
+                checkpoints: checkpoints,
+                promptCache: promptCache
+            )
+            stream = cachedStream
+            prefixPrefillTime = extraPrefillTime
+        } else {
+            // Declared-tool schemas flow into the streaming ToolCallProcessor
+            // (the deleted v1 adapter did this via BatchedToolStreamHandler):
+            // with schemas present, parsers reject undeclared function names and
+            // JSON-looking non-tool output instead of surfacing them as tool
+            // calls.
+            stream = try await model.generate(
+                input: input, parameters: parameters, tools: tools)
+            cachedPromptTokenCount = 0
+            prefixPrefillTime = 0
+        }
 
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -102,7 +200,24 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         if let segments = reasoning?.finalize() {
                             for segment in segments { continuation.yield(segment.serverEvent) }
                         }
-                        continuation.yield(.info(.init(info)))
+                        if cachedPromptTokenCount > 0 || prefixPrefillTime > 0 {
+                            continuation.yield(
+                                .info(
+                                    ServerGenerationInfo(
+                                        promptTokens: totalPromptTokens,
+                                        completionTokens: info.generationTokenCount,
+                                        promptTime: prefixPrefillTime + info.promptTime,
+                                        generationTime: info.generateTime,
+                                        stopReason: info.stopReason.openAIFinishReason,
+                                        cachedPromptTokens: cachedPromptTokenCount > 0
+                                            ? cachedPromptTokenCount : nil,
+                                        reasoningTokens: info.reasoningTokenCount
+                                    )
+                                )
+                            )
+                        } else {
+                            continuation.yield(.info(.init(info)))
+                        }
                     case .rejectedToolCall:
                         // The default frame state machine returns failed calls as
                         // `.chunk` text. A rejection comes only from a request that
@@ -116,6 +231,176 @@ public struct MLXModelContainerEngine: MLXServerEngine {
             continuation.onTermination = { _ in
                 task.cancel()
             }
+        }
+    }
+
+    private struct PrefixCheckpoint: Sendable {
+        let length: Int
+        let role: LRUPromptCache<String>.Role
+    }
+
+    private static let prefixBoundarySentinel = "\u{1F}__MLX_PREFIX_BOUNDARY_SENTINEL__\u{1F}"
+
+    private static func promptCacheKey(
+        modelID: String,
+        parameters: GenerateParameters
+    ) -> String {
+        let kvBits = parameters.kvBits.map(String.init) ?? "none"
+        let kvScheme = parameters.kvScheme ?? "default"
+        let maxKV = parameters.maxKVSize.map(String.init) ?? "unbounded"
+        return "\(modelID)|kv=\(kvBits):\(parameters.kvGroupSize):\(parameters.quantizedKVStart):\(kvScheme):\(maxKV)"
+    }
+
+    private static func commonPrefixLength(_ lhs: [Int], _ rhs: [Int]) -> Int {
+        let limit = min(lhs.count, rhs.count)
+        var i = 0
+        while i < limit && lhs[i] == rhs[i] {
+            i += 1
+        }
+        return i
+    }
+
+    /// Derive template-exact prefix boundaries (leading system instructions and
+    /// full pre-generation turn prefix) so even sliding-window models with
+    /// non-trimmable `RotatingKVCache` reuse shared prefixes across stateless
+    /// and multi-turn requests. Only runs when enough uncached tokens remain.
+    private func computePrefixCheckpoints(
+        request: OpenAIChatCompletionRequest,
+        promptTokens: [Int],
+        cachedPrefixLength: Int,
+        minCheckpointTokens: Int
+    ) async -> [PrefixCheckpoint] {
+        let totalTokens = promptTokens.count
+        let uncachedTokens = totalTokens - cachedPrefixLength
+        guard uncachedTokens >= minCheckpointTokens, totalTokens > 1 else {
+            return []
+        }
+
+        var checkpoints: [PrefixCheckpoint] = []
+        var lastBoundary = cachedPrefixLength
+
+        // 1. Leading system prompt boundary (survives across stateless calls
+        //    sharing the same system instructions + tool declarations).
+        let leadingSystemCount = request.messages.prefix(while: { $0.role == .system }).count
+        if leadingSystemCount > 0, leadingSystemCount < request.messages.count,
+            cachedPrefixLength < minCheckpointTokens
+        {
+            var probe = request
+            probe.messages =
+                Array(request.messages[0 ..< leadingSystemCount])
+                + [OpenAIChatMessage(role: .user, content: .text(Self.prefixBoundarySentinel))]
+            if let probeInput = try? prepareUserInput(for: probe),
+                let probePrepared = try? await model.prepare(input: probeInput)
+            {
+                let probeTokens = probePrepared.text.tokens.asArray(Int.self)
+                let boundary = min(
+                    Self.commonPrefixLength(promptTokens, probeTokens), totalTokens - 1)
+                if boundary >= minCheckpointTokens, boundary > lastBoundary {
+                    checkpoints.append(.init(length: boundary, role: .system))
+                    lastBoundary = boundary
+                }
+            }
+        }
+
+        // 2. Full pre-generation conversation boundary (exact prefix of the next
+        //    turn in multi-turn conversations, before model-specific thinking/
+        //    generation suffix tokens).
+        if request.messages.last?.role != .assistant,
+            totalTokens - 1 - lastBoundary >= minCheckpointTokens
+        {
+            var turnProbe = request
+            turnProbe.messages =
+                request.messages
+                + [OpenAIChatMessage(role: .assistant, content: .text(Self.prefixBoundarySentinel))]
+            if let probeInput = try? prepareUserInput(for: turnProbe),
+                let probePrepared = try? await model.prepare(input: probeInput)
+            {
+                let probeTokens = probePrepared.text.tokens.asArray(Int.self)
+                let boundary = min(
+                    Self.commonPrefixLength(promptTokens, probeTokens), totalTokens - 1)
+                if boundary >= minCheckpointTokens, boundary - lastBoundary >= minCheckpointTokens {
+                    checkpoints.append(.init(length: boundary, role: .user))
+                }
+            }
+        }
+
+        return checkpoints
+    }
+
+    private func generateWithPrefixCache(
+        input: consuming sending LMInput,
+        promptTokens: [Int],
+        parameters: GenerateParameters,
+        tools: [[String: any Sendable]]?,
+        cacheKey: String,
+        hitSnapshot: PromptCacheSnapshot?,
+        cachedPrefixLength: Int,
+        checkpoints: [PrefixCheckpoint],
+        promptCache: ContainerPromptCacheStore
+    ) async throws -> (AsyncStream<Generation>, TimeInterval) {
+        let initialCache = hitSnapshot?.cache
+        let initialState = hitSnapshot?.state
+        let payload = (input, initialCache, initialState)
+        return try await model.perform(nonSendable: payload) { context, values in
+            let (preparedInput, reusedCache, reusedState) = values
+            var activeCache = reusedCache
+            var activeState = reusedState
+            var cursor = cachedPrefixLength
+            var extraPrefillTime: TimeInterval = 0
+
+            if !checkpoints.isEmpty {
+                let prefillStart = Date()
+                let cache = try activeCache ?? context.model.newCache(parameters: parameters)
+                if !cache.isEmpty {
+                    activeCache = cache
+                    for checkpoint in checkpoints where checkpoint.length > cursor {
+                        let slice = LMInput(
+                            tokens: preparedInput.text.tokens[.ellipsis, cursor ..< checkpoint.length]
+                        )
+                        switch try context.model.prepare(
+                            slice, cache: cache, state: activeState, prefill: parameters.prefill)
+                        {
+                        case .logits(let out):
+                            activeState = out.state
+                        case .tokens(let remaining):
+                            let out = context.model(remaining, cache: cache, state: activeState)
+                            activeState = out.state
+                        }
+                        for layer in cache {
+                            (layer as? RotatingKVCache)?.compactToWindow()
+                        }
+                        let arrays = cache.flatMap(\.state)
+                        if !arrays.isEmpty {
+                            eval(arrays)
+                        }
+                        cursor = checkpoint.length
+                        if cache.allSatisfy({ $0.offset == checkpoint.length }) {
+                            promptCache.insert(
+                                model: cacheKey,
+                                tokens: Array(promptTokens[0 ..< checkpoint.length]),
+                                cache: cache,
+                                state: activeState,
+                                role: checkpoint.role
+                            )
+                        }
+                    }
+                    extraPrefillTime = Date().timeIntervalSince(prefillStart)
+                }
+            }
+
+            let generationInput: LMInput =
+                cursor > 0
+                ? LMInput(tokens: preparedInput.text.tokens[.ellipsis, cursor...])
+                : preparedInput
+            let stream = try MLXLMCommon.generate(
+                input: generationInput,
+                cache: activeCache,
+                state: activeState,
+                parameters: parameters,
+                context: context,
+                tools: tools
+            )
+            return (stream, extraPrefillTime)
         }
     }
 
