@@ -301,6 +301,15 @@ private func oneHot(_ indices: MLXArray, numClasses: Int) -> MLXArray {
     (expandedDimensions(indices, axis: -1) .== MLXArray(0 ..< Int32(numClasses))).asType(.float32)
 }
 
+extension Gemma4VisionConfig {
+    fileprivate func projection(_ input: Int, _ output: Int) -> any UnaryLayer {
+        if useClippedLinears {
+            return Gemma4ClippableLinear(inFeatures: input, outFeatures: output, useClipping: true)
+        }
+        return Linear(input, output, bias: false)
+    }
+}
+
 // Vision Attention
 private class VisionAttn: Module {
     let numHeads: Int
@@ -309,10 +318,10 @@ private class VisionAttn: Module {
     let ropeBase: Float
     let contract: Gemma4VisionContract
 
-    @ModuleInfo(key: "q_proj") var qProj: Linear
-    @ModuleInfo(key: "k_proj") var kProj: Linear
-    @ModuleInfo(key: "v_proj") var vProj: Linear
-    @ModuleInfo(key: "o_proj") var oProj: Linear
+    @ModuleInfo(key: "q_proj") var qProj: any UnaryLayer
+    @ModuleInfo(key: "k_proj") var kProj: any UnaryLayer
+    @ModuleInfo(key: "v_proj") var vProj: any UnaryLayer
+    @ModuleInfo(key: "o_proj") var oProj: any UnaryLayer
     @ModuleInfo(key: "q_norm") var qNorm: VisionRMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: VisionRMSNorm
 
@@ -322,10 +331,10 @@ private class VisionAttn: Module {
         numKVHeads = cfg.numKeyValueHeads
         headDim = cfg.headDim
         ropeBase = cfg.ropeTheta
-        _qProj.wrappedValue = Linear(cfg.hiddenSize, numHeads * headDim, bias: false)
-        _kProj.wrappedValue = Linear(cfg.hiddenSize, numKVHeads * headDim, bias: false)
-        _vProj.wrappedValue = Linear(cfg.hiddenSize, numKVHeads * headDim, bias: false)
-        _oProj.wrappedValue = Linear(numHeads * headDim, cfg.hiddenSize, bias: false)
+        _qProj.wrappedValue = cfg.projection(cfg.hiddenSize, numHeads * headDim)
+        _kProj.wrappedValue = cfg.projection(cfg.hiddenSize, numKVHeads * headDim)
+        _vProj.wrappedValue = cfg.projection(cfg.hiddenSize, numKVHeads * headDim)
+        _oProj.wrappedValue = cfg.projection(numHeads * headDim, cfg.hiddenSize)
         _qNorm.wrappedValue = VisionRMSNorm(
             dimensions: headDim, usePower: contract == .diffusionGemma)
         _kNorm.wrappedValue = VisionRMSNorm(
@@ -402,14 +411,14 @@ private class VisionAttn: Module {
 
 private class VisionMLP: Module {
     let contract: Gemma4VisionContract
-    @ModuleInfo(key: "gate_proj") var gateProj: Linear
-    @ModuleInfo(key: "up_proj") var upProj: Linear
-    @ModuleInfo(key: "down_proj") var downProj: Linear
+    @ModuleInfo(key: "gate_proj") var gateProj: any UnaryLayer
+    @ModuleInfo(key: "up_proj") var upProj: any UnaryLayer
+    @ModuleInfo(key: "down_proj") var downProj: any UnaryLayer
     init(_ cfg: Gemma4VisionConfig, contract: Gemma4VisionContract = .gemma4) {
         self.contract = contract
-        _gateProj.wrappedValue = Linear(cfg.hiddenSize, cfg.intermediateSize, bias: false)
-        _upProj.wrappedValue = Linear(cfg.hiddenSize, cfg.intermediateSize, bias: false)
-        _downProj.wrappedValue = Linear(cfg.intermediateSize, cfg.hiddenSize, bias: false)
+        _gateProj.wrappedValue = cfg.projection(cfg.hiddenSize, cfg.intermediateSize)
+        _upProj.wrappedValue = cfg.projection(cfg.hiddenSize, cfg.intermediateSize)
+        _downProj.wrappedValue = cfg.projection(cfg.intermediateSize, cfg.hiddenSize)
         super.init()
     }
     func callAsFunction(_ x: MLXArray, trace: ((String, MLXArray) -> Void)? = nil) -> MLXArray {
@@ -1067,7 +1076,10 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
             }
             let isClippedAudio =
                 nk.hasPrefix("audio_tower.") && config.audioConfig?.useClippedLinears == true
-            if !isClippedAudio,
+            let isVisionWeight = nk.hasPrefix("vision_tower.")
+            let isClippedVision =
+                config.visionConfig.useClippedLinears && nk.hasPrefix("vision_tower.encoder.")
+            if !isClippedAudio, !isClippedVision,
                 nk.contains("input_min") || nk.contains("input_max") || nk.contains("output_min")
                     || nk.contains("output_max")
             {
@@ -1087,9 +1099,8 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
             if nk.contains(".switch_mlp.") {
                 nk = nk.replacingOccurrences(of: ".switch_mlp.", with: ".experts.switch_glu.")
             }
-            // Vision tower uses ClippableLinear wrappers — checkpoint has .linear. segment
-            // that doesn't exist in our module tree (we use plain Linear)
-            if nk.hasPrefix("vision_tower.") && nk.contains(".linear.") {
+            // Some unclipped checkpoints still wrap their projection weights under .linear.
+            if isVisionWeight && !isClippedVision && nk.contains(".linear.") {
                 nk = nk.replacingOccurrences(of: ".linear.", with: ".")
             }
             if nk.hasPrefix("audio_tower."), nk.hasSuffix(".conv.weight"), value.ndim == 4 {

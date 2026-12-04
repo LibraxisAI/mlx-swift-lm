@@ -273,7 +273,7 @@ package final class Gemma4RMSNormZeroShift: Module, UnaryLayer {
 
 // MARK: - Vision
 
-final class Gemma4ClippableLinear: Module, UnaryLayer {
+package final class Gemma4ClippableLinear: Module, UnaryLayer {
     let useClipping: Bool
 
     @ModuleInfo(key: "linear") var linear: Linear
@@ -282,7 +282,7 @@ final class Gemma4ClippableLinear: Module, UnaryLayer {
     @ModuleInfo(key: "output_min") var outputMin: MLXArray?
     @ModuleInfo(key: "output_max") var outputMax: MLXArray?
 
-    init(inFeatures: Int, outFeatures: Int, bias: Bool = false, useClipping: Bool) {
+    package init(inFeatures: Int, outFeatures: Int, bias: Bool = false, useClipping: Bool) {
         self.useClipping = useClipping
         self._linear.wrappedValue = Linear(inFeatures, outFeatures, bias: bias)
         if useClipping {
@@ -294,7 +294,7 @@ final class Gemma4ClippableLinear: Module, UnaryLayer {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    package func callAsFunction(_ x: MLXArray) -> MLXArray {
         let clippedInput =
             if let inputMin, let inputMax {
                 clip(x, min: inputMin, max: inputMax)
