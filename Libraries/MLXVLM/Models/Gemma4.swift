@@ -584,10 +584,8 @@ class Gemma4VisionTower: Module {
         super.init()
     }
 
-    /// Encode one image / video frame to `outputLength` soft tokens. `outputLength`
-    /// defaults to the image budget (`defaultOutputLength`); video frames pass a
-    /// smaller per-frame budget so the local patch budget (`outputLength * pool^2`)
-    /// and the pooler output both shrink to the trained video-frame representation.
+    /// Encode one image or video frame. `outputLength` sets the pooling budget.
+    /// The returned soft tokens cover only the real patch grid.
     func callAsFunction(
         _ pixels: MLXArray, outputLength: Int? = nil,
         trace: ((String, MLXArray) -> Void)? = nil
@@ -597,7 +595,8 @@ class Gemma4VisionTower: Module {
         }
         let (B, _, H, W) = (pixels.dim(0), pixels.dim(1), pixels.dim(2), pixels.dim(3))
         let outLen = outputLength ?? cfg.defaultOutputLength
-        let localMaxPatches = max(1, outLen) * cfg.poolingKernelSize * cfg.poolingKernelSize
+        let poolArea = cfg.poolingKernelSize * cfg.poolingKernelSize
+        let localMaxPatches = max(1, outLen) * poolArea
         let p = cfg.patchSize
         var pH = H / p
         let pW = W / p
@@ -656,13 +655,20 @@ class Gemma4VisionTower: Module {
         mask = MLX.where(mask .> MLXArray(Float(0), dtype: mask.dtype), zeroVal, negInfVal)
         mask = expandedDimensions(mask, axis: 1)
 
-        var h = encoder(emb, pos: patchPos, mask: mask)
-        let (pooled, _) = pooler(h, patchPos: patchPos, padPos: padPos, outputLen: outLen)
-        // Return all `outLen` features — the processor inserts exactly that many
-        // image/video soft tokens, so maskedScatter needs them all to match.
-        h = pooled
-        if cfg.standardize, let sb = stdBias, let ss = stdScale { h = (h - sb) * ss }
-        return h
+        var hidden = encoder(emb, pos: patchPos, mask: mask)
+        if nPad > 0 {
+            // The pooler clamps padding coordinates to (0, 0). Clear their activations.
+            hidden = MLX.where(
+                expandedDimensions(padPos, axis: -1), MLXArray(Float(0), dtype: hidden.dtype),
+                hidden)
+        }
+        let (pooled, _) = pooler(hidden, patchPos: patchPos, padPos: padPos, outputLen: outLen)
+        let realOutputLength = max(1, nReal / poolArea)
+        var features = pooled[0..., ..<realOutputLength]
+        if cfg.standardize, let sb = stdBias, let ss = stdScale {
+            features = (features - sb) * ss
+        }
+        return features
     }
 
     /// Raw images are already resized to a patch/pool-aligned grid by the
@@ -722,18 +728,13 @@ private func maskedScatter(input: MLXArray, mask: MLXArray, source: MLXArray) th
     guard !positions.isEmpty else { return input }
 
     let posArray = MLXArray(positions)
-    // Surface the bundle/processor-config mismatch as a recoverable
-    // VLMError instead of an abort. Per `docs/GEMMA4-DEEP-TRACE-2026-05-10.md`
-    // §7.3, a `fatalError` here was never reachable cleanly — a
-    // mis-stamped `imageSeqLength` would crash the whole process on
-    // first image. Throw so the caller (osaurus, JANG Studio, etc.)
-    // can surface the diagnostic without process abort.
+    // Keep incompatible model and processor geometry recoverable.
     guard sourceFlat.shape[0] == posArray.shape[0] else {
         throw VLMError.processing(
             """
             Gemma4 maskedScatter: size mismatch between vision features and image token positions. \
             Vision features: \(sourceFlat.shape[0]), image positions: \(posArray.shape[0]). \
-            Check that imageSeqLength in preprocessor_config matches vision tower output (defaultOutputLength).
+            Check that the prompt matches the processed media and the model's patch and pooling sizes.
             """)
     }
     inputFlat[posArray] = sourceFlat
@@ -1002,16 +1003,13 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
 
     /// Encode one batch of images / video frames through the vision tower and
     /// project into the text embedding space. Each frame is sliced to its real
-    /// (un-padded) dimensions stored in `frames`. Images yield `defaultOutputLength`
-    /// soft tokens; video frames (`isVideo`) yield a per-frame, data-driven count
-    /// (`(h/patch)*(w/patch)/pool^2`) from their video-budget-resized grid, matching
-    /// the processor's per-frame placeholder expansion (HF/mlx-vlm Gemma4 use a
-    /// smaller per-frame video soft-token budget, ~70, vs 280 for images).
+    /// dimensions stored in `frames`. The real pooled grid determines the number
+    /// of soft tokens for each image or video frame.
     private func encodeVisionFeatures(
         pixels: MLXArray, frames: [THW]?, dtype: DType, isVideo: Bool = false
     ) -> MLXArray {
         let featuresList = visionFeatureList(pixels: pixels, frames: frames, isVideo: isVideo)
-        return (featuresList.count == 1 ? featuresList[0] : concatenated(featuresList))
+        return (featuresList.count == 1 ? featuresList[0] : concatenated(featuresList, axis: 1))
             .asType(dtype)
     }
 
@@ -1146,8 +1144,8 @@ extension Gemma4: LoRAModel {
 
 extension Gemma4 {
     /// The token id every image soft-token position carries in the tokenized
-    /// prompt (`image_token_id`; the processor writes `imageSeqLength` of
-    /// these per image between the ordinary `boi`/`eoi` delimiter tokens).
+    /// prompt (`image_token_id`). The processor writes one per pooled cell
+    /// between the image's `boi` and `eoi` delimiters.
     /// External engines locate the per-image placeholder runs with it.
     public var imagePlaceholderTokenId: Int { config.imageTokenId }
 
@@ -1304,14 +1302,12 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
     }
 
     /// Soft tokens the vision tower produces for an image of the given
-    /// (already resized) pixel dimensions. From upstream; `EmbeddingGemma2` uses it.
+    /// (already resized) pixel dimensions.
     public func softTokenCount(height: Int, width: Int) -> Int {
         ((height / patchSize) * (width / patchSize)) / (poolingKernelSize * poolingKernelSize)
     }
 
-    /// Upstream's port of the Python Gemma4ImageProcessor aspect-ratio preserving
-    /// resize. `EmbeddingGemma2` uses it. The fork's Gemma 4 processor keeps its own
-    /// resize path.
+    /// Aspect-ratio preserving size aligned to the pooling grid and budget.
     public func aspectPreservingTargetSize(for imageSize: CGSize, budget: Int? = nil) -> CGSize {
         let maxSoftTokens = budget ?? self.maxSoftTokens
         let kernelArea = poolingKernelSize * poolingKernelSize
@@ -1385,23 +1381,10 @@ public struct Gemma4Processor: UserInputProcessor {
     /// default). Shared by the image and video paths so frames go through the
     /// exact same pipeline.
     private func resizedSRGB(from ci: CIImage, maxSoftTokens: Int? = nil) throws -> CIImage {
-        let ps = config.patchSize
-        let budget = maxSoftTokens ?? config.maxSoftTokens
-        let maxP = budget * config.poolingKernelSize * config.poolingKernelSize
-        // Reject zero-area, infinite, and NaN extents explicitly. The scale-factor
-        // math below divides by `w * h`; a CIImage with a zero extent produces an
-        // infinite `f` and a NaN trap inside `Int(floor(.nan))`. A non-finite
-        // extent (e.g. `CIImage(color:)` returns `(.infinity, .infinity)`) traps
-        // even earlier inside `Int(.infinity)`. Both surface as
-        // VLMError.imageProcessingFailure now.
-        let (h, w) = try gemma4IntExtent(ci.extent.size)
-        let f = sqrt(Float(maxP * ps * ps) / Float(w * h))
-        let sm = config.poolingKernelSize * ps
-        var tH = Int(floor(f * Float(h) / Float(sm))) * sm
-        var tW = Int(floor(f * Float(w) / Float(sm))) * sm
-        if tH == 0 { tH = sm }
-        if tW == 0 { tW = sm }
-        let resized = MediaProcessing.resampleBicubic(ci, to: CGSize(width: tW, height: tH))
+        let (height, width) = try gemma4IntExtent(ci.extent.size)
+        let size = config.aspectPreservingTargetSize(
+            for: CGSize(width: width, height: height), budget: maxSoftTokens)
+        let resized = MediaProcessing.resampleBicubic(ci, to: size)
         return MediaProcessing.inSRGBToneCurveSpace(resized)
     }
 
@@ -1438,10 +1421,14 @@ public struct Gemma4Processor: UserInputProcessor {
         // preserving) and stored as a flat `[N, C, H, W]` batch indexed by
         // `frames`; the vision tower processes each at its real, un-padded size.
         var processedImage: LMInput.ProcessedImage?
+        var imageSoftTokenCounts: [Int] = []
         if !input.images.isEmpty {
             let arrays = try input.images.map { try resizedPixels(from: $0.asCIImage()) }
             let packed = packFrames(arrays)
             processedImage = LMInput.ProcessedImage(pixels: packed.pixels, frames: packed.frames)
+            imageSoftTokenCounts = packed.frames.map {
+                config.softTokenCount(height: $0.h, width: $0.w)
+            }
         }
 
         // ── Videos ── frames are sampled (~32 spread uniformly across the whole
@@ -1493,13 +1480,8 @@ public struct Gemma4Processor: UserInputProcessor {
 
         // ── Expand placeholders into delimited soft-token blocks ──
         // Gemma4 represents each image / video frame as `boi + soft_token*count +
-        // eoi`. For images `count` is `imageSeqLength` (== the model's
-        // `defaultOutputLength`); for video frames it is the per-frame video budget
-        // (`video_processor.max_soft_tokens`, derived from the resized grid), and
-        // each block is additionally prefixed with the frame's `mm:ss` timestamp.
-        // Either way the expanded soft-token count matches the vision features
-        // `maskedScatter` writes. The boi/eoi delimiters are ordinary tokens (not
-        // soft tokens) so they do not change that count or the visual-span mask.
+        // eoi`. The resized grid determines the count for each image or frame.
+        // Video blocks also carry an ordinary `mm:ss` timestamp prefix.
         //
         // `convertTokenToId` is used rather than `encode("<|image|>").last` so the
         // lookup goes straight through the tokenizer's special-token map and never
@@ -1510,6 +1492,12 @@ public struct Gemma4Processor: UserInputProcessor {
         if processedImage != nil || processedVideo != nil {
             let imgId = tokenizer.convertTokenToId("<|image|>") ?? 258_880
             let vidId = tokenizer.convertTokenToId("<|video|>") ?? 258_884
+            if processedImage != nil,
+                tokens.filter({ $0 == imgId }).count != imageSoftTokenCounts.count
+            {
+                throw VLMError.processing(
+                    "Gemma4 image placeholder count does not match the supplied images.")
+            }
             func appendBlock(_ acc: inout [Int], _ tokenId: Int, _ count: Int) {
                 acc.append(config.boiTokenId)
                 acc.append(contentsOf: Array(repeating: tokenId, count: count))
@@ -1517,10 +1505,12 @@ public struct Gemma4Processor: UserInputProcessor {
             }
             var expanded = [Int]()
             expanded.reserveCapacity(tokens.count)
+            var imageIndex = 0
             var videoIndex = 0
             for t in tokens {
                 if t == imgId, processedImage != nil {
-                    appendBlock(&expanded, imgId, config.imageSeqLength)
+                    appendBlock(&expanded, imgId, imageSoftTokenCounts[imageIndex])
+                    imageIndex += 1
                 } else if t == vidId, processedVideo != nil {
                     // One `mm:ss <boi> <|video|>*count <eoi>` block per sampled frame,
                     // joined by a space — mirrors HF Gemma4Processor.replace_video_token
