@@ -3,4 +3,8 @@
 /// Namespace for helpers exported by the MLXLM server module.
 public enum MLXLMServer {
     public static let defaultServerName = "mlx-server"
+
+    static func resolvedOutputTokenLimit(_ requestedLimit: Int?) -> Int {
+        requestedLimit ?? 8_192
+    }
 }

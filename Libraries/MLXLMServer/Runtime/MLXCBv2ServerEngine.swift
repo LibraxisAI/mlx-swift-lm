@@ -232,7 +232,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
         try await fallback.validateToolParserOverride(for: request)
         let userInput = try fallback.prepareUserInput(for: request)
-        let maxTokens = request.maxTokens ?? 1_024
+        let maxTokens = MLXLMServer.resolvedOutputTokenLimit(request.maxTokens)
         let effort = try MLXModelContainerEngine.reasoningEffort(for: request)
         let guided = fallback.guided
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in

@@ -160,7 +160,7 @@ actor MLXServerGuidedGeneration {
         input: LMInput, context: ModelContext, parameters: GenerateParameters,
         constraint: RequestGrammar, emit: (String) -> Bool
     ) throws -> ServerGenerationInfo {
-        let maxTokens = parameters.maxTokens ?? 1_024
+        let maxTokens = MLXLMServer.resolvedOutputTokenLimit(parameters.maxTokens)
         let promptTokens = input.text.cacheSequenceLength
         let clock = ContinuousClock()
         let start = clock.now

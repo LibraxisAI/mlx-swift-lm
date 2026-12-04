@@ -94,7 +94,7 @@ public enum MLXServerApplication {
         let handler:
             @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
-                let chatRequest = try await request.decode(
+                let chatRequest = try await request.decodeJSONBody(
                     as: OpenAIChatCompletionRequest.self,
                     context: context
                 )
@@ -109,7 +109,7 @@ public enum MLXServerApplication {
         router.post("/v1/chat/completions", use: handler)
         router.post("/chat/completions", use: handler)
         router.post("/v1/chat/completions/batch") { request, context async throws -> Response in
-            let requests = try await request.decode(
+            let requests = try await request.decodeJSONBody(
                 as: [OpenAIChatCompletionRequest].self,
                 context: context
             )
@@ -128,7 +128,7 @@ public enum MLXServerApplication {
         let handler:
             @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
-                let completionRequest = try await request.decode(
+                let completionRequest = try await request.decodeJSONBody(
                     as: OpenAICompletionRequest.self,
                     context: context
                 )
@@ -154,7 +154,7 @@ public enum MLXServerApplication {
         let create:
             @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
-                let responseRequest = try await request.decode(
+                let responseRequest = try await request.decodeJSONBody(
                     as: OpenAIResponseRequest.self,
                     context: context
                 )
@@ -182,18 +182,19 @@ public enum MLXServerApplication {
         service: MLXOpenAIService
     ) {
         router.post("/tokenize") { request, context async throws -> Response in
-            let tokenRequest = try await request.decode(as: TokenizeRequest.self, context: context)
+            let tokenRequest = try await request.decodeJSONBody(
+                as: TokenizeRequest.self, context: context)
             return try jsonResponse(try await service.tokenize(tokenRequest))
         }
         router.post("/detokenize") { request, context async throws -> Response in
-            let detokenizeRequest = try await request.decode(
+            let detokenizeRequest = try await request.decodeJSONBody(
                 as: DetokenizeRequest.self,
                 context: context
             )
             return try jsonResponse(try await service.detokenize(detokenizeRequest))
         }
         router.post("/apply-template") { request, context async throws -> Response in
-            let templateRequest = try await request.decode(
+            let templateRequest = try await request.decodeJSONBody(
                 as: ApplyTemplateRequest.self,
                 context: context
             )
@@ -208,7 +209,7 @@ public enum MLXServerApplication {
         let handler:
             @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
-                let embeddingRequest = try await request.decode(
+                let embeddingRequest = try await request.decodeJSONBody(
                     as: OpenAIEmbeddingRequest.self,
                     context: context
                 )
@@ -270,6 +271,48 @@ public enum MLXServerApplication {
             }
         router.post("/v1/audio/transcriptions", use: handler)
         router.post("/audio/transcriptions", use: handler)
+    }
+}
+
+private struct JSONBodyContext: ChildRequestContext {
+    static let maxUploadMiB = 64
+
+    var coreContext: CoreRequestContextStorage
+    var maxUploadSize: Int { Self.maxUploadMiB * 1024 * 1024 }
+
+    init(context: BasicRequestContext) {
+        coreContext = context.coreContext
+    }
+}
+
+extension Request {
+    fileprivate func decodeJSONBody<Value: Decodable>(
+        as type: Value.Type, context: BasicRequestContext
+    ) async throws -> Value {
+        let jsonContext = JSONBodyContext(context: context)
+        if let declared = headers[.contentLength].flatMap(Int.init),
+            declared > jsonContext.maxUploadSize
+        {
+            throw JSONBodyTooLarge()
+        }
+        do {
+            return try await decode(as: type, context: jsonContext)
+        } catch let error as any HTTPResponseError where error.status == .contentTooLarge {
+            throw JSONBodyTooLarge()
+        }
+    }
+}
+
+private struct JSONBodyTooLarge: HTTPResponseError {
+    var status: HTTPResponse.Status { .contentTooLarge }
+
+    func response(from request: Request, context: some RequestContext) throws -> Response {
+        let limit = JSONBodyContext.maxUploadMiB
+        return try jsonResponse(
+            OpenAIErrorResponse(
+                message: "The JSON request body exceeds the \(limit) MiB limit.",
+                type: "invalid_request_error"),
+            status: status)
     }
 }
 
