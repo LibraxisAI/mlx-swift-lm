@@ -7,16 +7,12 @@ public enum OpenAIResponseFormatSupport {
     public static func preparedRequest(_ request: OpenAIChatCompletionRequest) throws
         -> OpenAIChatCompletionRequest
     {
-        guard let responseFormat = request.responseFormat,
-            responseFormat.requiresJSONOutput
-        else {
-            return request
-        }
-
         var prepared = request
-        prepared.messages = request.messages.insertingResponseFormatInstruction(
-            try instruction(for: responseFormat)
-        )
+        if let responseFormat = request.responseFormat, responseFormat.requiresJSONOutput {
+            prepared.messages.append(
+                .init(role: .system, content: .text(try instruction(for: responseFormat))))
+        }
+        prepared.messages = prepared.messages.hoistingSystemMessages()
         return prepared
     }
 
@@ -303,31 +299,6 @@ extension JSONValue {
     fileprivate func encodedJSONString() throws -> String {
         let data = try JSONEncoder.openAIServer.encode(self)
         return String(decoding: data, as: UTF8.self)
-    }
-}
-
-extension Array where Element == OpenAIChatMessage {
-    fileprivate func insertingResponseFormatInstruction(_ instruction: String)
-        -> [OpenAIChatMessage]
-    {
-        var messages = self
-        if let lastLeadingSystemIndex = messages.prefix(while: { $0.role == .system }).indices.last
-        {
-            let existing = messages[lastLeadingSystemIndex]
-            let existingText = existing.textContent
-            let merged = existingText.isEmpty ? instruction : "\(existingText)\n\n\(instruction)"
-            messages[lastLeadingSystemIndex] = OpenAIChatMessage(
-                role: .system,
-                content: .text(merged),
-                name: existing.name
-            )
-            return messages
-        }
-        messages.insert(
-            OpenAIChatMessage(role: .system, content: .text(instruction)),
-            at: 0
-        )
-        return messages
     }
 }
 

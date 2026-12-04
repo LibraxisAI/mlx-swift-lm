@@ -174,6 +174,7 @@ let package = Package(
                 "MLXHuggingFace",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "Jinja", package: "swift-jinja"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ],
@@ -301,6 +302,7 @@ let package = Package(
                 "MLXLMCommon",
                 "MLXWhisper",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
+                .product(name: "Jinja", package: "swift-jinja"),
             ],
             path: "Tests/MLXLMServerTests"
         ),

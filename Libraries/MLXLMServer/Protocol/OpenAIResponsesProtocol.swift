@@ -46,7 +46,7 @@ public enum OpenAIResponseInput: Codable, Sendable, Equatable {
 
     public func messages(instructions: String?) -> [OpenAIChatMessage] {
         var result: [OpenAIChatMessage] = []
-        if let instructions, !instructions.isEmpty {
+        if let instructions {
             result.append(.init(role: .system, content: .text(instructions)))
         }
         switch self {
@@ -55,7 +55,7 @@ public enum OpenAIResponseInput: Codable, Sendable, Equatable {
         case .messages(let messages):
             result.append(contentsOf: messages)
         }
-        return result
+        return result.hoistingSystemMessages()
     }
 }
 

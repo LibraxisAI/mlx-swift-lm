@@ -117,8 +117,9 @@ struct OpenAIResponsesInputReplayTests {
                 reasoning("earlier"), boundary, call("next"),
             ]).chatCompletionRequest.messages
             #expect(messages.count == 3)
-            #expect(messages[0].reasoningContent == "earlier")
-            #expect(messages[0].toolCalls == nil)
+            let earlier = try #require(messages.first { $0.role == .assistant })
+            #expect(earlier.reasoningContent == "earlier")
+            #expect(earlier.toolCalls == nil)
             #expect(messages.last?.reasoningContent == nil)
             #expect(messages.last?.toolCalls?.map(\.id) == ["next"])
         }

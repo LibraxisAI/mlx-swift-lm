@@ -2,6 +2,7 @@
 
 import Foundation
 import Hummingbird
+import Jinja
 
 public struct ServerHealthResponse: Codable, Sendable, Equatable {
     public var status: String
@@ -60,6 +61,7 @@ public enum MLXServerApplication {
             try jsonResponse(try await service.availableModels())
         }
 
+        router.middlewares.add(ChatTemplateErrorMiddleware())
         registerChatRoutes(router, service: service)
         registerCompletionRoutes(router, service: service)
         registerResponseRoutes(router, service: service)
@@ -268,6 +270,27 @@ public enum MLXServerApplication {
             }
         router.post("/v1/audio/transcriptions", use: handler)
         router.post("/audio/transcriptions", use: handler)
+    }
+}
+
+private struct ChatTemplateErrorMiddleware: RouterMiddleware {
+    func handle(
+        _ request: Request,
+        context: BasicRequestContext,
+        next: (Request, BasicRequestContext) async throws -> Response
+    ) async throws -> Response {
+        do {
+            return try await next(request, context)
+        } catch let error as Jinja.TemplateException {
+            // Jinja 2.3.6 exposes the exception type but keeps its message internal.
+            let message = Mirror(reflecting: error).descendant("message") as? String
+            return try jsonResponse(
+                OpenAIErrorResponse(
+                    message: message ?? "Chat template rejected the request.",
+                    type: "invalid_request_error"),
+                status: .badRequest
+            )
+        }
     }
 }
 

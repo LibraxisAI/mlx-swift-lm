@@ -8,6 +8,19 @@ public enum OpenAIRole: String, Codable, Sendable {
     case user
     case assistant
     case tool
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let role = try container.decode(String.self)
+        if role == "developer" {
+            self = .system
+        } else if let knownRole = Self(rawValue: role) {
+            self = knownRole
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container, debugDescription: "Unsupported chat message role")
+        }
+    }
 }
 
 /// Inline encoded input only. Decoding/admission belongs to the actual loaded
@@ -238,6 +251,51 @@ public struct OpenAIChatMessage: Codable, Sendable, Equatable {
         case .tool:
             return .tool(textContent)
         }
+    }
+}
+
+extension Array where Element == OpenAIChatMessage {
+    func hoistingSystemMessages() -> Self {
+        var history: Self = []
+        var leadingSystem: OpenAIChatMessage?
+        var systemParts: [OpenAIContentPart] = []
+        var seenText: Set<String> = []
+        var hasNonTextParts = false
+
+        for message in self {
+            guard message.role == .system else {
+                history.append(message)
+                continue
+            }
+
+            let text = message.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keepText = !text.isEmpty && seenText.insert(text).inserted
+            let parts: [OpenAIContentPart]
+            if case .parts(let original) = message.content,
+                message.content.hasMedia || message.content.unsupportedPartType != nil
+            {
+                // Preserve media and unsupported parts for the usual validation.
+                hasNonTextParts = true
+                parts = original.filter {
+                    if case .text = $0 { return keepText }
+                    return true
+                }
+            } else {
+                guard keepText else { continue }
+                parts = [.text(text)]
+            }
+
+            if keepText, seenText.count > 1 { systemParts.append(.text("\n\n")) }
+            systemParts.append(contentsOf: parts)
+            if leadingSystem == nil { leadingSystem = message }
+        }
+
+        if var leadingSystem {
+            let content = OpenAIMessageContent.parts(systemParts)
+            leadingSystem.content = hasNonTextParts ? content : .text(content.text)
+            history.insert(leadingSystem, at: 0)
+        }
+        return history
     }
 }
 
