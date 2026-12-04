@@ -777,6 +777,7 @@ public enum MLXServerModelLoader {
             "qwen3_5", "qwen3_5_moe", "qwen3_5_text",
             "qwen3_8", "qwen3_8_moe", "qwen3_8_text",
             "qwen4_exp", "qwen4_exp_text",
+            "qwen4_moe", "qwen4_moe_text",
         ]
         if let toolCallParser, toolCallParser.lowercased() != "auto" {
             resolved.toolCallFormat = try ServerToolParser.resolve(

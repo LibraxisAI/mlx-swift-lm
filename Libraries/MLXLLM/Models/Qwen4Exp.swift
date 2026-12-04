@@ -1809,6 +1809,8 @@ public enum Qwen4ExpPLEResidency {
     public static let qwen4ExpModelTypes: Set<String> = [
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
     ]
 
     private static let directoryLock = NSLock()
