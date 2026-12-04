@@ -58,11 +58,6 @@ private class VisionRMSNorm: Module, UnaryLayer {
     }
 }
 
-/// Parameterless RMS normalization
-func rmsNormNoScale(_ x: MLXArray, eps: Float = 1e-6) -> MLXArray {
-    MLXFast.rmsNorm(x, weight: MLXArray.mlxNone, eps: eps)
-}
-
 private func visionRmsNormNoScale(_ x: MLXArray, eps: Float = 1e-6, usePower: Bool = false)
     -> MLXArray
 {
@@ -705,17 +700,6 @@ class Gemma4VisionTower: Module {
     }
 }
 
-// MARK: - Multimodal Embedder
-
-private class MultimodalEmbedder: Module {
-    @ModuleInfo(key: "embedding_projection") var proj: Linear
-    init(embDim: Int, textDim: Int) {
-        _proj.wrappedValue = Linear(embDim, textDim, bias: false)
-        super.init()
-    }
-    func callAsFunction(_ x: MLXArray) -> MLXArray { rmsNormNoScale(proj(x)) }
-}
-
 private func maskedScatter(input: MLXArray, mask: MLXArray, source: MLXArray) throws -> MLXArray {
     let inputShape = input.shape
     let inputFlat = input.flattened()
@@ -746,7 +730,7 @@ private func maskedScatter(input: MLXArray, mask: MLXArray, source: MLXArray) th
 public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "vision_tower") private var visionTower: Gemma4VisionTower
     @ModuleInfo(key: "language_model") private var languageModel: Gemma4TextModel
-    @ModuleInfo(key: "embed_vision") private var embedVision: MultimodalEmbedder
+    @ModuleInfo(key: "embed_vision") private var embedVision: Gemma4MultimodalEmbedder
     @ModuleInfo(key: "audio_tower") private var audioTower: Gemma4AudioModel?
     @ModuleInfo(key: "embed_audio") private var embedAudio: Gemma4MultimodalEmbedder?
 
@@ -774,8 +758,10 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
         self.config = config
         _visionTower.wrappedValue = Gemma4VisionTower(config.visionConfig)
         _languageModel.wrappedValue = Gemma4TextModel(config.textConfig)
-        _embedVision.wrappedValue = MultimodalEmbedder(
-            embDim: config.visionConfig.hiddenSize, textDim: config.textConfig.hiddenSize)
+        _embedVision.wrappedValue = Gemma4MultimodalEmbedder(
+            embeddingDim: config.visionConfig.hiddenSize,
+            textHiddenSize: config.textConfig.hiddenSize,
+            eps: config.visionConfig.rmsNormEps)
         if let audioConfig = config.audioConfig {
             _audioTower.wrappedValue = Gemma4AudioModel(config: audioConfig)
             _embedAudio.wrappedValue = Gemma4MultimodalEmbedder(

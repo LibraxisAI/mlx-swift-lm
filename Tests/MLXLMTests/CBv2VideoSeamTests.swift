@@ -497,6 +497,69 @@ final class CBv2VideoSeamTests: XCTestCase {
         XCTAssertTrue(all(isFinite(output.logits)).item(Bool.self))
     }
 
+    func testClippedVisionFeaturesNormalizeBeforeProjection() throws {
+        try assertVisionProjectsNormalizedFeatures(standardize: false, epsilon: 0.25)
+    }
+
+    func testPlainVisionFeaturesStandardizeThenNormalizeBeforeProjection() throws {
+        try assertVisionProjectsNormalizedFeatures(standardize: true, epsilon: 1e-6)
+    }
+
+    private func assertVisionProjectsNormalizedFeatures(standardize: Bool, epsilon: Float) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let configJSON = Self.tinyVLMConfigJSON
+                .replacingOccurrences(
+                    of: "\"num_hidden_layers\": 1", with: "\"num_hidden_layers\": 0"
+                )
+                .replacingOccurrences(
+                    of: "\"rms_norm_eps\": 1e-6", with: "\"rms_norm_eps\": \(epsilon)"
+                )
+                .replacingOccurrences(
+                    of: "\"default_output_length\":",
+                    with: """
+                        "standardize": \(standardize),
+                        "use_clipped_linears": \(!standardize),
+                        "default_output_length":
+                        """)
+            let model = try makeTinyVLM(configJSON: configJSON)
+            let position = MLXArray([Float(0.125), 0.25] + Array(repeating: 0, count: 14))
+                .reshaped(1, 1, 16)
+            let projection = MLXArray.zeros([32, 16])
+            projection[0, 0] = MLXArray(Float(3))
+            projection[1, 1] = MLXArray(Float(-2))
+            var weights = [
+                "vision_tower.patch_embedder.input_proj.weight": MLXArray.zeros([16, 192]),
+                "vision_tower.patch_embedder.position_embedding_table": broadcast(
+                    position, to: [2, 64, 16]),
+                "embed_vision.embedding_projection.weight": projection,
+            ]
+            if standardize {
+                weights["vision_tower.std_bias"] = MLXArray(
+                    [Float(0.5), 1.5] + Array(repeating: 0, count: 14))
+                weights["vision_tower.std_scale"] = MLXArray(
+                    [Float(2), 3] + Array(repeating: 1, count: 14))
+            }
+            try model.update(
+                parameters: ModuleParameters.unflattened(weights),
+                verify: [.noUnusedKeys, .shapeMismatch])
+
+            let features = model.perImageVisionFeatures(
+                pixels: MLXArray.zeros([1, 3, 16, 16]), frames: nil)
+            let actual = try XCTUnwrap(features.first)
+            XCTAssertEqual(actual.shape, [1, 1, 32])
+            // Pooling adds both positional axes then scales by sqrt(16).
+            let first: Float = 1
+            let second: Float = standardize ? 1.5 : 2
+            let rms = sqrt((first * first + second * second) / 16 + epsilon)
+            let expected = [3 * first / rms, -2 * second / rms] + Array(repeating: 0, count: 30)
+            let values = actual.asArray(Float.self)
+            XCTAssertEqual(values.count, expected.count)
+            for (value, reference) in zip(values, expected) {
+                XCTAssertEqual(value, reference, accuracy: 1e-5)
+            }
+        }
+    }
+
     /// The wrapper owns one shared Gemma4TextModel: repeated access, direct
     /// VLM, CBv2, strict loading, and parameter accounting all meet at that
     /// same module boundary. Vision tensors remain outside text sanitization.
