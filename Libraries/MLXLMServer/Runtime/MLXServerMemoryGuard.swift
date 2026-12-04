@@ -3,6 +3,7 @@
 import Dispatch
 import Foundation
 import MLX
+import MLXLMCommon
 
 #if canImport(Darwin)
     import Darwin
@@ -33,6 +34,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         public let hostBytes: Int
         public let cacheLimitBytes: Int
         public let memoryLimitBytes: Int
+        public let wiredLimitBytes: Int
         public let footprintCeilingBytes: Int
         public let warnFootprintRatio: Double
         public let warnCompressorRatio: Double
@@ -44,6 +46,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             cacheLimitBytes: Int,
             memoryLimitBytes: Int,
             footprintCeilingBytes: Int,
+            wiredLimitBytes: Int = 0,
             warnFootprintRatio: Double = 0.75,
             warnCompressorRatio: Double = 0.50,
             criticalCompressorRatio: Double = 0.75,
@@ -52,6 +55,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             self.hostBytes = hostBytes
             self.cacheLimitBytes = cacheLimitBytes
             self.memoryLimitBytes = memoryLimitBytes
+            self.wiredLimitBytes = max(0, wiredLimitBytes)
             self.footprintCeilingBytes = footprintCeilingBytes
             self.warnFootprintRatio = warnFootprintRatio
             self.warnCompressorRatio = warnCompressorRatio
@@ -137,7 +141,8 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             cacheLimitBytes: envBytes("MLX_SERVER_CACHE_LIMIT_GB", defaultValue: defaultCache),
             memoryLimitBytes: envBytes("MLX_SERVER_MEMORY_LIMIT_GB", defaultValue: defaultMemory),
             footprintCeilingBytes: envBytes(
-                "MLX_SERVER_MAX_FOOTPRINT_GB", defaultValue: defaultCeiling)
+                "MLX_SERVER_MAX_FOOTPRINT_GB", defaultValue: defaultCeiling),
+            wiredLimitBytes: envBytes("MLX_SERVER_WIRED_LIMIT_GB", defaultValue: 0)
         )
     }
 
@@ -156,9 +161,37 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         let msg =
             "mlx-server: memory_guard limits cacheLimitMB=\(config.cacheLimitBytes / (1 << 20)) "
             + "memoryLimitMB=\(config.memoryLimitBytes / (1 << 20)) "
+            + "wiredLimitMB=\(config.wiredLimitBytes / (1 << 20)) "
             + "footprintCeilingMB=\(config.footprintCeilingBytes / (1 << 20)).\n"
         writeStderrLockFree(msg)
         return config
+    }
+
+    /// Acquires a process-scoped `WiredMemoryTicket` when `MLX_SERVER_WIRED_LIMIT_GB`
+    /// is configured (> 0). Without an active wired limit, MLX defaults `wired_limit`
+    /// to 0 and macOS Metal wires/unwires large model buffers on every command buffer
+    /// submission, collapsing decode throughput on >32 GiB checkpoints.
+    public static func startWiredMemoryTicket(config: Config) async -> WiredMemoryTicket? {
+        guard config.wiredLimitBytes > 0 else { return nil }
+        let clamped: Int
+        if let maxRecommended = GPU.maxRecommendedWorkingSetBytes(), maxRecommended > 0 {
+            clamped = min(config.wiredLimitBytes, maxRecommended)
+        } else {
+            clamped = config.wiredLimitBytes
+        }
+        let policy = WiredFixedPolicy(limit: clamped)
+        let ticket = WiredMemoryTicket(
+            size: clamped,
+            policy: policy,
+            manager: .shared,
+            kind: .active
+        )
+        let applied = await ticket.start()
+        let msg =
+            "mlx-server: memory_guard wired_limit active requestedMB=\(config.wiredLimitBytes / (1 << 20)) "
+            + "appliedMB=\(applied / (1 << 20)).\n"
+        writeStderrLockFree(msg)
+        return ticket
     }
 
     public static func classify(snapshot: Snapshot, config: Config) -> Verdict {

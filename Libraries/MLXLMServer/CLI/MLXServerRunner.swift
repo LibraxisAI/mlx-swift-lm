@@ -8,6 +8,9 @@ import MLXLMCommon
 public enum MLXServer {
     public static func run(configuration: MLXServerConfiguration) async throws {
         let memoryGuardConfig = MLXServerMemoryGuard.applyAllocatorLimits()
+        let wiredMemoryTicket = await MLXServerMemoryGuard.startWiredMemoryTicket(
+            config: memoryGuardConfig
+        )
         let primaryModelConfiguration = modelConfiguration(
             for: configuration.model,
             revision: configuration.revision
@@ -112,9 +115,15 @@ public enum MLXServer {
             try await app.runService()
         } catch {
             await batchEngine?.shutdown()
+            if let wiredMemoryTicket {
+                _ = await wiredMemoryTicket.end()
+            }
             throw error
         }
         await batchEngine?.shutdown()
+        if let wiredMemoryTicket {
+            _ = await wiredMemoryTicket.end()
+        }
     }
 
     static func modelConfiguration(for idOrPath: String, revision: String = "main") -> ModelConfiguration {

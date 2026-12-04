@@ -14,21 +14,24 @@ struct MLXServerMemoryGuardTests {
         let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
         #expect(cfg.cacheLimitBytes == 2 * gib)
         #expect(cfg.memoryLimitBytes == 48 * gib)
+        #expect(cfg.wiredLimitBytes == 0)
         #expect(cfg.footprintCeilingBytes == 48 * gib)
     }
 
-    @Test("Environment overrides customize cache, memory, and footprint ceiling")
+    @Test("Environment overrides customize cache, memory, wired limit, and footprint ceiling")
     func envOverridesApply() {
         let cfg = MLXServerMemoryGuard.resolveConfig(
             environment: [
                 "MLX_SERVER_CACHE_LIMIT_GB": "1.5",
                 "MLX_SERVER_MEMORY_LIMIT_GB": "32",
+                "MLX_SERVER_WIRED_LIMIT_GB": "144",
                 "MLX_SERVER_MAX_FOOTPRINT_GB": "40",
             ],
             hostBytes: 512 * gib
         )
         #expect(cfg.cacheLimitBytes == Int(1.5 * Double(gib)))
         #expect(cfg.memoryLimitBytes == 32 * gib)
+        #expect(cfg.wiredLimitBytes == 144 * gib)
         #expect(cfg.footprintCeilingBytes == 40 * gib)
     }
 
