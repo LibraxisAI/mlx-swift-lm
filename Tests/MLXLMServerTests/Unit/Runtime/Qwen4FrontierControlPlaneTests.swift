@@ -16,6 +16,7 @@ extension UnitTests {
         func cliParsesMTPModeMaxDraftAndQwen4BatchedQSA() throws {
             let parsed = try MLXServerCLI.parse(
                 arguments: [
+                    "mlx-server",
                     "--model", "qwen4-fixture",
                     "--batch-v2",
                     "--mtp-mode", "adaptive",
@@ -28,12 +29,13 @@ extension UnitTests {
                 Issue.record("Expected .run configuration")
                 return
             }
+            #expect(config.model == "qwen4-fixture")
             #expect(config.mtpMode == .adaptive)
             #expect(config.mtpMaxDraft == 4)
             #expect(config.qwen4BatchedQSA == true)
 
             let envParsed = try MLXServerCLI.parse(
-                arguments: ["--model", "qwen4-fixture"],
+                arguments: ["mlx-server", "--model", "qwen4-fixture"],
                 environment: [
                     "MLX_SERVER_MTP_MODE": "fixed:3",
                     "MLX_SERVER_MTP_MAX_DRAFT": "5",
@@ -53,13 +55,13 @@ extension UnitTests {
         func cliRejectsInvalidMTPModeAndMaxDraft() {
             #expect(throws: MLXServerCLIError.self) {
                 _ = try MLXServerCLI.parse(
-                    arguments: ["--mtp-mode", "fixed:9"],
+                    arguments: ["mlx-server", "--mtp-mode", "fixed:9"],
                     environment: [:]
                 )
             }
             #expect(throws: MLXServerCLIError.self) {
                 _ = try MLXServerCLI.parse(
-                    arguments: ["--mtp-max-draft", "0"],
+                    arguments: ["mlx-server", "--mtp-max-draft", "0"],
                     environment: [:]
                 )
             }
@@ -150,26 +152,11 @@ private struct StubServerEngine: MLXServerEngine {
     ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
         AsyncThrowingStream { $0.finish() }
     }
-    func generateCompletion(
-        request: OpenAICompletionRequest
-    ) async throws -> OpenAICompletionResponse {
-        .init(
-            id: "cmpl_1",
-            model: "stub",
-            choices: [.init(text: "", index: 0, finishReason: "stop")],
-            usage: .init(promptTokens: 1, completionTokens: 0)
-        )
-    }
-    func streamCompletion(
-        request: OpenAICompletionRequest
-    ) async throws -> AsyncThrowingStream<MLXServerCompletionStreamEvent, Error> {
-        AsyncThrowingStream { $0.finish() }
-    }
     func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
         .init(tokens: [])
     }
     func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
-        .init(content: "")
+        .init(text: "")
     }
     func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
         .init(tokens: [])
@@ -183,21 +170,11 @@ private struct ThrowingJinjaEngine: MLXServerEngine {
     ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
         throw JinjaError.runtime("Simulated Jinja runtime failure with \(request.messages)")
     }
-    func generateCompletion(
-        request: OpenAICompletionRequest
-    ) async throws -> OpenAICompletionResponse {
-        throw JinjaError.syntax("Simulated Jinja syntax failure")
-    }
-    func streamCompletion(
-        request: OpenAICompletionRequest
-    ) async throws -> AsyncThrowingStream<MLXServerCompletionStreamEvent, Error> {
-        throw JinjaError.syntax("Simulated Jinja syntax failure")
-    }
     func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
         .init(tokens: [])
     }
     func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
-        .init(content: "")
+        .init(text: "")
     }
     func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
         throw JinjaError.syntax("Simulated Jinja syntax failure")

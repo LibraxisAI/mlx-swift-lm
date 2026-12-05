@@ -450,7 +450,8 @@ extension EngineLoopV2 {
     /// Chunked-prefill neighbors do not change the controller batch bucket.
     func beginMTPPlan() {
         let rows = mtpPlanDecodeRows()
-        runtimeTelemetryCounters.setActiveDecodeRows(rows.count)
+        let telemetry = runtimeTelemetryCounters
+        telemetry.setActiveDecodeRows(rows.count)
         guard let mtp else { return }
         let batchRows = CBv2StepProfiler.time("v2.plan.mtp.batchRows") { mtpDraftBatchRows(rows) }
         let withinBatchGate = batchRows.count <= mtp.config.maxSpeculativeBatch
