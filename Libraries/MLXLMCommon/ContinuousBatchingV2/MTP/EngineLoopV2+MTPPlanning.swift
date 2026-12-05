@@ -2,6 +2,23 @@
 //
 // MTP row eligibility and step-global scheduler planning.
 
+/// Per-row skip reasons recorded in `CBv2RuntimeTelemetryCounters`.
+enum CBv2MTPSkipReason: String, Sendable, CaseIterable {
+    case targetOnlyMedia = "target_only_media"
+    case reasoningBudget = "reasoning_budget"
+    case constraint = "constraint"
+    case sampling = "sampling"
+    case logprobs = "logprobs"
+    case logitBias = "logit_bias"
+    case penalty = "penalty"
+    case stopStrings = "stop_strings"
+    case multimodalHistory = "multimodal_history"
+    case kvUnsupported = "kv_unsupported"
+    case batchGate = "batch_gate"
+    case maxTokens = "max_tokens"
+    case carryInvalid = "carry_invalid"
+}
+
 extension EngineLoopV2 {
 
     /// Per-row hard gates. Ineligible rows remain ordinary target rows and do
@@ -22,38 +39,49 @@ extension EngineLoopV2 {
     /// its own opt-in (`mtpRepetitionPenaltyEligible`). Logprob capture and
     /// bias keep their gates.
     func mtpBasicEligible(_ rec: CBv2ScheduledRequest) -> Bool {
-        mtpHistoryEligible(rec)
-            && (rec.request.tokenConstraint == nil || grammarMTPEnabled
-                || mtpFreeSpan(rec) != nil)
+        mtpIneligibilityReason(rec) == nil
+    }
+
+    func mtpIneligibilityReason(_ rec: CBv2ScheduledRequest) -> CBv2MTPSkipReason? {
+        if let historyReason = mtpHistoryIneligibilityReason(rec) {
+            return historyReason
+        }
+        if rec.request.tokenConstraint != nil && !grammarMTPEnabled && mtpFreeSpan(rec) == nil {
+            return .constraint
+        }
+        return nil
     }
 
     /// Protected spans still own trusted history for later free-span rounds.
     /// Whole-request exclusions apply to both history and drafting.
     func mtpHistoryEligible(_ rec: CBv2ScheduledRequest) -> Bool {
+        mtpHistoryIneligibilityReason(rec) == nil
+    }
+
+    func mtpHistoryIneligibilityReason(_ rec: CBv2ScheduledRequest) -> CBv2MTPSkipReason? {
         // Opted-in native media is target-only for its complete immutable
         // request lifetime, including text tails, preemption and recompute.
         mtp?.registerTargetOnlyMedia(rec.request)
-        if mtp?.requiresTargetOnlyMedia(rec.request) == true { return false }
+        if mtp?.requiresTargetOnlyMedia(rec.request) == true { return .targetOnlyMedia }
+        // A reasoning budget keeps the whole request target-only: no drafts
+        // and no assistant history. The prompt-length limit is a plan-time
+        // gate instead (`mtpClampedPlanDecision`).
+        if rec.request.reasoningBudget != nil { return .reasoningBudget }
+        let constraintEligible =
+            rec.request.tokenConstraint == nil || grammarMTPEnabled
+            || mtpSpanConstraint(rec) != nil
+        if !constraintEligible { return .constraint }
         let sampling = rec.request.sampling
         let samplingEligible =
             sampling.temperature == 0
             || (mtp?.targetPrefixAcceptance == true && sampler.supportsMTPTargetPrefix)
-        let constraintEligible =
-            rec.request.tokenConstraint == nil || grammarMTPEnabled
-            || mtpSpanConstraint(rec) != nil
-        // A reasoning budget keeps the whole request target-only: no drafts
-        // and no assistant history. The prompt-length limit is a plan-time
-        // gate instead (`mtpClampedPlanDecision`).
-        guard rec.request.reasoningBudget == nil,
-            constraintEligible,
-            samplingEligible,
-            mtpLogprobRowEligible(rec),
-            sampling.logitBias.isEmpty,
-            mtpRepetitionPenaltyEligible(rec),
-            mtpPenaltiesEligible(rec),
-            rec.request.stopStrings.isEmpty
-                || mtp?.config.effectiveStopStringSpeculation == true
-        else { return false }
+        if !samplingEligible { return .sampling }
+        if !mtpLogprobRowEligible(rec) { return .logprobs }
+        if !sampling.logitBias.isEmpty { return .logitBias }
+        if !mtpRepetitionPenaltyEligible(rec) || !mtpPenaltiesEligible(rec) { return .penalty }
+        if !rec.request.stopStrings.isEmpty && mtp?.config.effectiveStopStringSpeculation != true {
+            return .stopStrings
+        }
         // The current multimodal seam does not return trusted pre-norm
         // hidden rows from embedding-spliced forwards. Only persistent-history
         // drafters require those rows; stateless Gemma keeps its established
@@ -64,9 +92,9 @@ extension EngineLoopV2 {
             hasSpans: hasMultimodalSpans,
             tracksPersistentHistory: mtp?.tracksPersistentHistory == true)
         {
-            return false
+            return .multimodalHistory
         }
-        return true
+        return nil
     }
 
     /// Presence/frequency penalties live in the sampler's incremental row
@@ -138,7 +166,7 @@ extension EngineLoopV2 {
     /// decode, ordinary sampler), so the other rows keep speculating.
     /// All-row target costs, token/KV headroom and reservations stay unchanged.
     /// With no opt-in or such row, return the historical cohort verbatim.
-    private func mtpDraftBatchRows(_ rows: [CBv2ScheduledRequest]) -> [CBv2ScheduledRequest] {
+    func mtpDraftBatchRows(_ rows: [CBv2ScheduledRequest]) -> [CBv2ScheduledRequest] {
         guard let mtp,
             rows.contains(where: {
                 mtp.requiresTargetOnlyMedia($0.request)
@@ -150,7 +178,10 @@ extension EngineLoopV2 {
             return rows
         }
         return rows.filter { rec in
-            guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
+            guard !mtp.requiresTargetOnlyMedia(rec.request),
+                mtpBasicEligible(rec),
+                let state = kvStates[rec.id]
+            else { return false }
             return Self.mtpStorageEligible(state)
         }
     }
@@ -175,7 +206,11 @@ extension EngineLoopV2 {
         let depth = mtp.planDepth
         guard let state = kvStates[rec.id] else { return .none }
         guard Self.mtpStorageEligible(state) else {
-            if recordSkips { mtp.recordSkip("kv_unsupported") }
+            if recordSkips {
+                mtp.recordSkip(CBv2MTPSkipReason.kvUnsupported.rawValue)
+                runtimeTelemetryCounters.recordMTPSkip(
+                    reason: CBv2MTPSkipReason.kvUnsupported.rawValue)
+            }
             return .none
         }
 
@@ -195,12 +230,20 @@ extension EngineLoopV2 {
         switch mtp.validatedCarry(for: rec) {
         case .valid:
             guard remainingToLength >= depth else {
-                if recordSkips { mtp.recordSkip("max_tokens") }
+                if recordSkips {
+                    mtp.recordSkip(CBv2MTPSkipReason.maxTokens.rawValue)
+                    runtimeTelemetryCounters.recordMTPSkip(
+                        reason: CBv2MTPSkipReason.maxTokens.rawValue)
+                }
                 return .none
             }
             return .round(k: depth)
         case .stale:
-            if recordSkips { mtp.recordSkip("carry_invalid") }
+            if recordSkips {
+                mtp.recordSkip(CBv2MTPSkipReason.carryInvalid.rawValue)
+                runtimeTelemetryCounters.recordMTPSkip(
+                    reason: CBv2MTPSkipReason.carryInvalid.rawValue)
+            }
             fallthrough
         case .none:
             guard remainingToLength >= depth + 1 else { return .none }
@@ -268,8 +311,10 @@ extension EngineLoopV2 {
         }
         guard canSpeculate else { return false }
         // The plan clamps to depth zero (`prompt_limit`): stay chained.
-        if mtpPromptLimitHoldsPlan(mtpPlanEligibleRows(rows), driver: mtp) { return false }
-        return eligible.allSatisfy { rec in
+        let speculating = mtpPlanEligibleRows(rows)
+        if mtpPromptLimitHoldsPlan(speculating, driver: mtp) { return false }
+        guard !speculating.isEmpty else { return false }
+        return speculating.allSatisfy { rec in
             let remaining = rec.request.maxTokens - rec.generatedTokenCount
             return mtp.hasValidCarry(for: rec)
                 ? remaining >= 1
@@ -406,6 +451,8 @@ extension EngineLoopV2 {
     func beginMTPPlan() {
         guard let mtp else { return }
         let rows = mtpPlanDecodeRows()
+        let telemetry = runtimeTelemetryCounters
+        telemetry.setActiveDecodeRows(rows.count)
         let batchRows = CBv2StepProfiler.time("v2.plan.mtp.batchRows") { mtpDraftBatchRows(rows) }
         let withinBatchGate = batchRows.count <= mtp.config.maxSpeculativeBatch
         let canSpeculate = CBv2StepProfiler.time("v2.plan.mtp.canSpeculate") {
@@ -434,18 +481,24 @@ extension EngineLoopV2 {
 
         for rec in rows {
             let storageEligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
-            if mtpBasicEligible(rec), kvStates[rec.id] != nil, !storageEligible {
-                mtp.recordSkip("kv_unsupported")
+            let ineligibility = mtpIneligibilityReason(rec)
+            if let ineligibility {
+                telemetry.recordMTPSkip(reason: ineligibility.rawValue)
+            } else if kvStates[rec.id] != nil, !storageEligible {
+                mtp.recordSkip(CBv2MTPSkipReason.kvUnsupported.rawValue)
+                telemetry.recordMTPSkip(reason: CBv2MTPSkipReason.kvUnsupported.rawValue)
             }
             let keepsHistory = mtp.tracksPersistentHistory && mtpHistoryEligible(rec)
-            if (!mtpBasicEligible(rec) && !keepsHistory) || !storageEligible
+            if (ineligibility != nil && !keepsHistory) || !storageEligible
                 || (mtp.planDepth == 0 && !mtp.tracksPersistentHistory)
             {
                 mtp.invalidateCarry(rec.id)
             }
         }
         if !rows.isEmpty, !withinBatchGate {
-            for _ in batchRows { mtp.recordSkip("batch_gate") }
+            for _ in batchRows { mtp.recordSkip(CBv2MTPSkipReason.batchGate.rawValue) }
+            telemetry.recordMTPSkip(
+                reason: CBv2MTPSkipReason.batchGate.rawValue, count: batchRows.count)
         }
     }
 
