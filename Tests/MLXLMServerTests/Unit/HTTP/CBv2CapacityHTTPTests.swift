@@ -112,8 +112,9 @@ extension UnitTests {
         }
 
         @Test(arguments: [
-            BudgetCase(requested: nil, available: 9_000, expected: 8_192),
-            BudgetCase(requested: nil, available: 8_192, expected: 8_192),
+            BudgetCase(requested: nil, available: 100_000, expected: 65_536),
+            BudgetCase(requested: nil, available: 65_536, expected: 65_536),
+            BudgetCase(requested: nil, available: 9_000, expected: 9_000),
             BudgetCase(requested: nil, available: 7_000, expected: 7_000),
             BudgetCase(requested: nil, available: 256, expected: 256),
             BudgetCase(requested: nil, available: 255, expected: nil),
@@ -121,16 +122,21 @@ extension UnitTests {
             BudgetCase(requested: 8_192, available: 7_000, expected: 8_192),
             BudgetCase(requested: 1, available: 255, expected: 1),
             BudgetCase(requested: 0, available: 0, expected: 0),
+            BudgetCase(requested: nil, defaultLimit: 100, available: 256, expected: 100),
+            BudgetCase(requested: nil, defaultLimit: 100, available: 99, expected: nil),
+            BudgetCase(requested: nil, defaultLimit: Int.max, available: 300, expected: 300),
         ])
         func onlyTheDefaultBudgetIsClamped(test: BudgetCase) {
-            let budget = MLXCBv2ServerEngine.fittingOutputTokenLimit(test.requested) {
+            let budget = MLXCBv2ServerEngine.fittingOutputTokenLimit(
+                test.requested, defaultLimit: test.defaultLimit
+            ) {
                 #expect(test.requested == nil, "explicit limits must go directly to submit")
                 return $0 <= test.available
             }
             #expect(budget == test.expected)
         }
 
-        @Test func capacityProbeAndSubmitShareTheAdmissionBoundary() async {
+        @Test func capacityProbeAndSubmitShareTheAdmissionBoundary() async throws {
             let model = AdmissionOnlyModel()
             let engine = EngineV2(
                 model: model,
@@ -141,12 +147,14 @@ extension UnitTests {
 
             // 16 bytes per token with a 160-byte request charge and 20% watermark.
             let prompt = Array(repeating: 1, count: 700)
-            let budget = MLXCBv2ServerEngine.fittingOutputTokenLimit(nil) { limit in
+            let defaultLimit = MLXLMServer.resolvedOutputTokenLimit(nil, environment: [:])
+            let budget = MLXCBv2ServerEngine.fittingOutputTokenLimit(nil, defaultLimit: defaultLimit) { limit in
                 (try? engine.requireRequestCanEverFit(
                     promptTokenCount: prompt.count, maxTokens: limit)) != nil
             }
             #expect(budget == 290)
             #expect(engine.admissibleKVBytesCapacity == 16_000)
+            try engine.requireRequestCanEverFit(promptTokenCount: prompt.count, maxTokens: #require(budget))
             #expect(throws: CBv2KVError.self) {
                 _ = try engine.submit(.init(id: .init(1), promptTokens: prompt, maxTokens: 291))
             }
@@ -155,6 +163,7 @@ extension UnitTests {
 
         struct BudgetCase: Sendable {
             let requested: Int?
+            var defaultLimit: Int = MLXLMServer.resolvedOutputTokenLimit(nil, environment: [:])
             let available: Int
             let expected: Int?
         }

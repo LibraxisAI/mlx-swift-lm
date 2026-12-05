@@ -261,19 +261,21 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let userInput = try fallback.prepareUserInput(for: request)
         let effort = try MLXModelContainerEngine.reasoningEffort(for: request)
         let guided = fallback.guided
+        let defaultOutputLimit = MLXLMServer.resolvedOutputTokenLimit(nil)
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)
             guard
                 let maxTokens = Self.fittingOutputTokenLimit(
-                    request.maxTokens,
+                    request.maxTokens, defaultLimit: defaultOutputLimit,
                     fits: { limit in
                         (try? engine.requireRequestCanEverFit(
                             promptTokenCount: promptTokens.count, maxTokens: limit)) != nil
                     })
             else {
                 throw MLXCBv2ServerEngineError.contextLengthExceeded(
-                    promptTokens: promptTokens.count, maxTokens: Self.minimumDefaultOutputTokens,
+                    promptTokens: promptTokens.count,
+                    maxTokens: min(defaultOutputLimit, Self.minimumDefaultOutputTokens),
                     capacityBytes: engine.admissibleKVBytesCapacity)
             }
             let multimodal = try Self.prepareCausalMultimodalInput(
@@ -501,11 +503,15 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         return nil
     }
 
-    static func fittingOutputTokenLimit(_ requested: Int?, fits: (Int) -> Bool) -> Int? {
+    static func fittingOutputTokenLimit(
+        _ requested: Int?, defaultLimit: Int = MLXLMServer.resolvedOutputTokenLimit(nil),
+        fits: (Int) -> Bool
+    ) -> Int? {
         if let requested { return requested }
-        let defaultLimit = MLXLMServer.resolvedOutputTokenLimit(nil)
         if fits(defaultLimit) { return defaultLimit }
-        guard fits(minimumDefaultOutputTokens) else { return nil }
+        guard defaultLimit > minimumDefaultOutputTokens, fits(minimumDefaultOutputTokens) else {
+            return nil
+        }
 
         // Admission charges are nondecreasing as the output budget grows.
         var lower = minimumDefaultOutputTokens
