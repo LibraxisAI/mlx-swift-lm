@@ -72,7 +72,9 @@ public struct GenerationConfigFile: Codable, Sendable {
         {
             sampling.repetitionPenalty = penalty
         }
-        if let penalty = try? container.decode(Float.self, forKey: .presencePenalty), penalty.isFinite {
+        if let penalty = try? container.decode(Float.self, forKey: .presencePenalty),
+            penalty.isFinite
+        {
             sampling.presencePenalty = penalty
         }
 
@@ -96,7 +98,9 @@ public struct GenerationConfigFile: Codable, Sendable {
     }
 
     package static func load(from directory: URL) -> Self? {
-        guard let data = try? Data(contentsOf: directory.appending(component: "generation_config.json"))
+        guard
+            let data = try? Data(
+                contentsOf: directory.appending(component: "generation_config.json"))
         else { return nil }
         return try? JSONDecoder.json5().decode(Self.self, from: data)
     }

@@ -135,8 +135,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     environment: ProcessInfo.processInfo.environment)
                 mtpConfig = resolved.config
                 if resolved.invalidFixedDraft {
-                    FileHandle.standardError.write(Data(
-                        "mlx-server: invalid MLX_SERVER_MTP_FIXED_DRAFT; using fixed depth 2.\n".utf8))
+                    FileHandle.standardError.write(
+                        Data(
+                            "mlx-server: invalid MLX_SERVER_MTP_FIXED_DRAFT; using fixed depth 2.\n"
+                                .utf8))
                 }
             } else {
                 mtpConfig = CBv2MTPConfig()
@@ -196,20 +198,25 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let legacy = CBv2MTPConfig(
             enabled: true, maxDraftTokens: 2, fixedDraftTokens: 2, verificationMode: .rectangular)
         guard let mode = environment["MLX_SERVER_MTP_FIXED_DRAFT"] else { return (legacy, false) }
-        let supportedDepths = 1...5
-        let maximum = environment["MLX_SERVER_MTP_MAX_DRAFT"].flatMap(Int.init)
+        let supportedDepths = 1 ... 5
+        let maximum =
+            environment["MLX_SERVER_MTP_MAX_DRAFT"].flatMap(Int.init)
             .flatMap { supportedDepths.contains($0) ? $0 : nil } ?? drafterMaximum ?? 2
         let fixed: Int?
         switch mode.lowercased() {
         case "adaptive", "auto", "none", "0":
             fixed = nil
         default:
-            guard let depth = Int(mode), supportedDepths.contains(depth) else { return (legacy, true) }
+            guard let depth = Int(mode), supportedDepths.contains(depth) else {
+                return (legacy, true)
+            }
             fixed = min(depth, maximum)
         }
-        return (.init(
-            enabled: true, maxDraftTokens: maximum, fixedDraftTokens: fixed,
-            verificationMode: .rectangular), false)
+        return (
+            .init(
+                enabled: true, maxDraftTokens: maximum, fixedDraftTokens: fixed,
+                verificationMode: .rectangular), false
+        )
     }
 
     static func effectiveMaxConcurrency(
@@ -265,7 +272,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)
-            let sampling = Self.sampling(for: request, defaults: context.configuration.generationSampling)
+            let sampling = Self.sampling(
+                for: request, defaults: context.configuration.generationSampling)
             guard
                 let maxTokens = Self.fittingOutputTokenLimit(
                     request.maxTokens, defaultLimit: defaultOutputLimit,
@@ -481,8 +489,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                                 }
                             }
                             flushReasoning()
-                            continuation.yield(.info(Self.info(
-                                usage, reason: reason, reasoningTokens: reasoningTokens?.count)))
+                            continuation.yield(
+                                .info(
+                                    Self.info(
+                                        usage, reason: reason,
+                                        reasoningTokens: reasoningTokens?.count)))
                             continuation.finish()
                         case .cancelled:
                             continuation.finish(throwing: CancellationError())
@@ -794,7 +805,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 return token
             }
             var markers: [Int: String] = [:]
-            let delimiters = Set([config.startDelimiter, config.endDelimiter] + config.implicitEndDelimiters)
+            let delimiters = Set(
+                [config.startDelimiter, config.endDelimiter] + config.implicitEndDelimiters)
             for delimiter in delimiters {
                 guard let token = exactToken(delimiter), markers[token] == nil else { return nil }
                 markers[token] = delimiter

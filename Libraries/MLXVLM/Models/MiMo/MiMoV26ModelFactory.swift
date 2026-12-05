@@ -287,7 +287,8 @@ public enum MiMoV26ModelFactory {
         if assets.contains(where: { $0.name == "generation_config.json" }) {
             let generation = try readSmall(root.appendingPathComponent("generation_config.json"))
             generationHash = hash(generation)
-            let generationConfig = try JSONDecoder().decode(GenerationConfigFile.self, from: generation)
+            let generationConfig = try JSONDecoder().decode(
+                GenerationConfigFile.self, from: generation)
             generationSampling = generationConfig.sampling
             if let explicit = generationConfig.eosTokenIds {
                 eos = Set(explicit.values)

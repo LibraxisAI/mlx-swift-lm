@@ -743,7 +743,9 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         generationParameters(defaults: nil)
     }
 
-    func generationParameters(defaults: GenerationConfigFile.SamplingDefaults?) -> GenerateParameters {
+    func generationParameters(defaults: GenerationConfigFile.SamplingDefaults?)
+        -> GenerateParameters
+    {
         GenerateParameters(
             maxTokens: maxTokens,
             temperature: temperature ?? defaults?.temperature ?? 0.6,

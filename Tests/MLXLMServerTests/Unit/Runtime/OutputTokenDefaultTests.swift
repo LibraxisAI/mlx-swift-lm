@@ -14,7 +14,8 @@ extension UnitTests {
         @Test(arguments: [nil, 0, 1, 16_384] as [Int?], [1, 10_000, Int.max])
         func resolvesOnlyOmittedLimits(requestedLimit: Int?, configuredLimit: Int) {
             let resolved = MLXLMServer.resolvedOutputTokenLimit(
-                requestedLimit, environment: ["MLX_SERVER_DEFAULT_MAX_OUTPUT_TOKENS": String(configuredLimit)])
+                requestedLimit,
+                environment: ["MLX_SERVER_DEFAULT_MAX_OUTPUT_TOKENS": String(configuredLimit)])
             #expect(resolved == (requestedLimit ?? configuredLimit))
         }
     }

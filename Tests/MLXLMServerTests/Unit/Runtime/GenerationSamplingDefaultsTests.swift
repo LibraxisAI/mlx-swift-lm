@@ -8,22 +8,34 @@ extension UnitTests {
     struct GenerationSamplingDefaultsTests {
         @Test(arguments: [false, true], [false, true])
         func modelDefaultsRespectExplicitOverrides(hasFile: Bool, explicit: Bool) throws {
-            let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let directory = FileManager.default.temporaryDirectory.appending(
+                component: UUID().uuidString)
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: false)
             defer { try? FileManager.default.removeItem(at: directory) }
             if hasFile {
-                try Data(#"{"eos_token_id":[42],"temperature":1,"top_p":0.95,"top_k":20,"repetition_penalty":1.25,"presence_penalty":0.5}"#.utf8)
-                    .write(to: directory.appending(component: "generation_config.json"))
+                try Data(
+                    #"{"eos_token_id":[42],"temperature":1,"top_p":0.95,"top_k":20,"repetition_penalty":1.25,"presence_penalty":0.5}"#
+                        .utf8
+                )
+                .write(to: directory.appending(component: "generation_config.json"))
             }
             let loaded = GenerationConfigFile.load(from: directory)
             #expect(loaded?.eosTokenIds?.values == (hasFile ? [42] : nil))
-            let overrides = #""temperature":0,"top_p":0.8,"top_k":0,"repetition_penalty":1,"presence_penalty":0"#
+            let overrides =
+                #""temperature":0,"top_p":0.8,"top_k":0,"repetition_penalty":1,"presence_penalty":0"#
             let fields = explicit ? ",\(overrides)" : ""
             let decoder = JSONDecoder()
-            let request = try decoder.decode(OpenAIResponseRequest.self, from: Data(
-                #"{"model":"fixture","input":"hello"\#(fields)}"#.utf8)).chatCompletionRequest
-            let legacy = try decoder.decode(OpenAICompletionRequest.self, from: Data(
-                #"{"model":"fixture","prompt":"hello"\#(fields)}"#.utf8)).chatCompletionRequest
+            let request = try decoder.decode(
+                OpenAIResponseRequest.self,
+                from: Data(
+                    #"{"model":"fixture","input":"hello"\#(fields)}"#.utf8)
+            ).chatCompletionRequest
+            let legacy = try decoder.decode(
+                OpenAICompletionRequest.self,
+                from: Data(
+                    #"{"model":"fixture","prompt":"hello"\#(fields)}"#.utf8)
+            ).chatCompletionRequest
 
             for chat in [request, legacy] {
                 let parameters = chat.generationParameters(defaults: loaded?.sampling)
@@ -42,7 +54,8 @@ extension UnitTests {
         }
 
         @Test func malformedSamplingKeepsOtherDecodedDefaults() throws {
-            let json = #"{"eos_token_id":42,"suppress_tokens":[3],"temperature":"bad","top_p":0,"top_k":17,"repetition_penalty":-2}"#
+            let json =
+                #"{"eos_token_id":42,"suppress_tokens":[3],"temperature":"bad","top_p":0,"top_k":17,"repetition_penalty":-2}"#
             let config = try JSONDecoder().decode(GenerationConfigFile.self, from: Data(json.utf8))
             #expect(config.eosTokenIds?.values == [42])
             #expect(config.suppressTokens?.values == [3])

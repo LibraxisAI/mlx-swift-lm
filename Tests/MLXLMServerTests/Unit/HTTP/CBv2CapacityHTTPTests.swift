@@ -148,13 +148,16 @@ extension UnitTests {
             // 16 bytes per token with a 160-byte request charge and 20% watermark.
             let prompt = Array(repeating: 1, count: 700)
             let defaultLimit = MLXLMServer.resolvedOutputTokenLimit(nil, environment: [:])
-            let budget = MLXCBv2ServerEngine.fittingOutputTokenLimit(nil, defaultLimit: defaultLimit) { limit in
+            let budget = MLXCBv2ServerEngine.fittingOutputTokenLimit(
+                nil, defaultLimit: defaultLimit
+            ) { limit in
                 (try? engine.requireRequestCanEverFit(
                     promptTokenCount: prompt.count, maxTokens: limit)) != nil
             }
             #expect(budget == 290)
             #expect(engine.admissibleKVBytesCapacity == 16_000)
-            try engine.requireRequestCanEverFit(promptTokenCount: prompt.count, maxTokens: #require(budget))
+            try engine.requireRequestCanEverFit(
+                promptTokenCount: prompt.count, maxTokens: #require(budget))
             #expect(throws: CBv2KVError.self) {
                 _ = try engine.submit(.init(id: .init(1), promptTokens: prompt, maxTokens: 291))
             }

@@ -19,7 +19,9 @@ extension UnitTests {
         func explicitFixedDepthUsesConfiguredMaximum(depth: Int) {
             let result = MLXCBv2ServerEngine.resolveInlineMTPConfig(
                 drafterMaximum: 4,
-                environment: ["MLX_SERVER_MTP_FIXED_DRAFT": String(depth), "MLX_SERVER_MTP_MAX_DRAFT": "3"])
+                environment: [
+                    "MLX_SERVER_MTP_FIXED_DRAFT": String(depth), "MLX_SERVER_MTP_MAX_DRAFT": "3",
+                ])
             #expect(result.config.maxDraftTokens == 3)
             #expect(result.config.fixedDraftTokens == min(depth, 3))
             #expect(!result.invalidFixedDraft)
