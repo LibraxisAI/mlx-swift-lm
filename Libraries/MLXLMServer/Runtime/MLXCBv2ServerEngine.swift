@@ -129,12 +129,15 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             if mtpAssistant is Inkling2DSparkDrafter {
                 mtpConfig = Inkling2DSparkDrafter.defaultMTPConfig()
                     .requiring(Inkling2DSparkDrafter.servingVerificationMode)
-            } else if mtpAssistant != nil {
-                mtpConfig = .init(
-                    enabled: true,
-                    maxDraftTokens: 2,
-                    fixedDraftTokens: 2,
-                    verificationMode: .rectangular)
+            } else if let mtpAssistant {
+                let resolved = Self.resolveInlineMTPConfig(
+                    drafterMaximum: mtpAssistant.maximumDraftTokens,
+                    environment: ProcessInfo.processInfo.environment)
+                mtpConfig = resolved.config
+                if resolved.invalidFixedDraft {
+                    FileHandle.standardError.write(Data(
+                        "mlx-server: invalid MLX_SERVER_MTP_FIXED_DRAFT; using fixed depth 2.\n".utf8))
+                }
             } else {
                 mtpConfig = CBv2MTPConfig()
             }
@@ -161,8 +164,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 hooksModel: hooks.model
             )
 
+            let mtpMode = mtpConfig.fixedDraftTokens.map { "fixed=\($0)" } ?? "adaptive"
             let status =
-                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20))).\n"
+                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), mtpMaxDraft=\(mtpConfig.maxDraftTokens), mtpMode=\(mtpMode), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20))).\n"
             FileHandle.standardError.write(Data(status.utf8))
 
             let built = EngineV2(
@@ -184,6 +188,28 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
         self.engine = engine
         self.supportsCausalVision = supportsCausalVision
+    }
+
+    static func resolveInlineMTPConfig(
+        drafterMaximum: Int?, environment: [String: String]
+    ) -> (config: CBv2MTPConfig, invalidFixedDraft: Bool) {
+        let legacy = CBv2MTPConfig(
+            enabled: true, maxDraftTokens: 2, fixedDraftTokens: 2, verificationMode: .rectangular)
+        guard let mode = environment["MLX_SERVER_MTP_FIXED_DRAFT"] else { return (legacy, false) }
+        let supportedDepths = 1...5
+        let maximum = environment["MLX_SERVER_MTP_MAX_DRAFT"].flatMap(Int.init)
+            .flatMap { supportedDepths.contains($0) ? $0 : nil } ?? drafterMaximum ?? 2
+        let fixed: Int?
+        switch mode.lowercased() {
+        case "adaptive", "auto", "none", "0":
+            fixed = nil
+        default:
+            guard let depth = Int(mode), supportedDepths.contains(depth) else { return (legacy, true) }
+            fixed = min(depth, maximum)
+        }
+        return (.init(
+            enabled: true, maxDraftTokens: maximum, fixedDraftTokens: fixed,
+            verificationMode: .rectangular), false)
     }
 
     static func effectiveMaxConcurrency(
