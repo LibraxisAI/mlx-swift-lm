@@ -16,6 +16,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     private let prefixCacheEnabled: Bool
     private let supportsCausalVision: Bool
     private let requestIDs = RequestIDs()
+    public let engineCapabilities: ServerEngineCapabilities?
 
     /// `false` means this loaded model is intentionally served by the generic engine.
     public var usesBatching: Bool { engine != nil }
@@ -24,7 +25,12 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         fallback: MLXModelContainerEngine,
         maxConcurrency: Int? = nil,
         kvCacheMB: Int? = nil,
-        enablePrefixCache: Bool = false
+        enablePrefixCache: Bool = false,
+        mtpMode: MLXServerMTPMode? = nil,
+        mtpMaxDraft: Int? = nil,
+        qwen4BatchedQSA: Bool? = nil,
+        metrics: ServerMetrics? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) async throws {
         self.fallback = fallback
         self.prefixCacheEnabled = enablePrefixCache
@@ -32,16 +38,36 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             throw MLXServerCLIError.invalidPositiveInteger(
                 "--max-concurrency", String(maxConcurrency))
         }
+        if let mtpMaxDraft, !MLXServerMTPMode.supportedDepthRange.contains(mtpMaxDraft) {
+            throw MLXServerCLIError.invalidMTPMaxDraft("--mtp-max-draft", String(mtpMaxDraft))
+        }
+        if case .fixed(let depth)? = mtpMode, !MLXServerMTPMode.supportedDepthRange.contains(depth) {
+            throw MLXServerCLIError.invalidMTPMode("--mtp-mode", "fixed:\(depth)")
+        }
+        let requestedBatchedQSA: Bool
+        if let qwen4BatchedQSA {
+            requestedBatchedQSA = qwen4BatchedQSA
+        } else {
+            requestedBatchedQSA = try MLXServerCLI.parseBoolean(
+                environment["MLX_SERVER_QWEN4_BATCHED_QSA"],
+                option: "MLX_SERVER_QWEN4_BATCHED_QSA")
+        }
         let totalCapacity = try Self.kvCapacity(kvCacheMB)
         let cacheCapacity = enablePrefixCache ? totalCapacity / 8 : 0
         let residentCapacity = totalCapacity - cacheCapacity
         let modelDir = fallback.modelDirectory
         let modelID = fallback.modelID
-        let (engine, supportsCausalVision) = try await fallback.model.perform {
-            context -> (EngineV2?, Bool) in
+        let (engine, supportsCausalVision, serverCapabilities) = try await fallback.model.perform {
+            context -> (EngineV2?, Bool, ServerEngineCapabilities?) in
             guard let hooks = Self.hooks(for: context.model) else {
-                return (nil, false)
+                return (nil, false, nil)
             }
+            // Configure Qwen4 batched QSA before backend probes because the first forward pass seals it.
+            let qwen4BatchedQSAActive = Self.configureQwen4BatchedAttentionIfRequested(
+                requestedBatchedQSA: requestedBatchedQSA,
+                explicitMaxConcurrency: maxConcurrency,
+                contextModel: context.model,
+                hooksModel: hooks.model)
             let adapter = CBv2SteppableLanguageModelAdapter(hooks.model)
             let capabilities =
                 (hooks.model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities
@@ -75,14 +101,14 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                             CBv2LayerCache(layerIndex: layerIndex, kind: kind)
                         }
                     } catch {
-                        return (nil, false)
+                        return (nil, false, nil)
                     }
                     let observed: CBv2NativeKVTypeProbe.Result
                     do {
                         observed = try CBv2NativeKVTypeProbe.run(
                             model: adapter, layerKinds: hooks.layerKinds, caches: probeCaches)
                     } catch {
-                        return (nil, false)
+                        return (nil, false, nil)
                     }
                     layerDTypes = observed.layerDTypes
                 }
@@ -98,11 +124,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                             segmentSizeBytes: segmentBytes,
                             layerDTypes: layerDTypes))
                 } catch {
-                    return (nil, false)
+                    return (nil, false, nil)
                 }
                 guard EngineV2.backendCapabilityViolation(
                     capabilities: capabilities, backend: paged) == nil
-                else { return (nil, false) }
+                else { return (nil, false, nil) }
                 backend = paged
                 caches = paged.makeLayerCaches()
                 isPaged = true
@@ -111,13 +137,13 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     config: .init(bytesCapacity: residentCapacity))
                 guard EngineV2.backendCapabilityViolation(
                     capabilities: capabilities, backend: contiguous) == nil
-                else { return (nil, false) }
+                else { return (nil, false, nil) }
                 do {
                     caches = try hooks.makeCaches { layerIndex, kind in
                         CBv2LayerCache(layerIndex: layerIndex, kind: kind)
                     }
                 } catch Gemma4TextModel.CBv2CompatibilityError.fullyBidirectionalAttentionUnsupported {
-                    return (nil, false)
+                    return (nil, false, nil)
                 }
                 backend = contiguous
                 isPaged = false
@@ -132,12 +158,18 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             } else if let mtpAssistant {
                 let resolved = Self.resolveInlineMTPConfig(
                     drafterMaximum: mtpAssistant.maximumDraftTokens,
-                    environment: ProcessInfo.processInfo.environment)
+                    environment: environment,
+                    mtpMode: mtpMode,
+                    mtpMaxDraft: mtpMaxDraft)
                 mtpConfig = resolved.config
                 if resolved.invalidFixedDraft {
+                    let source =
+                        mtpMode == nil && environment["MLX_SERVER_MTP_MODE"] != nil
+                        ? "MLX_SERVER_MTP_MODE"
+                        : "MLX_SERVER_MTP_FIXED_DRAFT"
                     FileHandle.standardError.write(
                         Data(
-                            "mlx-server: invalid MLX_SERVER_MTP_FIXED_DRAFT; using fixed depth 2.\n"
+                            "mlx-server: invalid \(source); using fixed depth 2.\n"
                                 .utf8))
                 }
             } else {
@@ -166,10 +198,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 hooksModel: hooks.model
             )
 
-            let mtpMode = mtpConfig.fixedDraftTokens.map { "fixed=\($0)" } ?? "adaptive"
-            let status =
-                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), mtpMaxDraft=\(mtpConfig.maxDraftTokens), mtpMode=\(mtpMode), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20))).\n"
-            FileHandle.standardError.write(Data(status.utf8))
+            let prefixCacheMode =
+                hybridPrefixCache != nil
+                ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")
 
             let built = EngineV2(
                 model: adapter,
@@ -186,37 +217,133 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 mtpDrafter: mtpAssistant,
                 mtpConfig: mtpConfig,
                 reasoningBudgetsEnabled: true)
-            return (built, causalVisionCapable)
+
+            let effectiveMTP = built.mtpEffectiveConfig
+            let effectiveMTPMode =
+                effectiveMTP.map { $0.fixedDraftTokens.map { "fixed=\($0)" } ?? "adaptive" }
+                ?? "off"
+            let effectiveMTPMaxDraft = effectiveMTP?.maxDraftTokens ?? 0
+            let serverCapabilities = ServerEngineCapabilities(
+                maxConcurrency: effectiveConcurrency,
+                mtpMode: effectiveMTPMode,
+                mtpMaxDraft: effectiveMTPMaxDraft,
+                prefixCacheMode: prefixCacheMode,
+                qwen4BatchedQSA: qwen4BatchedQSAActive)
+            let status =
+                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(prefixCacheMode), mtp=\(effectiveMTP != nil), mtpMaxDraft=\(effectiveMTPMaxDraft), mtpMode=\(effectiveMTPMode), qwen4BatchedQSA=\(qwen4BatchedQSAActive), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20))).\n"
+            FileHandle.standardError.write(Data(status.utf8))
+            return (built, causalVisionCapable, serverCapabilities)
         }
         self.engine = engine
         self.supportsCausalVision = supportsCausalVision
+        self.engineCapabilities = serverCapabilities
+        if let metrics, engine != nil {
+            await attachTelemetry(to: metrics)
+        }
+    }
+
+    public func runtimeTelemetrySnapshot() -> CBv2RuntimeTelemetrySnapshot? {
+        engine?.runtimeTelemetrySnapshot()
+    }
+
+    public func attachTelemetry(to metrics: ServerMetrics) async {
+        guard engine != nil else { return }
+        await metrics.attachRuntimeTelemetry(
+            capabilities: engineCapabilities,
+            provider: { [weak self] in self?.runtimeTelemetrySnapshot() })
     }
 
     static func resolveInlineMTPConfig(
-        drafterMaximum: Int?, environment: [String: String]
+        drafterMaximum: Int?,
+        environment: [String: String],
+        mtpMode: MLXServerMTPMode? = nil,
+        mtpMaxDraft: Int? = nil
     ) -> (config: CBv2MTPConfig, invalidFixedDraft: Bool) {
+        let supportedDepths = MLXServerMTPMode.supportedDepthRange
         let legacy = CBv2MTPConfig(
             enabled: true, maxDraftTokens: 2, fixedDraftTokens: 2, verificationMode: .rectangular)
-        guard let mode = environment["MLX_SERVER_MTP_FIXED_DRAFT"] else { return (legacy, false) }
-        let supportedDepths = 1 ... 5
-        let maximum =
+        let validExplicitMaxDraft = mtpMaxDraft.flatMap { supportedDepths.contains($0) ? $0 : nil }
+        let envMaxDraft =
             environment["MLX_SERVER_MTP_MAX_DRAFT"].flatMap(Int.init)
-            .flatMap { supportedDepths.contains($0) ? $0 : nil } ?? drafterMaximum ?? 2
+            .flatMap { supportedDepths.contains($0) ? $0 : nil }
+        let maximum = validExplicitMaxDraft ?? envMaxDraft ?? drafterMaximum ?? 2
+
         let fixed: Int?
-        switch mode.lowercased() {
-        case "adaptive", "auto", "none", "0":
-            fixed = nil
-        default:
-            guard let depth = Int(mode), supportedDepths.contains(depth) else {
-                return (legacy, true)
+        if let mtpMode {
+            switch mtpMode {
+            case .adaptive:
+                fixed = nil
+            case .fixed(let depth):
+                guard supportedDepths.contains(depth) else { return (legacy, true) }
+                fixed = min(depth, maximum)
             }
-            fixed = min(depth, maximum)
+        } else if let mode = environment["MLX_SERVER_MTP_MODE"] {
+            guard let parsed = MLXServerMTPMode(cliValue: mode) else { return (legacy, true) }
+            switch parsed {
+            case .adaptive:
+                fixed = nil
+            case .fixed(let depth):
+                fixed = min(depth, maximum)
+            }
+        } else if let mode = environment["MLX_SERVER_MTP_FIXED_DRAFT"] {
+            switch mode.lowercased() {
+            case "adaptive", "auto", "none", "0":
+                fixed = nil
+            default:
+                guard let depth = Int(mode), supportedDepths.contains(depth) else {
+                    return (legacy, true)
+                }
+                fixed = min(depth, maximum)
+            }
+        } else if let validExplicitMaxDraft {
+            return (
+                .init(
+                    enabled: true,
+                    maxDraftTokens: validExplicitMaxDraft,
+                    fixedDraftTokens: min(2, validExplicitMaxDraft),
+                    verificationMode: .rectangular),
+                false
+            )
+        } else {
+            return (legacy, false)
         }
+
         return (
             .init(
                 enabled: true, maxDraftTokens: maximum, fixedDraftTokens: fixed,
                 verificationMode: .rectangular), false
         )
+    }
+
+    static func configureQwen4BatchedAttentionIfRequested(
+        requestedBatchedQSA: Bool,
+        explicitMaxConcurrency: Int?,
+        contextModel: any LanguageModel,
+        hooksModel: any LanguageModel,
+        logError: (String) -> Void = { line in
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+    ) -> Bool {
+        guard
+            let batchCap = (contextModel as? any CBv2Qwen4BatchCapabilityConfiguring)
+                ?? (hooksModel as? any CBv2Qwen4BatchCapabilityConfiguring)
+        else {
+            return false
+        }
+        if requestedBatchedQSA || (explicitMaxConcurrency ?? 0) > 1 {
+            do {
+                try batchCap.cbv2ConfigureQwen4BatchedAttention(enabled: true)
+            } catch let error as CBv2Qwen4BatchPolicyError {
+                logError(
+                    "mlx-server: failed to enable Qwen4 batched QSA (\(error)); falling back to maxConcurrency=\(batchCap.cbv2Qwen4MaximumBatchRows).\n"
+                )
+            } catch {
+                logError(
+                    "mlx-server: failed to enable Qwen4 batched QSA (code \((error as NSError).code)); falling back to maxConcurrency=\(batchCap.cbv2Qwen4MaximumBatchRows).\n"
+                )
+            }
+        }
+        return batchCap.cbv2Qwen4BatchedAttentionEnabled
     }
 
     static func effectiveMaxConcurrency(

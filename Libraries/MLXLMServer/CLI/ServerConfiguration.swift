@@ -2,6 +2,33 @@
 
 import Foundation
 
+public enum MLXServerMTPMode: Sendable, Equatable {
+    case fixed(Int)
+    case adaptive
+
+    public static let supportedDepthRange = 1 ... 5
+
+    public init?(cliValue raw: String) {
+        let normalized = raw.lowercased()
+        if normalized == "adaptive" {
+            self = .adaptive
+            return
+        }
+        if normalized.hasPrefix("fixed:") {
+            let suffix = normalized.dropFirst("fixed:".count)
+            guard let depth = Int(suffix),
+                Self.supportedDepthRange.contains(depth),
+                String(depth) == suffix
+            else {
+                return nil
+            }
+            self = .fixed(depth)
+            return
+        }
+        return nil
+    }
+}
+
 public struct MLXServerConfiguration: Sendable, Equatable {
     public var model: String
     public var revision: String
@@ -16,6 +43,9 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var batchV2: Bool
     public var maxConcurrency: Int?
     public var kvCacheMB: Int?
+    public var mtpMode: MLXServerMTPMode?
+    public var mtpMaxDraft: Int?
+    public var qwen4BatchedQSA: Bool
 
     public init(
         model: String,
@@ -30,7 +60,10 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         servedModelName: String? = nil,
         batchV2: Bool = false,
         maxConcurrency: Int? = nil,
-        kvCacheMB: Int? = nil
+        kvCacheMB: Int? = nil,
+        mtpMode: MLXServerMTPMode? = nil,
+        mtpMaxDraft: Int? = nil,
+        qwen4BatchedQSA: Bool = false
     ) {
         self.model = model
         self.revision = revision
@@ -45,6 +78,9 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         self.batchV2 = batchV2
         self.maxConcurrency = maxConcurrency
         self.kvCacheMB = kvCacheMB
+        self.mtpMode = mtpMode
+        self.mtpMaxDraft = mtpMaxDraft
+        self.qwen4BatchedQSA = qwen4BatchedQSA
     }
 }
 
@@ -61,6 +97,8 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
     case invalidEngineKind(String)
     case invalidBoolean(String, String)
     case invalidPositiveInteger(String, String)
+    case invalidMTPMode(String, String)
+    case invalidMTPMaxDraft(String, String)
     case emptyServedModelName
 
     public var errorDescription: String? {
@@ -77,6 +115,10 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
             return "\(option) requires 1, true, 0, or false (got '\(value)')"
         case .invalidPositiveInteger(let option, let value):
             return "\(option) requires a positive integer (got '\(value)')"
+        case .invalidMTPMode(let option, let value):
+            return "\(option) requires fixed:<1..5> or adaptive (got '\(value)')"
+        case .invalidMTPMaxDraft(let option, let value):
+            return "\(option) requires an integer in 1...5 (got '\(value)')"
         case .emptyServedModelName:
             return "The served model name must not be empty"
         }
@@ -100,6 +142,11 @@ public enum MLXServerCLI {
         var batchV2 = environment["MLX_SERVER_BATCH_V2"]
         var maxConcurrency = environment["MLX_SERVER_MAX_CONCURRENCY"]
         var kvCacheMB = environment["MLX_SERVER_KV_CACHE_MB"]
+        var mtpMode = environment["MLX_SERVER_MTP_MODE"]
+        var mtpModeOption = "MLX_SERVER_MTP_MODE"
+        var mtpMaxDraft = environment["MLX_SERVER_MTP_MAX_DRAFT"]
+        var mtpMaxDraftOption = "MLX_SERVER_MTP_MAX_DRAFT"
+        var qwen4BatchedQSA = environment["MLX_SERVER_QWEN4_BATCHED_QSA"]
         var reasoningParser: ReasoningParserFormat?
         if let raw = environment["MLX_SERVER_REASONING_PARSER"] {
             reasoningParser = try decodeReasoningParser(raw)
@@ -144,6 +191,14 @@ public enum MLXServerCLI {
                 maxConcurrency = try value(after: option, arguments: arguments, index: &index)
             case "--kv-cache-mb":
                 kvCacheMB = try value(after: option, arguments: arguments, index: &index)
+            case "--mtp-mode":
+                mtpMode = try value(after: option, arguments: arguments, index: &index)
+                mtpModeOption = option
+            case "--mtp-max-draft":
+                mtpMaxDraft = try value(after: option, arguments: arguments, index: &index)
+                mtpMaxDraftOption = option
+            case "--qwen4-batched-qsa":
+                qwen4BatchedQSA = "true"
             default:
                 if option.hasPrefix("-") {
                     throw MLXServerCLIError.unknownOption(option)
@@ -158,15 +213,11 @@ public enum MLXServerCLI {
         {
             throw MLXServerCLIError.emptyServedModelName
         }
-        let enableBatchV2: Bool
-        switch batchV2?.lowercased() {
-        case nil, "0", "false":
-            enableBatchV2 = false
-        case "1", "true":
-            enableBatchV2 = true
-        case .some(let raw):
-            throw MLXServerCLIError.invalidBoolean("MLX_SERVER_BATCH_V2", raw)
-        }
+        let enableBatchV2 = try parseBoolean(batchV2, option: "MLX_SERVER_BATCH_V2")
+        let enableQwen4BatchedQSA = try parseBoolean(
+            qwen4BatchedQSA, option: "MLX_SERVER_QWEN4_BATCHED_QSA")
+        let parsedMTPMode = try parseMTPMode(mtpMode, option: mtpModeOption)
+        let parsedMTPMaxDraft = try parseMTPMaxDraft(mtpMaxDraft, option: mtpMaxDraftOption)
 
         return .run(
             .init(
@@ -182,7 +233,10 @@ public enum MLXServerCLI {
                 servedModelName: servedModelName,
                 batchV2: enableBatchV2,
                 maxConcurrency: try positiveInteger(maxConcurrency, option: "--max-concurrency"),
-                kvCacheMB: try positiveInteger(kvCacheMB, option: "--kv-cache-mb")
+                kvCacheMB: try positiveInteger(kvCacheMB, option: "--kv-cache-mb"),
+                mtpMode: parsedMTPMode,
+                mtpMaxDraft: parsedMTPMaxDraft,
+                qwen4BatchedQSA: enableQwen4BatchedQSA
             )
         )
     }
@@ -204,6 +258,9 @@ public enum MLXServerCLI {
               --batch-v2                   Enable continuous batching on supported text models
               --max-concurrency <N>        Maximum active continuous-batching requests
               --kv-cache-mb <N>            Continuous-batching KV budget in MiB
+              --mtp-mode <fixed:N|adaptive> Inline MTP draft mode (fixed:1..5 or adaptive)
+              --mtp-max-draft <1..5>       Maximum inline MTP draft tokens per round
+              --qwen4-batched-qsa          Enable batched QSA on Qwen4 models for B=2..4
               --list-routes                Print the server route manifest
           -h, --help                       Print this help
 
@@ -211,8 +268,20 @@ public enum MLXServerCLI {
           MLX_SERVER_MODEL, MLX_SERVER_REVISION, MLX_SERVER_HOST, MLX_SERVER_PORT,
           MLX_SERVER_MODEL_TYPE, MLX_SERVER_TOOL_CALL_PARSER, MLX_SERVER_REASONING_PARSER,
           MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_WHISPER_MODEL, MLX_SERVER_SERVED_MODEL_NAME,
-          MLX_SERVER_BATCH_V2, MLX_SERVER_MAX_CONCURRENCY, MLX_SERVER_KV_CACHE_MB
+          MLX_SERVER_BATCH_V2, MLX_SERVER_MAX_CONCURRENCY, MLX_SERVER_KV_CACHE_MB,
+          MLX_SERVER_MTP_MODE, MLX_SERVER_MTP_MAX_DRAFT, MLX_SERVER_QWEN4_BATCHED_QSA
         """
+
+    static func parseBoolean(_ raw: String?, option: String) throws -> Bool {
+        switch raw?.lowercased() {
+        case nil, "0", "false":
+            return false
+        case "1", "true":
+            return true
+        case .some(let value):
+            throw MLXServerCLIError.invalidBoolean(option, value)
+        }
+    }
 
     private static func value(
         after option: String,
@@ -236,6 +305,25 @@ public enum MLXServerCLI {
         guard let raw else { return nil }
         guard let value = Int(raw), value > 0 else {
             throw MLXServerCLIError.invalidPositiveInteger(option, raw)
+        }
+        return value
+    }
+
+    private static func parseMTPMode(_ raw: String?, option: String) throws -> MLXServerMTPMode? {
+        guard let raw else { return nil }
+        guard let parsed = MLXServerMTPMode(cliValue: raw) else {
+            throw MLXServerCLIError.invalidMTPMode(option, raw)
+        }
+        return parsed
+    }
+
+    private static func parseMTPMaxDraft(_ raw: String?, option: String) throws -> Int? {
+        guard let raw else { return nil }
+        guard let value = Int(raw),
+            MLXServerMTPMode.supportedDepthRange.contains(value),
+            String(value) == raw
+        else {
+            throw MLXServerCLIError.invalidMTPMaxDraft(option, raw)
         }
         return value
     }
