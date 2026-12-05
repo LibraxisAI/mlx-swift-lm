@@ -193,13 +193,19 @@ public struct LMInput {
         public let positionIds: MLXArray?
         /// Time, height, and width of the images
         public let frames: [THW]?
+        /// Optional per-image soft-token pooling budgets (e.g. OpenAI `detail`).
+        public let outputLengths: [Int]?
 
         public init(
-            pixels: MLXArray, positionIds: MLXArray? = nil, frames: [THW]? = nil
+            pixels: MLXArray,
+            positionIds: MLXArray? = nil,
+            frames: [THW]? = nil,
+            outputLengths: [Int]? = nil
         ) {
             self.pixels = pixels
             self.positionIds = positionIds
             self.frames = frames
+            self.outputLengths = outputLengths
         }
     }
 

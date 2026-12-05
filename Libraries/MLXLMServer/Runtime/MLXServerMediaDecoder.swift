@@ -33,16 +33,24 @@ enum MLXServerMediaDecoder {
 
     static func imagesByMessage(_ messages: [OpenAIChatMessage]) throws -> [[UserInput.Image]] {
         var count = 0
-        let urlsByMessage = try messages.map { message in
-            guard case .parts(let parts) = message.content else { return [String]() }
-            return try parts.compactMap { part -> String? in
+        let specsByMessage = try messages.map { message in
+            guard case .parts(let parts) = message.content else {
+                return [(url: String, detail: String?)]()
+            }
+            return try parts.compactMap { part -> (url: String, detail: String?)? in
                 switch part {
                 case .imageURL(let url):
                     count += 1
                     guard count <= maxImageCount else {
                         throw invalid("A request may contain at most 16 images.")
                     }
-                    return url
+                    return (url, nil)
+                case .imageURLDetail(let url, let detail):
+                    count += 1
+                    guard count <= maxImageCount else {
+                        throw invalid("A request may contain at most 16 images.")
+                    }
+                    return (url, detail)
                 case .videoURL, .inputAudio:
                     throw invalid("Send inline images. Video and audio content are unsupported.")
                 case .text, .unsupported:
@@ -50,10 +58,11 @@ enum MLXServerMediaDecoder {
                 }
             }
         }
-        return try urlsByMessage.map { try $0.map(decodeImage) }
+        return try specsByMessage.map { try $0.map { try decodeImage($0.url, detail: $0.detail) } }
     }
 
-    private static func decodeImage(_ url: String) throws -> UserInput.Image {
+    private static func decodeImage(_ url: String, detail: String? = nil) throws -> UserInput.Image
+    {
         let bytes = url.utf8
         guard let comma = bytes.prefix(32).firstIndex(of: 0x2C) else {
             throw invalidDataURI
@@ -78,10 +87,11 @@ enum MLXServerMediaDecoder {
         }
 
         #if canImport(CoreImage)
-        guard let image = CIImage(data: data), !image.extent.isEmpty, !image.extent.isInfinite else {
+        guard let image = CIImage(data: data), !image.extent.isEmpty, !image.extent.isInfinite
+        else {
             throw invalid("The inline image could not be decoded.")
         }
-        return .ciImage(image)
+        return .init(source: .ciImage(image), detail: detail)
         #else
         throw invalid("Inline image decoding requires Core Image on this server.")
         #endif

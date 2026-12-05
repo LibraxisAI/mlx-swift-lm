@@ -144,5 +144,30 @@ extension UnitTests {
             #expect(tool.role == .tool)
             #expect(tool.content == "t")
         }
+
+        @Test
+        func imageDetailPreservesHighAndLowAndCanonicalizesAuto() throws {
+            let responsesHigh = try decode(
+                OpenAIContentPart.self,
+                #"{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"HIGH"}"#)
+            #expect(responsesHigh == .imageURLDetail("data:image/png;base64,AA==", detail: "high"))
+
+            let chatLow = try decode(
+                OpenAIContentPart.self,
+                #"{"type":"image_url","image_url":{"url":"data:image/png;base64,AA==","detail":"low"}}"#
+            )
+            #expect(chatLow == .imageURLDetail("data:image/png;base64,AA==", detail: "low"))
+
+            let responsesAuto = try decode(
+                OpenAIContentPart.self,
+                #"{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"auto"}"#)
+            #expect(responsesAuto == .imageURL("data:image/png;base64,AA=="))
+
+            let parts: [OpenAIContentPart] = [responsesHigh, chatLow, responsesAuto]
+            #expect(OpenAIMessageContent.parts(parts).hasMedia)
+            let data = try JSONEncoder().encode(parts)
+            let roundTrip = try JSONDecoder().decode([OpenAIContentPart].self, from: data)
+            #expect(roundTrip == parts)
+        }
     }
 }

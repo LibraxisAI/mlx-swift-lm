@@ -5,193 +5,199 @@ import Testing
 
 @testable import MLXLMServer
 
-@Suite("MLXServerMemoryGuard Host Survival")
-struct MLXServerMemoryGuardTests {
-    private let gib = 1 << 30
+extension UnitTests {
+    @Suite("MLXServerMemoryGuard Host Survival")
+    struct MLXServerMemoryGuardTests {
+        private let gib = 1 << 30
 
-    @Test("Default allocator limits bound cache and memory below host RAM")
-    func defaultLimitsAreBounded() {
-        let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
-        #expect(cfg.cacheLimitBytes == 2 * gib)
-        #expect(cfg.memoryLimitBytes == 48 * gib)
-        #expect(cfg.wiredLimitBytes == 0)
-        #expect(cfg.footprintCeilingBytes == 48 * gib)
-    }
+        @Test("Default allocator limits bound cache and memory below host RAM")
+        func defaultLimitsAreBounded() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
+            #expect(cfg.cacheLimitBytes == 2 * gib)
+            #expect(cfg.memoryLimitBytes == 48 * gib)
+            #expect(cfg.wiredLimitBytes == 0)
+            #expect(cfg.footprintCeilingBytes == 48 * gib)
+        }
 
-    @Test("Environment overrides customize cache, memory, wired limit, and footprint ceiling")
-    func envOverridesApply() {
-        let cfg = MLXServerMemoryGuard.resolveConfig(
-            environment: [
-                "MLX_SERVER_CACHE_LIMIT_GB": "1.5",
-                "MLX_SERVER_MEMORY_LIMIT_GB": "32",
-                "MLX_SERVER_WIRED_LIMIT_GB": "144",
-                "MLX_SERVER_MAX_FOOTPRINT_GB": "40",
-            ],
-            hostBytes: 512 * gib
+        @Test("Environment overrides customize cache, memory, wired limit, and footprint ceiling")
+        func envOverridesApply() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(
+                environment: [
+                    "MLX_SERVER_CACHE_LIMIT_GB": "1.5",
+                    "MLX_SERVER_MEMORY_LIMIT_GB": "32",
+                    "MLX_SERVER_WIRED_LIMIT_GB": "144",
+                    "MLX_SERVER_MAX_FOOTPRINT_GB": "40",
+                ],
+                hostBytes: 512 * gib
+            )
+            #expect(cfg.cacheLimitBytes == Int(1.5 * Double(gib)))
+            #expect(cfg.memoryLimitBytes == 32 * gib)
+            #expect(cfg.wiredLimitBytes == 144 * gib)
+            #expect(cfg.footprintCeilingBytes == 40 * gib)
+        }
+
+        @Test(
+            "Classifier escalates to warn at 50% compressor segments or pressure=2 and critical before macOS OOM"
         )
-        #expect(cfg.cacheLimitBytes == Int(1.5 * Double(gib)))
-        #expect(cfg.memoryLimitBytes == 32 * gib)
-        #expect(cfg.wiredLimitBytes == 144 * gib)
-        #expect(cfg.footprintCeilingBytes == 40 * gib)
-    }
+        func classifierEscalatesBeforeHostFreeze() {
+            let cfg = MLXServerMemoryGuard.Config(
+                hostBytes: 512 * gib,
+                cacheLimitBytes: 2 * gib,
+                memoryLimitBytes: 48 * gib,
+                footprintCeilingBytes: 48 * gib
+            )
 
-    @Test("Classifier escalates to warn at 50% compressor segments or pressure=2 and critical before macOS OOM")
-    func classifierEscalatesBeforeHostFreeze() {
-        let cfg = MLXServerMemoryGuard.Config(
-            hostBytes: 512 * gib,
-            cacheLimitBytes: 2 * gib,
-            memoryLimitBytes: 48 * gib,
-            footprintCeilingBytes: 48 * gib
-        )
+            #expect(
+                MLXServerMemoryGuard.classify(
+                    snapshot: .init(
+                        metalBytes: 18 * gib,
+                        physFootprintBytes: 20 * gib,
+                        vmPressureLevel: 1,
+                        compressorSegmentTotal: 100,
+                        compressorSegmentLimit: 1000
+                    ),
+                    config: cfg
+                ) == .ok
+            )
 
-        #expect(
-            MLXServerMemoryGuard.classify(
+            if case .warn = MLXServerMemoryGuard.classify(
                 snapshot: .init(
                     metalBytes: 18 * gib,
-                    physFootprintBytes: 20 * gib,
                     vmPressureLevel: 1,
-                    compressorSegmentTotal: 100,
+                    compressorSegmentTotal: 520,
                     compressorSegmentLimit: 1000
                 ),
                 config: cfg
-            ) == .ok
-        )
+            ) {
+            } else {
+                Issue.record("Expected .warn at 52% compressor segments")
+            }
 
-        if case .warn = MLXServerMemoryGuard.classify(
-            snapshot: .init(
-                metalBytes: 18 * gib,
-                vmPressureLevel: 1,
-                compressorSegmentTotal: 520,
-                compressorSegmentLimit: 1000
-            ),
-            config: cfg
-        ) {
-        } else {
-            Issue.record("Expected .warn at 52% compressor segments")
-        }
-
-        if case .critical = MLXServerMemoryGuard.classify(
-            snapshot: .init(
-                metalBytes: 18 * gib,
-                vmPressureLevel: 1,
-                compressorSegmentTotal: 780,
-                compressorSegmentLimit: 1000
-            ),
-            config: cfg
-        ) {
-        } else {
-            Issue.record("Expected .critical at 78% compressor segments")
-        }
-
-        if case .critical = MLXServerMemoryGuard.classify(
-            snapshot: .init(
-                metalBytes: 18 * gib,
-                vmPressureLevel: 4,
-                compressorSegmentTotal: 10,
-                compressorSegmentLimit: 1000
-            ),
-            config: cfg
-        ) {
-        } else {
-            Issue.record("Expected .critical at Darwin vm_pressure_level=4")
-        }
-
-        if case .critical(let reason) = MLXServerMemoryGuard.classify(
-            snapshot: .init(
-                metalBytes: 0,
-                physFootprintBytes: 52 * gib,
-                vmPressureLevel: 1,
-                compressorSegmentTotal: 0,
-                compressorSegmentLimit: 1000
-            ),
-            config: cfg
-        ) {
-            #expect(reason.contains("phys_footprint="))
-        } else {
-            Issue.record("Expected .critical when kernel phys_footprint exceeds ceiling")
-        }
-
-        if case .critical(let reason) = MLXServerMemoryGuard.classify(
-            snapshot: .init(
-                metalBytes: 50 * gib,
-                vmPressureLevel: 1,
-                compressorSegmentTotal: 0,
-                compressorSegmentLimit: 1000
-            ),
-            config: cfg
-        ) {
-            #expect(reason.contains("metal_footprint="))
-        } else {
-            Issue.record("Expected .critical when Metal footprint exceeds ceiling")
-        }
-
-        if case .warn(let reason) = MLXServerMemoryGuard.classify(
-            snapshot: .init(
-                metalBytes: 38 * gib,
-                vmPressureLevel: 0,
-                compressorSegmentTotal: 0,
-                compressorSegmentLimit: 1000
-            ),
-            config: cfg
-        ) {
-            #expect(reason.contains("metal_footprint="))
-        } else {
-            Issue.record("Expected .warn when Metal footprint reaches 75% of ceiling")
-        }
-    }
-
-    @Test("Critical kernel verdict triggers onCritical directly without invoking onWarn or Metal sampler")
-    func criticalPathIsLockFreeAndSkipsOnWarn() {
-        let cfg = MLXServerMemoryGuard.Config(
-            hostBytes: 512 * gib,
-            cacheLimitBytes: 2 * gib,
-            memoryLimitBytes: 48 * gib,
-            footprintCeilingBytes: 48 * gib
-        )
-
-        final class FlagBox: @unchecked Sendable {
-            var warnCalled = false
-            var criticalReason: String?
-            var metalSamplerCalled = false
-        }
-        let box = FlagBox()
-
-        let guardInstance = MLXServerMemoryGuard(
-            config: cfg,
-            onWarn: { _ in box.warnCalled = true },
-            onCritical: { reason in box.criticalReason = reason }
-        )
-
-        let verdict = guardInstance.evaluatePollStep(
-            kernelSample: {
-                .init(
-                    metalBytes: 0,
-                    physFootprintBytes: 60 * gib,
+            if case .critical = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 18 * gib,
                     vmPressureLevel: 1,
+                    compressorSegmentTotal: 780,
+                    compressorSegmentLimit: 1000
+                ),
+                config: cfg
+            ) {
+            } else {
+                Issue.record("Expected .critical at 78% compressor segments")
+            }
+
+            if case .critical = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 18 * gib,
+                    vmPressureLevel: 4,
                     compressorSegmentTotal: 10,
                     compressorSegmentLimit: 1000
-                )
-            },
-            metalBytesSample: {
-                box.metalSamplerCalled = true
-                return 0
+                ),
+                config: cfg
+            ) {
+            } else {
+                Issue.record("Expected .critical at Darwin vm_pressure_level=4")
             }
-        )
 
-        if case .critical = verdict {
-        } else {
-            Issue.record("Expected .critical verdict from kernel phys_footprint")
+            if case .critical(let reason) = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 0,
+                    physFootprintBytes: 52 * gib,
+                    vmPressureLevel: 1,
+                    compressorSegmentTotal: 0,
+                    compressorSegmentLimit: 1000
+                ),
+                config: cfg
+            ) {
+                #expect(reason.contains("phys_footprint="))
+            } else {
+                Issue.record("Expected .critical when kernel phys_footprint exceeds ceiling")
+            }
+
+            if case .critical(let reason) = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 50 * gib,
+                    vmPressureLevel: 1,
+                    compressorSegmentTotal: 0,
+                    compressorSegmentLimit: 1000
+                ),
+                config: cfg
+            ) {
+                #expect(reason.contains("metal_footprint="))
+            } else {
+                Issue.record("Expected .critical when Metal footprint exceeds ceiling")
+            }
+
+            if case .warn(let reason) = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 38 * gib,
+                    vmPressureLevel: 0,
+                    compressorSegmentTotal: 0,
+                    compressorSegmentLimit: 1000
+                ),
+                config: cfg
+            ) {
+                #expect(reason.contains("metal_footprint="))
+            } else {
+                Issue.record("Expected .warn when Metal footprint reaches 75% of ceiling")
+            }
         }
-        #expect(!box.warnCalled)
-        #expect(!box.metalSamplerCalled)
-        #expect(box.criticalReason?.contains("phys_footprint=") == true)
-    }
 
-    #if canImport(Darwin)
+        @Test(
+            "Critical kernel verdict triggers onCritical directly without invoking onWarn or Metal sampler"
+        )
+        func criticalPathIsLockFreeAndSkipsOnWarn() {
+            let cfg = MLXServerMemoryGuard.Config(
+                hostBytes: 512 * gib,
+                cacheLimitBytes: 2 * gib,
+                memoryLimitBytes: 48 * gib,
+                footprintCeilingBytes: 48 * gib
+            )
+
+            final class FlagBox: @unchecked Sendable {
+                var warnCalled = false
+                var criticalReason: String?
+                var metalSamplerCalled = false
+            }
+            let box = FlagBox()
+
+            let guardInstance = MLXServerMemoryGuard(
+                config: cfg,
+                onWarn: { _ in box.warnCalled = true },
+                onCritical: { reason in box.criticalReason = reason }
+            )
+
+            let verdict = guardInstance.evaluatePollStep(
+                kernelSample: {
+                    .init(
+                        metalBytes: 0,
+                        physFootprintBytes: 60 * gib,
+                        vmPressureLevel: 1,
+                        compressorSegmentTotal: 10,
+                        compressorSegmentLimit: 1000
+                    )
+                },
+                metalBytesSample: {
+                    box.metalSamplerCalled = true
+                    return 0
+                }
+            )
+
+            if case .critical = verdict {
+            } else {
+                Issue.record("Expected .critical verdict from kernel phys_footprint")
+            }
+            #expect(!box.warnCalled)
+            #expect(!box.metalSamplerCalled)
+            #expect(box.criticalReason?.contains("phys_footprint=") == true)
+        }
+
+        #if canImport(Darwin)
         @Test("Darwin proc_pid_rusage reports positive process physical footprint")
         func darwinProcessFootprintReadsLive() {
             let footprint = MLXServerMemoryGuard.readProcessFootprintBytes()
             #expect((footprint ?? 0) > 0)
         }
-    #endif
+        #endif
+    }
 }

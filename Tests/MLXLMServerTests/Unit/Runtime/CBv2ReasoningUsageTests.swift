@@ -68,6 +68,20 @@ extension UnitTests {
             #expect(counter == nil)
         }
 
+        @Test func nonStreamingResponsesPreserveReasoningTokensUsage() async throws {
+            let service = MLXOpenAIService(engine: ReasoningUsageFixtureEngine())
+            let response = try await service.createResponse(
+                request: .init(
+                    model: "qwen4-fixture",
+                    input: .text("17 * 19"),
+                    reasoning: .init(effort: "medium")
+                )
+            )
+            #expect(response.usage?.inputTokens == 33)
+            #expect(response.usage?.outputTokens == 128)
+            #expect(response.usage?.outputTokensDetails.reasoningTokens == 64)
+        }
+
         private struct MarkerTokenizer: Tokenizer {
             var hasAtomicClose = true
             private var vocabulary: [Int: String] {
@@ -110,6 +124,41 @@ extension UnitTests {
             }
 
             func newCache(parameters: GenerateParameters?) -> [KVCache] { [] }
+        }
+
+        private struct ReasoningUsageFixtureEngine: MLXServerEngine {
+            func availableModels() async throws -> [MLXServerModel] { [.init(id: "qwen4-fixture")] }
+            func streamChatCompletion(
+                request: OpenAIChatCompletionRequest
+            ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    continuation.yield(.parsed(.init(content: "", reasoningContent: "thinking")))
+                    continuation.yield(.parsed(.init(content: "323", reasoningContent: nil)))
+                    continuation.yield(
+                        .info(
+                            .init(
+                                promptTokens: 33,
+                                completionTokens: 128,
+                                promptTime: 0.05,
+                                generationTime: 0.5,
+                                stopReason: "stop",
+                                cachedPromptTokens: 0,
+                                reasoningTokens: 64
+                            )
+                        )
+                    )
+                    continuation.finish()
+                }
+            }
+            func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
+                .init(tokens: [])
+            }
+            func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
+                .init(text: "")
+            }
+            func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
+                .init(tokens: [])
+            }
         }
     }
 }

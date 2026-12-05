@@ -847,4 +847,46 @@ final class CBv2VideoSeamTests: XCTestCase {
         let vlm = try makeTinyVLM(configJSON: json)
         XCTAssertEqual(vlm.videoPlaceholderTokenId, 258_884)
     }
+
+    func testImageDetailBudgetScalesRetinaFrameAndScattersCleanly() async throws {
+        let prodProcJSON = """
+            {
+                "processor_class": "Gemma4Processor",
+                "patch_size": 16,
+                "max_soft_tokens": 280,
+                "pooling_kernel_size": 3,
+                "image_seq_length": 280,
+                "boi_token_id": \(Self.boiTokenId),
+                "eoi_token_id": \(Self.eoiTokenId),
+                "video_processor": { "max_soft_tokens": 70 }
+            }
+            """
+        let procConfig = try JSONDecoder().decode(
+            MLXVLM.Gemma4ProcessorConfiguration.self, from: Data(prodProcJSON.utf8))
+        XCTAssertEqual(procConfig.imageSoftTokenBudget(forDetail: nil), 280)
+        XCTAssertEqual(procConfig.imageSoftTokenBudget(forDetail: "auto"), 280)
+        XCTAssertEqual(procConfig.imageSoftTokenBudget(forDetail: "high"), 560)
+        XCTAssertEqual(procConfig.imageSoftTokenBudget(forDetail: "low"), 140)
+
+        let retina = CIImage(color: CIColor(red: 0.2, green: 0.4, blue: 0.8))
+            .cropped(to: CGRect(x: 0, y: 0, width: 4096, height: 2304))
+        let processor = MLXVLM.Gemma4Processor(procConfig, tokenizer: Gemma4VideoStubTokenizer())
+        let images: [UserInput.Image] = [
+            .init(source: .ciImage(retina), detail: nil),
+            .init(source: .ciImage(retina), detail: "high"),
+            .init(source: .ciImage(retina), detail: "low"),
+        ]
+        let prepared = try await processor.prepare(
+            input: UserInput(chat: [.user("ocr frame", images: images)]))
+        let imageBatch = try XCTUnwrap(prepared.image)
+        XCTAssertEqual(imageBatch.outputLengths, [280, 560, 140])
+        let spans = placeholderRuns(
+            in: promptTokens(of: prepared), id: Gemma4VideoStubTokenizer.imageMarkerId)
+        XCTAssertEqual(spans.count, 3)
+        XCTAssertEqual(spans[0].length, 264)
+        XCTAssertEqual(spans[1].length, 527)
+        XCTAssertLessThanOrEqual(spans[2].length, 140)
+        XCTAssertGreaterThan(spans[1].length, spans[0].length)
+        XCTAssertLessThan(spans[2].length, spans[0].length)
+    }
 }
