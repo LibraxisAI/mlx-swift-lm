@@ -501,7 +501,8 @@ final class CBv2MTPDepthController {
             else { break }
             supported = position
         }
-        return min(maxDepth, max(1, supported + 1))
+        let trustedFloor = min(maxDepth, state.acceptance.frontier + 1)
+        return max(trustedFloor, min(min(maxDepth, 5), max(1, supported + 1)))
     }
 
     private func decide(

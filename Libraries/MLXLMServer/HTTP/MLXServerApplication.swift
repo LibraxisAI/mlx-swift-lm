@@ -90,7 +90,13 @@ public enum MLXServerApplication {
             try jsonResponse(ServerHealthResponse())
         }
         router.get("/props") { _, _ async throws -> Response in
-            try jsonResponse(ServerPropsResponse(engine: engineCapabilities))
+            let caps: ServerEngineCapabilities?
+            if let engineCapabilities {
+                caps = engineCapabilities
+            } else {
+                caps = await service.metricsSnapshot().engine
+            }
+            return try jsonResponse(ServerPropsResponse(engine: caps))
         }
         router.get("/metrics") { _, _ async -> Response in
             textResponse(await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")

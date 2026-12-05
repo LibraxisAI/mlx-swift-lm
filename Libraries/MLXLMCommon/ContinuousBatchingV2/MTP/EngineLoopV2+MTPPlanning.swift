@@ -449,10 +449,9 @@ extension EngineLoopV2 {
     /// Select one controller depth for all decode rows in the scheduler plan.
     /// Chunked-prefill neighbors do not change the controller batch bucket.
     func beginMTPPlan() {
-        guard let mtp else { return }
         let rows = mtpPlanDecodeRows()
-        let telemetry = runtimeTelemetryCounters
-        telemetry.setActiveDecodeRows(rows.count)
+        runtimeTelemetryCounters.setActiveDecodeRows(rows.count)
+        guard let mtp else { return }
         let batchRows = CBv2StepProfiler.time("v2.plan.mtp.batchRows") { mtpDraftBatchRows(rows) }
         let withinBatchGate = batchRows.count <= mtp.config.maxSpeculativeBatch
         let canSpeculate = CBv2StepProfiler.time("v2.plan.mtp.canSpeculate") {
