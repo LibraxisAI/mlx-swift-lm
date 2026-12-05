@@ -3,6 +3,7 @@
 import Foundation
 import Hummingbird
 import Jinja
+import MLXLMCommon
 
 public struct ServerHealthResponse: Codable, Sendable, Equatable {
     public var status: String
@@ -41,6 +42,7 @@ public struct ServerPropsResponse: Codable, Sendable, Equatable {
 public enum MLXServerApplication {
     public static func buildRouter(service: MLXOpenAIService) -> Router<BasicRequestContext> {
         let router = Router()
+        router.middlewares.add(ServerErrorMiddleware())
 
         router.get("/health") { _, _ async throws -> Response in
             try jsonResponse(ServerHealthResponse())
@@ -61,7 +63,6 @@ public enum MLXServerApplication {
             try jsonResponse(try await service.availableModels())
         }
 
-        router.middlewares.add(ChatTemplateErrorMiddleware())
         registerChatRoutes(router, service: service)
         registerCompletionRoutes(router, service: service)
         registerResponseRoutes(router, service: service)
@@ -316,7 +317,7 @@ private struct JSONBodyTooLarge: HTTPResponseError {
     }
 }
 
-private struct ChatTemplateErrorMiddleware: RouterMiddleware {
+private struct ServerErrorMiddleware: RouterMiddleware {
     func handle(
         _ request: Request,
         context: BasicRequestContext,
@@ -324,6 +325,8 @@ private struct ChatTemplateErrorMiddleware: RouterMiddleware {
     ) async throws -> Response {
         do {
             return try await next(request, context)
+        } catch let error where error is any HTTPResponseError || error is CancellationError {
+            throw error
         } catch let error as Jinja.TemplateException {
             // Jinja 2.3.6 exposes the exception type but keeps its message internal.
             let message = Mirror(reflecting: error).descendant("message") as? String
@@ -333,7 +336,73 @@ private struct ChatTemplateErrorMiddleware: RouterMiddleware {
                     type: "invalid_request_error"),
                 status: .badRequest
             )
+        } catch CBv2KVError.capacityExhausted(let needed, let available) {
+            if MLXCBv2ServerEngineError.isTemporaryCapacityRejection(
+                needed: needed, available: available)
+            {
+                var response = try jsonResponse(
+                    OpenAIErrorResponse(
+                        message: "The batching engine is busy. Please retry.",
+                        code: "server_busy"),
+                    status: .serviceUnavailable)
+                response.headers[.retryAfter] = "5"
+                return response
+            }
+            return try contextLengthResponse(
+                "The request exceeds the KV admission capacity of "
+                    + "\(MLXCBv2ServerEngineError.capacityInMiB(available)).")
+        } catch let error as MLXCBv2ServerEngineError {
+            if case .contextLengthExceeded = error {
+                return try contextLengthResponse(error.localizedDescription)
+            }
+            return try jsonResponse(
+                OpenAIErrorResponse(message: error.localizedDescription),
+                status: .internalServerError)
+        } catch CBv2MultimodalError.spanTooLong(let tokens, let limit) {
+            return try jsonResponse(
+                OpenAIErrorResponse(
+                    message:
+                        "A media span uses \(tokens) tokens, exceeding the \(limit)-token span limit.",
+                    type: "invalid_request_error"),
+                status: .badRequest)
+        } catch CBv2MultimodalError.invalidSpans {
+            return try jsonResponse(
+                OpenAIErrorResponse(
+                    message: "The request contains invalid media spans.",
+                    type: "invalid_request_error"),
+                status: .badRequest)
+        } catch CBv2MultimodalError.unsupportedModel, CBv2MultimodalError.unsupportedBackend {
+            return try jsonResponse(
+                OpenAIErrorResponse(
+                    message: "The selected model or backend cannot process this media.",
+                    type: "invalid_request_error"),
+                status: .badRequest)
+        } catch {
+            logUnhandled(error, request: request, context: context)
+            return try jsonResponse(
+                OpenAIErrorResponse(message: "Internal server error"), status: .internalServerError)
         }
+    }
+
+    private func contextLengthResponse(_ message: String) throws -> Response {
+        try jsonResponse(
+            OpenAIErrorResponse(
+                message: message, type: "invalid_request_error", code: "context_length_exceeded"),
+            status: .badRequest)
+    }
+
+    private func logUnhandled(_ error: any Error, request: Request, context: BasicRequestContext) {
+        let path = context.endpointPath ?? request.uri.path
+        let type = String(describing: Swift.type(of: error))
+        // Arbitrary error descriptions may embed model input. Keep only the numeric error code.
+        let description = "Unexpected error (code \((error as NSError).code))"
+        let line =
+            "mlx-server: unhandled error on \(request.method.rawValue) \(path): \(type): \(description)"
+        let sanitized = line.components(
+            separatedBy: CharacterSet.controlCharacters.union(.newlines)
+        )
+        .joined(separator: " ")
+        try? FileHandle.standardError.write(contentsOf: Data((sanitized + "\n").utf8))
     }
 }
 

@@ -9,6 +9,7 @@ import MLXVLM
 /// ContinuousBatchingV2 serving for text and hybrid models with native cache geometry.
 public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     private static let defaultKVCacheBytes = 4 << 30
+    private static let minimumDefaultOutputTokens = 256
 
     private let fallback: MLXModelContainerEngine
     private let engine: EngineV2?
@@ -232,12 +233,23 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
         try await fallback.validateToolParserOverride(for: request)
         let userInput = try fallback.prepareUserInput(for: request)
-        let maxTokens = MLXLMServer.resolvedOutputTokenLimit(request.maxTokens)
         let effort = try MLXModelContainerEngine.reasoningEffort(for: request)
         let guided = fallback.guided
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)
+            guard
+                let maxTokens = Self.fittingOutputTokenLimit(
+                    request.maxTokens,
+                    fits: { limit in
+                        (try? engine.requireRequestCanEverFit(
+                            promptTokenCount: promptTokens.count, maxTokens: limit)) != nil
+                    })
+            else {
+                throw MLXCBv2ServerEngineError.contextLengthExceeded(
+                    promptTokens: promptTokens.count, maxTokens: Self.minimumDefaultOutputTokens,
+                    capacityBytes: engine.admissibleKVBytesCapacity)
+            }
             let multimodal = try Self.prepareCausalMultimodalInput(
                 for: input, promptTokens: promptTokens, model: context.model, hasMedia: hasMedia)
             let format = context.configuration.toolCallFormat ?? .json
@@ -253,6 +265,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     fallbackTokenID: primaryEOS)
                 return PreparedRequest(
                     promptTokens: promptTokens,
+                    maxTokens: maxTokens,
                     multimodal: multimodal,
                     stopTokens: [primaryEOS],
                     stopStrings: [],
@@ -273,6 +286,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 .union(request.stop ?? []).sorted()
             return PreparedRequest(
                 promptTokens: promptTokens,
+                maxTokens: maxTokens,
                 multimodal: multimodal,
                 stopTokens: stopTokens,
                 stopStrings: stopStrings,
@@ -295,14 +309,24 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             id: id,
             promptTokens: prepared.promptTokens,
             sampling: Self.sampling(for: request),
-            maxTokens: maxTokens,
+            maxTokens: prepared.maxTokens,
             stopTokens: prepared.stopTokens,
             stopStrings: prepared.stopStrings,
             prefixCacheEnabled: prepared.multimodal == nil && prefixCacheEnabled,
             multimodal: prepared.multimodal,
             tokenConstraint: prepared.tokenConstraint)
         cbv2Request.reasoningBudget = prepared.reasoningBudget
-        let events = try engine.submit(cbv2Request)
+        let events: AsyncStream<CBv2Event>
+        do {
+            events = try engine.submit(cbv2Request)
+        } catch CBv2KVError.capacityExhausted(let needed, let available)
+            where !MLXCBv2ServerEngineError.isTemporaryCapacityRejection(
+                needed: needed, available: available)
+        {
+            throw MLXCBv2ServerEngineError.contextLengthExceeded(
+                promptTokens: prepared.promptTokens.count, maxTokens: prepared.maxTokens,
+                capacityBytes: available)
+        }
         let toolHandler = prepared.tokenConstraint == nil && request.tools?.isEmpty == false
             ? BatchedToolStreamHandler(
                 format: prepared.toolFormat,
@@ -449,6 +473,26 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         if let model = model as? Qwen4Exp { return Hooks(model.cbv2LanguageModel) }
         if let model = model as? GPTOSSModel { return Hooks(model) }
         return nil
+    }
+
+    static func fittingOutputTokenLimit(_ requested: Int?, fits: (Int) -> Bool) -> Int? {
+        if let requested { return requested }
+        let defaultLimit = MLXLMServer.resolvedOutputTokenLimit(nil)
+        if fits(defaultLimit) { return defaultLimit }
+        guard fits(minimumDefaultOutputTokens) else { return nil }
+
+        // Admission charges are nondecreasing as the output budget grows.
+        var lower = minimumDefaultOutputTokens
+        var upper = defaultLimit
+        while upper - lower > 1 {
+            let candidate = lower + (upper - lower) / 2
+            if fits(candidate) {
+                lower = candidate
+            } else {
+                upper = candidate
+            }
+        }
+        return lower
     }
 
     private static func prepareCausalMultimodalInput(
@@ -746,6 +790,7 @@ private extension MLXCBv2ServerEngine {
 
     struct PreparedRequest: Sendable {
         let promptTokens: [Int]
+        let maxTokens: Int
         let multimodal: CBv2MultimodalInput?
         let stopTokens: Set<Int>
         let stopStrings: [String]
@@ -769,14 +814,27 @@ private extension MLXCBv2ServerEngine {
     }
 }
 
-private enum MLXCBv2ServerEngineError: LocalizedError {
+enum MLXCBv2ServerEngineError: LocalizedError {
+    case contextLengthExceeded(promptTokens: Int, maxTokens: Int, capacityBytes: Int)
     case invalidKVCacheMB(Int)
     case missingEOSToken
     case missingTerminalEvent
     case engine(String)
 
+    static func isTemporaryCapacityRejection(needed: Int, available: Int) -> Bool {
+        // EngineV2 uses this sentinel for submit refusals outside the fit check.
+        needed == 1 && available == 0
+    }
+
+    static func capacityInMiB(_ bytes: Int) -> String {
+        String(format: "%.2f MiB", Double(max(0, bytes)) / 1_048_576)
+    }
+
     var errorDescription: String? {
         switch self {
+        case .contextLengthExceeded(let promptTokens, let maxTokens, let capacityBytes):
+            "The prompt uses \(promptTokens) tokens with an output budget of \(maxTokens) tokens. "
+                + "Together they exceed the KV admission capacity of \(Self.capacityInMiB(capacityBytes))."
         case .invalidKVCacheMB(let value): "kvCacheMB must be a positive number of MiB, got \(value)."
         case .missingEOSToken: "The loaded model does not define an EOS token."
         case .missingTerminalEvent: "The batching stream ended without a terminal event."
