@@ -322,7 +322,11 @@ public enum MLXServerApplication {
 }
 
 private struct JSONBodyContext: ChildRequestContext {
-    static let maxUploadMiB = 64
+    static var maxUploadMiB: Int {
+        ProcessInfo.processInfo.environment["MLX_SERVER_MAX_UPLOAD_MIB"]
+            .flatMap(Int.init)
+            .map { max(1, $0) } ?? 64
+    }
 
     var coreContext: CoreRequestContextStorage
     var maxUploadSize: Int { Self.maxUploadMiB * 1024 * 1024 }

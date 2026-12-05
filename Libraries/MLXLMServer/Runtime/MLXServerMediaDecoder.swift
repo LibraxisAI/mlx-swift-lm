@@ -26,12 +26,17 @@ extension MLXModelContainerEngineError {
 }
 
 enum MLXServerMediaDecoder {
-    private static let maxImageCount = 16
+    static var maxImageCount: Int {
+        ProcessInfo.processInfo.environment["MLX_SERVER_MAX_IMAGE_COUNT"]
+            .flatMap(Int.init)
+            .map { max(1, $0) } ?? 64
+    }
     private static let maxImageBytes = 25 * 1024 * 1024
     private static let maxBase64Bytes = ((maxImageBytes + 2) / 3) * 4
     private static let imageTypes: Set<String> = ["png", "jpeg", "jpg", "webp", "gif"]
 
     static func imagesByMessage(_ messages: [OpenAIChatMessage]) throws -> [[UserInput.Image]] {
+        let imageLimit = maxImageCount
         var count = 0
         let specsByMessage = try messages.map { message in
             guard case .parts(let parts) = message.content else {
@@ -41,14 +46,14 @@ enum MLXServerMediaDecoder {
                 switch part {
                 case .imageURL(let url):
                     count += 1
-                    guard count <= maxImageCount else {
-                        throw invalid("A request may contain at most 16 images.")
+                    guard count <= imageLimit else {
+                        throw invalid("A request may contain at most \(imageLimit) images.")
                     }
                     return (url, nil)
                 case .imageURLDetail(let url, let detail):
                     count += 1
-                    guard count <= maxImageCount else {
-                        throw invalid("A request may contain at most 16 images.")
+                    guard count <= imageLimit else {
+                        throw invalid("A request may contain at most \(imageLimit) images.")
                     }
                     return (url, detail)
                 case .videoURL, .inputAudio:

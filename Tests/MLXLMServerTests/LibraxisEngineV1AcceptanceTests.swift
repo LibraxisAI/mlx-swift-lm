@@ -62,9 +62,19 @@ struct LibraxisEngineV1AcceptanceTests {
         #expect(decoded.count == 1)
         #expect(decoded[0].count == 1)
 
-        // > 16 images rejected
-        let seventeen = Array(repeating: OpenAIContentPart.imageURL(Self.tinyPNGDataURI), count: 17)
-        let tooMany = OpenAIChatMessage(role: .user, content: .parts(seventeen))
+        // 20-image high-detail batch accepted
+        let twenty = Array(
+            repeating: OpenAIContentPart.imageURLDetail(Self.tinyPNGDataURI, detail: "high"),
+            count: 20)
+        let batchMsg = OpenAIChatMessage(role: .user, content: .parts(twenty))
+        let decodedBatch = try MLXServerMediaDecoder.imagesByMessage([batchMsg])
+        #expect(decodedBatch.count == 1)
+        #expect(decodedBatch[0].count == 20)
+        #expect(decodedBatch[0].allSatisfy { $0.detail == "high" })
+
+        // > 64 images rejected
+        let sixtyFive = Array(repeating: OpenAIContentPart.imageURL(Self.tinyPNGDataURI), count: 65)
+        let tooMany = OpenAIChatMessage(role: .user, content: .parts(sixtyFive))
         #expect(throws: Error.self) {
             _ = try MLXServerMediaDecoder.imagesByMessage([tooMany])
         }
