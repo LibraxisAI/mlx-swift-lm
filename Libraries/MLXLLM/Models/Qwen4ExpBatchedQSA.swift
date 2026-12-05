@@ -43,7 +43,7 @@ extension Qwen4ExpModel: CBv2Qwen4BatchCapabilityConfiguring {
 /// The model owns the policy, not a particular provider preparation. First
 /// installation OR first real forward seals it. Same-value reuse performs no
 /// writes; a competing configuration fails before any live layer can change.
-final class Qwen4ExpBatchedQSAPolicyState {
+final class Qwen4ExpBatchedQSAPolicyState: @unchecked Sendable {
     private let lock = NSLock()
     private var sealed: Bool?
 
@@ -72,45 +72,185 @@ final class Qwen4ExpBatchedQSAPolicyState {
 
 /// Experimental multirow QSA. Production admission uses this same exact
 /// opt-in spelling; absence never enables an unqualified batching path.
-enum Qwen4ExpBatchedQSA {
+enum Qwen4ExpBatchedQSA: Sendable {
     static let environmentKey = "DARKBLOOM_QWEN4_BATCHED_QSA"
 
     static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
         environment[environmentKey] == "1"
     }
 
+    private static func hasValidShape(_ positions: MLXArray, batch: Int, length: Int) -> Bool {
+        (positions.ndim == 2 && positions.shape == [batch, length])
+            || (positions.ndim == 3 && positions.shape == [3, batch, length])
+    }
+
+    private static func sliceRow(_ positions: MLXArray, row: Int) -> MLXArray {
+        positions.ndim == 2
+            ? positions[row ..< row + 1, 0...]
+            : positions[0..., row ..< row + 1, 0...]
+    }
+
     /// Text positions are [B,L]; M-RoPE positions are [3,B,L]. Preserve the
     /// request's complete three-plane slice, including non-text history.
     static func positions(_ positions: MLXArray?, row: Int, batch: Int, length: Int) -> MLXArray? {
+        precondition((1 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(batch))
+        precondition(row >= 0 && row < batch && length > 0)
         // The engine's rectangular fill is not permission to switch a text
         // request from its original offset-based RoPE to explicit M-RoPE.
         // Never infer absence by comparing plane values: genuine media
         // decode positions may also have three identical planes.
-        if CBv2Qwen4PositionScope.explicitPosition(row: row, batch: batch) == false {
+        let explicit = CBv2Qwen4PositionScope.explicitPosition(row: row, batch: batch)
+        if explicit == false {
             return nil
         }
-        guard let positions else { return nil }
-        precondition(row >= 0 && row < batch)
-        if positions.ndim == 2, positions.shape == [batch, length] {
-            return positions[row ..< row + 1, 0...]
+        guard let positions else {
+            precondition(
+                explicit != true,
+                "Qwen4 batched row requires explicit positions from CBv2Qwen4PositionScope")
+            return nil
         }
-        precondition(positions.ndim == 3 && positions.shape == [3, batch, length],
-                     "Qwen4 batched positions must retain a distinct request axis")
-        return positions[0..., row ..< row + 1, 0...]
+        precondition(
+            hasValidShape(positions, batch: batch, length: length),
+            "Qwen4 batched positions must retain a distinct request axis")
+        return sliceRow(positions, row: row)
+    }
+
+    /// Pre-slice every cohort row's position payload before opening a batch scope.
+    static func validatedRowPositions(
+        _ positions: MLXArray?, batch: Int, length: Int
+    ) -> [MLXArray?]? {
+        guard (1 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(batch), length > 0 else {
+            return nil
+        }
+        if let positions, !hasValidShape(positions, batch: batch, length: length) {
+            return nil
+        }
+        var sliced: [MLXArray?] = []
+        sliced.reserveCapacity(batch)
+        for row in 0 ..< batch {
+            let explicit = CBv2Qwen4PositionScope.explicitPosition(row: row, batch: batch)
+            if explicit == false {
+                sliced.append(nil)
+            } else if let positions {
+                sliced.append(sliceRow(positions, row: row))
+            } else {
+                guard explicit != true else { return nil }
+                sliced.append(nil)
+            }
+        }
+        return sliced
+    }
+
+    /// Execute a multirow QSA cohort atomically across `scope`. A write fault on
+    /// any row rejects the cohort before partial offsets or indexer state commit.
+    static func executeCohort(
+        scope: CBv2Qwen4BatchScope,
+        parentCache: any CBv2AttendingLayerCache,
+        keys: MLXArray,
+        values: MLXArray,
+        rowPositions: [MLXArray?],
+        length: Int,
+        attendRow: (
+            _ row: Int,
+            _ rowCache: any CBv2AttendingLayerCache & CBv2Qwen4GatheredCache,
+            _ rowPositionIds: MLXArray?
+        ) -> MLXArray
+    ) -> MLXArray? {
+        let batch = scope.caches.count
+        precondition(batch >= 2 && batch <= CBv2Qwen4BatchPolicy.maximumCandidateRows)
+        precondition(rowPositions.count == batch && length > 0)
+        precondition(keys.dim(0) == batch && values.dim(0) == batch)
+
+        func hasAnyFault() -> Bool {
+            if (parentCache as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true {
+                return true
+            }
+            return scope.caches.contains(where: { $0.qwen4HasWriteFault })
+        }
+
+        func abortScope() {
+            if scope.caches.contains(where: { $0.qwen4HasWriteFault }) {
+                _ = scope.finish(length: length)
+            }
+        }
+
+        if hasAnyFault() {
+            abortScope()
+            return nil
+        }
+        for row in 0 ..< batch {
+            let slice = row ..< row + 1
+            guard scope.caches[row].qwen4ValidateProjectedKV(keys: keys[slice], values: values[slice]),
+                !hasAnyFault()
+            else {
+                abortScope()
+                return nil
+            }
+        }
+
+        var rows: [MLXArray] = []
+        rows.reserveCapacity(batch)
+        for row in 0 ..< batch {
+            if hasAnyFault() {
+                abortScope()
+                return nil
+            }
+            let rowOutput = attendRow(row, scope.caches[row], rowPositions[row])
+            if hasAnyFault() {
+                abortScope()
+                return nil
+            }
+            rows.append(rowOutput)
+        }
+
+        guard !hasAnyFault(), scope.finish(length: length) else {
+            return nil
+        }
+        for rowCache in scope.caches {
+            if let layer = rowCache as? CBv2LayerCache, layer.rows.count == 1 {
+                CBv2Qwen4IndexerBind.harvest(rowCache, into: layer.rows[0])
+            } else if let layer = rowCache as? PagedLayerCache, layer.rows.count == 1 {
+                CBv2Qwen4IndexerBind.harvest(rowCache, into: layer.rows[0])
+            }
+        }
+        Qwen4ExpBatchedQSAInvocation.record(batch: batch)
+        return concatenated(rows, axis: 0)
     }
 }
 
-/// Counts actual multirow attention execution, not clients or scheduler
+/// Counts singleton and multirow attention execution, not clients or scheduler
 /// assignments. No tokens, request identifiers, arrays, or timers retained.
-public enum Qwen4ExpBatchedQSAInvocation {
+public enum Qwen4ExpBatchedQSAInvocation: Sendable {
+    public struct Diagnostics: Sendable, Equatable {
+        public let singletonDispatches: Int
+        public let batchedDispatches: Int
+        public let maxCohortRows: Int
+
+        public init(singletonDispatches: Int, batchedDispatches: Int, maxCohortRows: Int) {
+            self.singletonDispatches = singletonDispatches
+            self.batchedDispatches = batchedDispatches
+            self.maxCohortRows = maxCohortRows
+        }
+    }
+
     private static let lock = NSLock()
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4BatchedQSA")
     private static let diagnose = Qwen4ExpEnvironment.snapshot[
         "DARKBLOOM_QWEN4_BATCHED_QSA_DIAGNOSTICS"] == "1"
+    nonisolated(unsafe) private static var singletonCalls = 0
     nonisolated(unsafe) private static var calls = 0
     nonisolated(unsafe) private static var maximumBatch = 0
 
+    static func recordSingleton() {
+        lock.withLock { singletonCalls += 1 }
+    }
+
     static func record(batch: Int) {
+        guard batch > 0 else { return }
+        if batch == 1 {
+            recordSingleton()
+            return
+        }
         lock.lock()
         let newMaximum = batch > maximumBatch
         calls += 1
@@ -131,8 +271,18 @@ public enum Qwen4ExpBatchedQSAInvocation {
         return (calls, maximumBatch)
     }
 
+    public static func diagnostics() -> Diagnostics {
+        lock.lock()
+        defer { lock.unlock() }
+        return Diagnostics(
+            singletonDispatches: singletonCalls,
+            batchedDispatches: calls,
+            maxCohortRows: maximumBatch)
+    }
+
     public static func reset() {
         lock.lock()
+        singletonCalls = 0
         calls = 0
         maximumBatch = 0
         lock.unlock()

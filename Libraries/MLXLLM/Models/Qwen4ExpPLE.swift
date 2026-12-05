@@ -546,6 +546,216 @@ enum Qwen4ExpPLEError: Error, CustomStringConvertible {
     }
 }
 
+/// Estimates Qwen4 PLE table size from checkpoint metadata and safetensors
+/// headers without mapping or reading tensor payloads.
+enum Qwen4ExpPLEMetadata: Sendable {
+    struct Probe: Sendable, Equatable {
+        let estimatedBytes: UInt64?
+        let residentLoadable: Bool
+    }
+
+    static func isShardedPLETensorKey(_ key: String) -> Bool {
+        key.contains(".ngram_embedding.shards.") || key.contains(".ngram_embedding.shard_")
+    }
+
+    static func isResidentLoadablePLETensorKey(_ key: String) -> Bool {
+        key.contains(".ngram_embedding.shards.")
+    }
+
+    static func resolveMonolithicSidecarFile(in directory: URL) throws -> String? {
+        let configURL = directory.appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let extra = root["mlx_lm_extra_tensors"] as? [String: Any],
+            let rawFile = extra["ngram_file"]
+        else { return nil }
+        guard let fileName = rawFile as? String,
+            fileName.count > ".safetensors".count,
+            fileName.rangeOfCharacter(from: .controlCharacters) == nil,
+            !fileName.contains(".."), !fileName.contains("/"), !fileName.contains("\\"),
+            fileName == URL(fileURLWithPath: fileName).lastPathComponent,
+            fileName.hasSuffix(".safetensors")
+        else {
+            throw Qwen4ExpPLEError.safetensors("ngram_file must be a bare .safetensors filename")
+        }
+        return fileName
+    }
+
+    static func probe(at directory: URL) -> Probe {
+        let root = directory.standardizedFileURL
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        let indexURL = root.appendingPathComponent("model.safetensors.index.json")
+        let hasIndex = FileManager.default.fileExists(atPath: indexURL.path)
+
+        if hasIndex {
+            guard let indexData = try? Data(contentsOf: indexURL),
+                let object = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+                let weightMap = object["weight_map"] as? [String: String]
+            else {
+                return Probe(estimatedBytes: nil, residentLoadable: false)
+            }
+            var pleByFile: [String: [String]] = [:]
+            for (key, fileName) in weightMap where isShardedPLETensorKey(key) {
+                pleByFile[fileName, default: []].append(key)
+            }
+            if !pleByFile.isEmpty {
+                var totalBytes: UInt64 = 0
+                var allResidentLoadable = true
+                for (fileName, keys) in pleByFile.sorted(by: { $0.key < $1.key }) {
+                    let shardURL = root.appendingPathComponent(fileName).standardizedFileURL
+                    guard shardURL.path.hasPrefix(rootPrefix),
+                        let header = readSafetensorsHeader(at: shardURL)
+                    else {
+                        return Probe(estimatedBytes: nil, residentLoadable: false)
+                    }
+                    for key in keys {
+                        if !isResidentLoadablePLETensorKey(key) {
+                            allResidentLoadable = false
+                        }
+                        guard let tensorBytes = tensorByteCount(in: header, key: key) else {
+                            return Probe(estimatedBytes: nil, residentLoadable: false)
+                        }
+                        let (next, overflow) = totalBytes.addingReportingOverflow(tensorBytes)
+                        guard !overflow else {
+                            return Probe(estimatedBytes: nil, residentLoadable: false)
+                        }
+                        totalBytes = next
+                    }
+                }
+                return Probe(estimatedBytes: totalBytes, residentLoadable: allResidentLoadable)
+            }
+        }
+
+        let sidecarFile: String?
+        do {
+            sidecarFile = try resolveMonolithicSidecarFile(in: root)
+        } catch {
+            return Probe(estimatedBytes: nil, residentLoadable: false)
+        }
+        if let sidecarFile {
+            let sidecarURL = root.appendingPathComponent(sidecarFile).standardizedFileURL
+            guard sidecarURL.path.hasPrefix(rootPrefix),
+                let header = readSafetensorsHeader(at: sidecarURL)
+            else {
+                return Probe(estimatedBytes: nil, residentLoadable: false)
+            }
+            var totalBytes: UInt64 = 0
+            var matchedKeys = 0
+            for key in header.keys
+            where key != "__metadata__"
+                && (key.hasPrefix("ngram.") || key.contains(".ngram_embedding."))
+            {
+                guard let tensorBytes = tensorByteCount(in: header, key: key) else {
+                    return Probe(estimatedBytes: nil, residentLoadable: false)
+                }
+                let (next, overflow) = totalBytes.addingReportingOverflow(tensorBytes)
+                guard !overflow else {
+                    return Probe(estimatedBytes: nil, residentLoadable: false)
+                }
+                totalBytes = next
+                matchedKeys += 1
+            }
+            return Probe(
+                estimatedBytes: matchedKeys > 0 ? totalBytes : nil,
+                residentLoadable: false)
+        }
+
+        if !hasIndex {
+            let candidates = topLevelSafetensorURLs(in: root)
+            var totalBytes: UInt64 = 0
+            var allResidentLoadable = true
+            var matchedKeys = 0
+            for url in candidates {
+                guard let header = readSafetensorsHeader(at: url) else {
+                    return Probe(estimatedBytes: nil, residentLoadable: false)
+                }
+                for key in header.keys where key != "__metadata__" && isShardedPLETensorKey(key) {
+                    if !isResidentLoadablePLETensorKey(key) {
+                        allResidentLoadable = false
+                    }
+                    guard let tensorBytes = tensorByteCount(in: header, key: key) else {
+                        return Probe(estimatedBytes: nil, residentLoadable: false)
+                    }
+                    let (next, overflow) = totalBytes.addingReportingOverflow(tensorBytes)
+                    guard !overflow else {
+                        return Probe(estimatedBytes: nil, residentLoadable: false)
+                    }
+                    totalBytes = next
+                    matchedKeys += 1
+                }
+            }
+            if matchedKeys > 0 {
+                return Probe(estimatedBytes: totalBytes, residentLoadable: allResidentLoadable)
+            }
+        }
+
+        return Probe(estimatedBytes: nil, residentLoadable: false)
+    }
+
+    private static func topLevelSafetensorURLs(in root: URL) -> [URL] {
+        let contents =
+            (try? FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: nil)) ?? []
+        let present =
+            contents
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for prefix in ["model", "weight"] {
+            let matches = present.filter { $0.lastPathComponent.hasPrefix(prefix) }
+            if !matches.isEmpty { return matches }
+        }
+        return present
+    }
+
+    private static func readSafetensorsHeader(at url: URL) -> [String: Any]? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let lengthData = readExact(from: handle, count: 8) else { return nil }
+        let rawHeaderSize = lengthData.withUnsafeBytes {
+            $0.loadUnaligned(as: UInt64.self).littleEndian
+        }
+        guard rawHeaderSize > 0,
+            rawHeaderSize <= UInt64(Qwen4ExpSafeTensorMMap.maxHeaderBytes),
+            let headerSize = Int(exactly: rawHeaderSize),
+            let headerData = readExact(from: handle, count: headerSize),
+            let header = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any]
+        else { return nil }
+        return header
+    }
+
+    private static func readExact(from handle: FileHandle, count: Int) -> Data? {
+        guard count >= 0 else { return nil }
+        if count == 0 { return Data() }
+        var buffer = Data()
+        buffer.reserveCapacity(count)
+        while buffer.count < count {
+            guard let chunk = try? handle.read(upToCount: count - buffer.count), !chunk.isEmpty
+            else { return nil }
+            buffer.append(chunk)
+        }
+        return buffer
+    }
+
+    private static func tensorByteCount(in header: [String: Any], key: String) -> UInt64? {
+        guard let entry = header[key] as? [String: Any],
+            let offsets = entry["data_offsets"] as? [Any],
+            offsets.count == 2,
+            let start = nonnegativeUInt64(offsets[0]),
+            let end = nonnegativeUInt64(offsets[1]),
+            end >= start
+        else { return nil }
+        return end - start
+    }
+
+    private static func nonnegativeUInt64(_ value: Any) -> UInt64? {
+        guard let number = value as? NSNumber,
+            CFGetTypeID(number) != CFBooleanGetTypeID(),
+            let integer = UInt64(number.stringValue)
+        else { return nil }
+        return integer
+    }
+}
+
 /// Fusion #3372 batched mmap gather: unique ids, concurrent shard copies,
 /// one affine dequant. `DARKBLOOM_QWEN4_PLE_GATHER=0` restores the serial
 /// per-shard dequant loop.
@@ -1289,22 +1499,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     }
 
     private func resolveMonolithicSidecarFile(in directory: URL) throws -> String? {
-        let configURL = directory.appendingPathComponent("config.json")
-        guard let data = try? Data(contentsOf: configURL),
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let extra = root["mlx_lm_extra_tensors"] as? [String: Any],
-            let rawFile = extra["ngram_file"]
-        else { return nil }
-        guard let fileName = rawFile as? String,
-            fileName.count > ".safetensors".count,
-            fileName.rangeOfCharacter(from: .controlCharacters) == nil,
-            !fileName.contains(".."), !fileName.contains("/"), !fileName.contains("\\"),
-            fileName == URL(fileURLWithPath: fileName).lastPathComponent,
-            fileName.hasSuffix(".safetensors")
-        else {
-            throw Qwen4ExpPLEError.safetensors("ngram_file must be a bare .safetensors filename")
-        }
-        return fileName
+        try Qwen4ExpPLEMetadata.resolveMonolithicSidecarFile(in: directory)
     }
 
     private func ensureMmapCatalog() throws {

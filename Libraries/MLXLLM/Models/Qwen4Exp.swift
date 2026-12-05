@@ -768,6 +768,9 @@ final class Qwen4ExpAttention: Module {
                 || ((batchedQSAEnabled ?? self.batchedQSAEnabled)
                     && B <= CBv2Qwen4BatchPolicy.maximumCandidateRows),
             "Qwen4 multirow QSA requires the explicit experimental batching capability")
+        if (cache as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true {
+            return MLXArray.zeros([B, L, x.dim(2)], dtype: x.dtype)
+        }
         let qSplit = qwen4Linear(qProj, x).reshaped(B, L, attentionHeads, -1).split(
             parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
@@ -782,30 +785,43 @@ final class Qwen4ExpAttention: Module {
             output = attendProjected(
                 x, queries: queries, keys: keys, values: values,
                 cache: cache, positionIds: positionIds)
+            if (cache as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true {
+                return MLXArray.zeros([B, L, x.dim(2)], dtype: x.dtype)
+            }
+            Qwen4ExpBatchedQSAInvocation.recordSingleton()
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
+            }
+            guard let rowPositions = Qwen4ExpBatchedQSA.validatedRowPositions(
+                positionIds, batch: B, length: L)
+            else {
+                preconditionFailure("Qwen4 batched positions must retain a distinct request axis")
             }
             let scope = rowProvider.qwen4BeginBatchScope()
             precondition(scope.caches.count == B, "Qwen4 QSA batch/cache row mismatch")
             let indexProjection = qwen4Linear(indexer.indexQKProj, x).reshaped(
                 B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
-            var rows: [MLXArray] = []
-            rows.reserveCapacity(B)
-            for row in 0 ..< B {
-                let slice = row ..< row + 1
-                rows.append(
-                    attendProjected(
+            guard let cohortOutput = Qwen4ExpBatchedQSA.executeCohort(
+                scope: scope,
+                parentCache: cache,
+                keys: keys,
+                values: values,
+                rowPositions: rowPositions,
+                length: L,
+                attendRow: { row, rowCache, rowPositionIds in
+                    let slice = row ..< row + 1
+                    return attendProjected(
                         x[slice], queries: queries[slice], keys: keys[slice], values: values[slice],
-                        cache: scope.caches[row],
-                        positionIds: Qwen4ExpBatchedQSA.positions(
-                            positionIds, row: row, batch: B, length: L),
-                        indexProjection: indexProjection[slice], batchedRow: true))
+                        cache: rowCache,
+                        positionIds: rowPositionIds,
+                        indexProjection: indexProjection[slice],
+                        batchedRow: true)
+                })
+            else {
+                return MLXArray.zeros([B, L, x.dim(2)], dtype: x.dtype)
             }
-            if scope.finish(length: L) {
-                Qwen4ExpBatchedQSAInvocation.record(batch: B)
-            }
-            output = concatenated(rows, axis: 0)
+            output = cohortOutput
         }
         return qwen4Linear(oProj, output * sigmoid(gate))
     }
@@ -844,8 +860,8 @@ final class Qwen4ExpAttention: Module {
         let gatheredCache = cache as? CBv2Qwen4GatheredCache
         defer {
             // Index and KV frontiers now describe the same completed graph.
-            // The row owns the sidecar across bank recomposition and release.
-            if let gatheredCache, !gatheredCache.qwen4HasWriteFault {
+            // Batched cohorts harvest atomically in executeCohort after scope.finish.
+            if !batchedRow, let gatheredCache, !gatheredCache.qwen4HasWriteFault {
                 if let layer = cache as? CBv2LayerCache, layer.rows.count == 1 {
                     CBv2Qwen4IndexerBind.harvest(gatheredCache, into: layer.rows[0])
                 } else if let layer = cache as? PagedLayerCache, layer.rows.count == 1 {
@@ -935,6 +951,9 @@ final class Qwen4ExpAttention: Module {
                     "Qwen4 QSA long-context text verify cannot fall back to dense SDPA")
             }
             let views = gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values)
+            if gatheredCache.qwen4HasWriteFault {
+                return MLXArray.zeros([B, L, attentionHeads * headDim], dtype: x.dtype)
+            }
             precondition(views.count == 1, "Qwen4 gathered QSA is B1-only")
             let kvLen = views[0].keys.dim(2)
             let indexKeyNorm: (MLXArray) -> MLXArray = { self.indexer.kLayerNorm($0) }
@@ -977,6 +996,9 @@ final class Qwen4ExpAttention: Module {
                     "Qwen4 QSA long-context text prefill cannot fall back to dense SDPA \(detail)")
             }
             let views = gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values)
+            if gatheredCache.qwen4HasWriteFault {
+                return MLXArray.zeros([B, L, attentionHeads * headDim], dtype: x.dtype)
+            }
             precondition(views.count == 1, "Qwen4 gathered QSA is B1-only")
             let indexKeyNorm: (MLXArray) -> MLXArray = { self.indexer.kLayerNorm($0) }
             let applyIndexRope: (MLXArray, MLXArray) -> MLXArray = { states, positions in
@@ -1028,6 +1050,9 @@ final class Qwen4ExpAttention: Module {
             }
             let views = Qwen4ExpDecodeProfile.stageKV("qsa.kv_read") {
                 gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values)
+            }
+            if gatheredCache.qwen4HasWriteFault {
+                return MLXArray.zeros([B, L, attentionHeads * headDim], dtype: x.dtype)
             }
             precondition(views.count == 1, "Qwen4 gathered QSA is B1-only")
             let kvLen = views[0].keys.dim(2)
@@ -1793,7 +1818,7 @@ extension Qwen4ExpModel: Qwen4ExpExternalPLEValidating {
     }
 }
 
-public enum Qwen4ExpPLEResidencyError: Error, LocalizedError, Equatable {
+public enum Qwen4ExpPLEResidencyError: Error, LocalizedError, Equatable, Sendable {
     case conflictingActiveModel
 
     public var errorDescription: String? {
@@ -1804,8 +1829,9 @@ public enum Qwen4ExpPLEResidencyError: Error, LocalizedError, Equatable {
     }
 }
 
-public enum Qwen4ExpPLEResidency {
+public enum Qwen4ExpPLEResidency: Sendable {
     public static let mmapFlag = "DARKBLOOM_QWEN4_PLE_SSD_OFFLOAD"
+    public static let autoResidentMemoryFractionDenominator: UInt64 = 4
     public static let qwen4ExpModelTypes: Set<String> = [
         "qwen4_exp",
         "qwen4_exp_text",
@@ -1813,9 +1839,15 @@ public enum Qwen4ExpPLEResidency {
         "qwen4_moe_text",
     ]
 
+    private struct CachedPLEEstimate {
+        let directory: URL
+        let probe: Qwen4ExpPLEMetadata.Probe
+    }
+
     private static let directoryLock = NSLock()
     nonisolated(unsafe) private static var _modelDirectory: URL?
     nonisolated(unsafe) private static var _retainCount = 0
+    nonisolated(unsafe) private static var _cachedEstimate: CachedPLEEstimate?
 
     /// A loaded model owns its binding independently of the temporary loader
     /// adoption. Its idempotent lease also closes on model deinitialization.
@@ -1837,6 +1869,7 @@ public enum Qwen4ExpPLEResidency {
             directoryLock.lock()
             _modelDirectory = newValue.map { $0.standardizedFileURL }
             _retainCount = newValue == nil ? 0 : 1
+            _cachedEstimate = nil
             directoryLock.unlock()
         }
     }
@@ -1851,13 +1884,87 @@ public enum Qwen4ExpPLEResidency {
         modelDirectory
     }
 
-    public static var useMmap: Bool {
-        let raw = ProcessInfo.processInfo.environment[mmapFlag]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
+    /// Estimate the checkpoint's PLE embedding byte footprint from shard headers only.
+    public static func estimatePLEBytes(at directory: URL) -> UInt64? {
+        Qwen4ExpPLEMetadata.probe(at: directory).estimatedBytes
+    }
+
+    /// Decide whether PLE should use mmap (`true`) or stay resident (`false`).
+    public static func shouldUseMmap(
+        estimatedPLEBytes: UInt64?,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        explicitFlag: String? = ProcessInfo.processInfo.environment[mmapFlag]
+    ) -> Bool {
+        guard let raw = normalizedFlag(explicitFlag), !raw.isEmpty else {
+            return true
         }
-        return true
+        switch raw {
+        case "0", "false", "no", "off":
+            return false
+        case "1", "true", "yes", "on":
+            return true
+        case "auto":
+            guard let estimatedPLEBytes, physicalMemoryBytes > 0 else {
+                return true
+            }
+            return estimatedPLEBytes > physicalMemoryBytes / autoResidentMemoryFractionDenominator
+        default:
+            return true
+        }
+    }
+
+    private static func normalizedFlag(_ flag: String?) -> String? {
+        flag?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func estimateForDirectory(_ directory: URL) -> Qwen4ExpPLEMetadata.Probe {
+        let url = directory.standardizedFileURL
+        directoryLock.lock()
+        if let cached = _cachedEstimate, cached.directory == url {
+            directoryLock.unlock()
+            return cached.probe
+        }
+        directoryLock.unlock()
+
+        let probe = Qwen4ExpPLEMetadata.probe(at: url)
+        directoryLock.lock()
+        if _modelDirectory == url {
+            _cachedEstimate = CachedPLEEstimate(directory: url, probe: probe)
+        }
+        directoryLock.unlock()
+        return probe
+    }
+
+    static func resolveUseMmap(
+        directory: URL?,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        explicitFlag: String? = ProcessInfo.processInfo.environment[mmapFlag]
+    ) -> Bool {
+        guard normalizedFlag(explicitFlag) == "auto" else {
+            return shouldUseMmap(
+                estimatedPLEBytes: nil,
+                physicalMemoryBytes: physicalMemoryBytes,
+                explicitFlag: explicitFlag)
+        }
+        guard let directory else {
+            return shouldUseMmap(
+                estimatedPLEBytes: nil,
+                physicalMemoryBytes: physicalMemoryBytes,
+                explicitFlag: explicitFlag)
+        }
+        let probe = estimateForDirectory(directory)
+        guard probe.residentLoadable else { return true }
+        return shouldUseMmap(
+            estimatedPLEBytes: probe.estimatedBytes,
+            physicalMemoryBytes: physicalMemoryBytes,
+            explicitFlag: explicitFlag)
+    }
+
+    public static var useMmap: Bool {
+        resolveUseMmap(
+            directory: resolvedModelDirectory,
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            explicitFlag: ProcessInfo.processInfo.environment[mmapFlag])
     }
 
     public static func isQwen4ExpModelType(_ modelType: String?) -> Bool {
@@ -1871,7 +1978,15 @@ public enum Qwen4ExpPLEResidency {
     public static func acquireLoadLease(
         directory: URL, modelType: String?
     ) throws -> Qwen4ExpPLEDirectoryLease? {
-        guard useMmap, isQwen4ExpModelType(modelType) else { return nil }
+        guard isQwen4ExpModelType(modelType) else { return nil }
+        if normalizedFlag(ProcessInfo.processInfo.environment[mmapFlag]) == "auto" {
+            guard adopt(directory: directory) else {
+                throw Qwen4ExpPLEResidencyError.conflictingActiveModel
+            }
+            _ = estimateForDirectory(directory)
+            return Qwen4ExpPLEDirectoryLease(directory: directory.standardizedFileURL)
+        }
+        guard useMmap else { return nil }
         guard adopt(directory: directory) else {
             throw Qwen4ExpPLEResidencyError.conflictingActiveModel
         }
@@ -1924,6 +2039,7 @@ public enum Qwen4ExpPLEResidency {
         }
         _modelDirectory = url
         _retainCount = 1
+        _cachedEstimate = nil
         return true
     }
 
@@ -1935,6 +2051,7 @@ public enum Qwen4ExpPLEResidency {
         _retainCount = max(0, _retainCount - 1)
         if _retainCount == 0 {
             _modelDirectory = nil
+            _cachedEstimate = nil
         }
     }
 
@@ -1942,6 +2059,7 @@ public enum Qwen4ExpPLEResidency {
         directoryLock.lock()
         _modelDirectory = nil
         _retainCount = 0
+        _cachedEstimate = nil
         directoryLock.unlock()
     }
 }
