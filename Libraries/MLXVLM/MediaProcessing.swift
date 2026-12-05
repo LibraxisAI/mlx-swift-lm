@@ -481,6 +481,20 @@ public enum MediaProcessing {
         maxFrames: Int = Int.max,
         frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
     ) async throws -> ProcessedFrames {
+        try await asProcessedSequence(
+            video, processing: processing, targetFPS: targetFPS, maxFrames: maxFrames,
+            frameProcessing: { frame, _ in try frameProcessing(frame) })
+    }
+
+    /// Process frames serially with their sampling budget before rendering them to arrays.
+    /// Failed asset frames can make the final frame count smaller than the budget.
+    package static func asProcessedSequence(
+        _ video: UserInput.Video,
+        processing: UserInput.VideoProcessing,
+        targetFPS: ((CMTime) -> Double)? = nil,
+        maxFrames: Int = Int.max,
+        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame
+    ) async throws -> ProcessedFrames {
         try Task.checkCancellation()
 
         switch video.source {
@@ -593,7 +607,7 @@ public enum MediaProcessing {
                 processing: .init(),
                 targetFPS: targetFPS,
                 maxFrames: maxFrames,
-                frameProcessing: frameProcessing
+                frameProcessing: { frame, _ in try frameProcessing(frame) }
             )
         }
     }
@@ -610,7 +624,7 @@ public enum MediaProcessing {
             processing: .init(targetFramesPerSecond: Double(samplesPerSecond)),
             targetFPS: nil,
             maxFrames: Int.max,
-            frameProcessing: frameProcessing
+            frameProcessing: { frame, _ in try frameProcessing(frame) }
         )
     }
 
@@ -619,7 +633,7 @@ public enum MediaProcessing {
         processing: UserInput.VideoProcessing,
         targetFPS: ((CMTime) -> Double)?,
         maxFrames: Int,
-        frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
+        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame
     ) async throws -> ProcessedFrames {
         try Task.checkCancellation()
         // Use AVAssetImageGenerator to extract frames
@@ -639,7 +653,7 @@ public enum MediaProcessing {
         )
 
         // Collect the frames
-        var ciImages: [CIImage] = []
+        var frames: [MLXArray] = []
         var timestamps: [CMTime] = []
 
         for await result in generator.images(for: sampledTimes) {
@@ -648,9 +662,10 @@ public enum MediaProcessing {
             case .success(requestedTime: _, let image, actualTime: let actual):
                 let ciImage = CIImage(
                     cgImage: image, options: [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
-                let frame = try frameProcessing(.init(image: .ciImage(ciImage), timeStamp: actual))
+                let frame = try await frameProcessing(
+                    .init(image: .ciImage(ciImage), timeStamp: actual), sampledTimes.count)
                 try Task.checkCancellation()
-                ciImages.append(try frame.image.asCIImage())
+                frames.append(try frame.image.asCIImage().asMLXArray())
                 timestamps.append(frame.timeStamp)
             case .failure(requestedTime: _, _):
                 break
@@ -658,9 +673,8 @@ public enum MediaProcessing {
         }
         try Task.checkCancellation()
 
-        let framesAsArrays = try convertToArraysCheckingCancellation(ciImages)
         return ProcessedFrames(
-            frames: framesAsArrays,
+            frames: frames,
             timestamps: timestamps,
             totalDuration: duration
         )
@@ -671,7 +685,7 @@ public enum MediaProcessing {
         processing: UserInput.VideoProcessing,
         targetFPS: ((CMTime) -> Double)?,
         maxFrames: Int,
-        frameProcessing: (VideoFrame) throws -> VideoFrame = { $0 }
+        frameProcessing: (VideoFrame, Int) async throws -> VideoFrame
     ) async throws -> ProcessedFrames {
 
         try Task.checkCancellation()
@@ -694,9 +708,7 @@ public enum MediaProcessing {
         )
         try Task.checkCancellation()
 
-        // Collect the frames
-        var ciImages: [CIImage] = []
-        var timestamps: [CMTime] = []
+        var indices: [Int] = []
 
         // See https://github.com/ml-explore/mlx-swift-lm/pull/64#discussion_r2713532157
         // for rationalle for the follwing timing code
@@ -719,18 +731,20 @@ public enum MediaProcessing {
             }
 
             if let targetIndex {
-                let videoFrame = videoFrames[targetIndex]
-                let frame = try frameProcessing(
-                    .init(image: videoFrame.image, timeStamp: videoFrame.timeStamp))
-                try Task.checkCancellation()
-                ciImages.append(try frame.image.asCIImage())
-                timestamps.append(frame.timeStamp)
+                indices.append(targetIndex)
             }
         }
 
-        let framesAsArrays = try convertToArraysCheckingCancellation(ciImages)
+        var frames: [MLXArray] = []
+        var timestamps: [CMTime] = []
+        for index in indices {
+            let frame = try await frameProcessing(videoFrames[index], indices.count)
+            try Task.checkCancellation()
+            frames.append(try frame.image.asCIImage().asMLXArray())
+            timestamps.append(frame.timeStamp)
+        }
         return ProcessedFrames(
-            frames: framesAsArrays,
+            frames: frames,
             timestamps: timestamps,
             totalDuration: duration
         )

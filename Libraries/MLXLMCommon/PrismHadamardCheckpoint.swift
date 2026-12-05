@@ -124,13 +124,13 @@ struct PrismHadamardCheckpoint {
                 guard let embedding = module as? Embedding,
                     embedding.shape.0 == weight.dim(0), embedding.shape.1 == transform.width
                 else { throw PrismCheckpointError.invalid("embedding dimensions differ from model") }
-                replacement = try HadamardQuantizedEmbedding(weight: weight, scales: scales,
+                replacement = try MLXNN.HadamardQuantizedEmbedding(weight: weight, scales: scales,
                     biases: biases, groupSize: 128, bits: 2, transform: transform)
             } else {
                 guard let linear = module as? Linear,
                     linear.shape.0 == weight.dim(0), linear.shape.1 == transform.width
                 else { throw PrismCheckpointError.invalid("linear dimensions differ from model") }
-                replacement = try HadamardQuantizedLinear(weight: weight, scales: scales,
+                replacement = try MLXNN.HadamardQuantizedLinear(weight: weight, scales: scales,
                     biases: biases, groupSize: 128, bits: 2, transform: transform)
             }
             replacements.append((name, replacement))

@@ -380,6 +380,43 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
         imageTokenId = try container.decodeIfPresent(Int.self, forKey: .imageTokenId)
         videoTokenId = try container.decodeIfPresent(Int.self, forKey: .videoTokenId)
     }
+
+    public func validateModelConfiguration() throws {
+        let args = textConfig
+        func invalid(_ message: String) -> ModelFactoryError {
+            .invalidConfiguration("qwen4_exp: \(message)")
+        }
+        guard args.layerTypes.count == args.hiddenLayers else {
+            throw invalid(
+                "layer_types has \(args.layerTypes.count) entries for \(args.hiddenLayers) layers")
+        }
+        let kinds = Set(args.layerTypes)
+        guard kinds == ["linear_attention", "qwen_sparse_attention"] else {
+            throw invalid(
+                "layer_types must mix linear_attention and qwen_sparse_attention layers, got \(kinds.sorted())"
+            )
+        }
+        for id in args.pleLayerIds {
+            guard (1 ... args.hiddenLayers).contains(id),
+                args.layerTypes[id - 1] == "linear_attention"
+            else {
+                throw invalid("ple_layer_ids entry \(id) is not a linear_attention layer (1-based)")
+            }
+        }
+        guard args.indexerKVHeads == 1 else {
+            throw invalid("indexer_kv_heads must be 1, got \(args.indexerKVHeads)")
+        }
+        guard args.indexerCompressRatio > 0, args.indexerBudget >= args.indexerCompressRatio else {
+            throw invalid("indexer_budget must hold at least one indexer_compress_ratio block")
+        }
+        guard args.ngramSize >= 2, args.headsPerNgram > 0 else {
+            throw invalid("ngram_size must be at least 2 and heads_per_ngram positive")
+        }
+        let ngramHeads = (args.ngramSize - 1) * args.headsPerNgram
+        guard args.pleEmbedDim % ngramHeads == 0 else {
+            throw invalid("ple_embed_dim must divide into \(ngramHeads) n-gram heads")
+        }
+    }
 }
 
 private enum IntOrIntArray: Codable, Sendable {
@@ -1542,6 +1579,8 @@ public class Qwen4ExpTextModel:
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public var kvCacheStart: KVCacheStart { .deferred }
+    public var toolCallFormat: ToolCallFormat? { .qwen35 }
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
     public let configuration: Qwen4ExpTextConfiguration
     public let mmapPLE: Bool
     private let pleDirectoryLease: Qwen4ExpPLEDirectoryLease?
@@ -1553,11 +1592,15 @@ public class Qwen4ExpTextModel:
     /// `switch_mlp.{gate,up}_proj` halves fuse only when they share a policy.
     public var checkpointPerLayerQuantization: BaseConfiguration.PerLayerQuantization?
 
-    public init(_ args: Qwen4ExpTextConfiguration) {
+    public convenience init(_ args: Qwen4ExpTextConfiguration) {
+        self.init(args, mmapPLE: Qwen4ExpPLEResidency.useMmap)
+    }
+
+    init(_ args: Qwen4ExpTextConfiguration, mmapPLE: Bool) {
         self.configuration = args
         self.vocabularySize = args.vocabularySize
         self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
-        self.mmapPLE = Qwen4ExpPLEResidency.useMmap
+        self.mmapPLE = mmapPLE
         self.pleDirectoryLease = mmapPLE ? Qwen4ExpPLEResidency.retainCurrentDirectory() : nil
         do {
             _model.wrappedValue = try Qwen4ExpTextModelInner(args, mmapPLE: mmapPLE)
@@ -1667,11 +1710,17 @@ public class Qwen4ExpModel:
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
+    public var toolCallFormat: ToolCallFormat? { languageModel.toolCallFormat }
+    public var reasoningConfig: ReasoningConfig? { languageModel.reasoningConfig }
 
     @ModuleInfo(key: "language_model") var languageModel: Qwen4ExpTextModel
 
-    public init(_ args: Qwen4ExpConfiguration) {
-        let text = Qwen4ExpTextModel(args.textConfig)
+    public convenience init(_ args: Qwen4ExpConfiguration) {
+        self.init(args, mmapPLE: Qwen4ExpPLEResidency.useMmap)
+    }
+
+    init(_ args: Qwen4ExpConfiguration, mmapPLE: Bool) {
+        let text = Qwen4ExpTextModel(args.textConfig, mmapPLE: mmapPLE)
         self.vocabularySize = text.vocabularySize
         self.kvHeads = text.kvHeads
         _languageModel.wrappedValue = text

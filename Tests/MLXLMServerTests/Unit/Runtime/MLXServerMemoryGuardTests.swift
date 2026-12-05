@@ -5,8 +5,9 @@ import Testing
 
 @testable import MLXLMServer
 
-@Suite("MLXServerMemoryGuard Host Survival")
-struct MLXServerMemoryGuardTests {
+extension UnitTests {
+    @Suite("MLXServerMemoryGuard Host Survival")
+    struct MLXServerMemoryGuardTests {
     private let gib = 1 << 30
 
     @Test("Default allocator limits bound cache and memory below host RAM")
@@ -194,4 +195,5 @@ struct MLXServerMemoryGuardTests {
             #expect((footprint ?? 0) > 0)
         }
     #endif
+    }
 }

@@ -215,3 +215,50 @@ extension PrismHadamardQwen35: CBv2RecurrentPrefillHiddenForwardable {
             positionIds: positionIds, requirement: requirement)
     }
 }
+
+/// Qwen3.5 vision-language model loaded from an inline-signs Hadamard-rotated ternary pack
+/// (`model_type: prism_hadamard_qwen35`, `base_model_type: qwen3_5`).
+///
+/// The stock ``Qwen35`` with the manifest's language-model modules replaced by rotated layers
+/// before the weights load. `HadamardQuantizedCheckpointPolicy` prepares the checkpoint after
+/// ``Qwen35`` has mapped its names. The vision tower is not rotated and loads on first use.
+public final class PrismHadamardQwen35VLM: Qwen35 {
+
+    /// The pack's manifest, validated for the Qwen3.5 vision class.
+    public let checkpointPolicy: HadamardQuantizedCheckpointPolicy
+
+    /// Builds the base model and substitutes the manifest modules.
+    ///
+    /// - Throws: `HadamardQuantizedCheckpointError` when the manifest is not one this loader
+    ///   can honor or names a module the base model does not have.
+    public init(_ configuration: Qwen35Configuration, manifest: HadamardQuantizedManifest)
+        throws
+    {
+        checkpointPolicy = try HadamardQuantizedCheckpointPolicy(
+            manifest: manifest, baseModelType: "qwen3_5", tensorNamespace: "mlx-vlm-qwen3_5",
+            pathPrefix: "language_model.")
+        super.init(configuration)
+        try checkpointPolicy.substituteModules(in: self)
+    }
+
+    public override func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws
+        -> ModelCheckpoint
+    {
+        try checkpointPolicy.prepare(super.prepareCheckpoint(checkpoint))
+    }
+}
+
+/// Registry creator for `prism_hadamard_qwen35`: routes sidecar `hadamard.json` packs to the
+/// fork's CBv2 `PrismHadamardQwen35` and inline-signs packs to `PrismHadamardQwen35VLM`.
+func createPrismHadamardQwen35Model(configuration data: Data) throws -> any LanguageModel {
+    if let root = try? JSONSerialization.jsonObject(with: data, options: [.json5Allowed])
+        as? [String: Any],
+        root["hadamard_config"] != nil
+    {
+        return try PrismHadamardQwen35(configurationData: data)
+    }
+    let decoder = JSONDecoder.json5()
+    let manifest = try decoder.decode(HadamardQuantizedManifest.self, from: data)
+    let configuration = try decoder.decode(Qwen35Configuration.self, from: data)
+    return try PrismHadamardQwen35VLM(configuration, manifest: manifest)
+}

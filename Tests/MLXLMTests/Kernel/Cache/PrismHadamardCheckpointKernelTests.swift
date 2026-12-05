@@ -144,8 +144,8 @@ extension KernelTests {
             let model = PrismCheckpointKernelRoot()
             try checkpoint.install(model: model, weights: weights)
             let embedding = try #require(
-                model.languageModel.model.embedTokens as? HadamardQuantizedEmbedding)
-            let head = try #require(model.languageModel.lmHead as? HadamardQuantizedLinear)
+                model.languageModel.model.embedTokens as? MLXNN.HadamardQuantizedEmbedding)
+            let head = try #require(model.languageModel.lmHead as? MLXNN.HadamardQuantizedLinear)
             #expect(embedding.shape.0 == 4 && embedding.shape.1 == 512)
             #expect(embedding.bits == 2 && embedding.groupSize == 128)
             #expect(head.transform.width == 512 && head.transform.blockSize == 512)
@@ -379,9 +379,9 @@ extension KernelTests {
                     Self.failure { try checkpoint.install(model: model, weights: installWeights) }
                         == expected, "\(name)")
                 #expect(
-                    !(model.languageModel.model.embedTokens is HadamardQuantizedEmbedding),
+                    !(model.languageModel.model.embedTokens is MLXNN.HadamardQuantizedEmbedding),
                     "\(name)")
-                #expect(!(model.languageModel.lmHead is HadamardQuantizedLinear), "\(name)")
+                #expect(!(model.languageModel.lmHead is MLXNN.HadamardQuantizedLinear), "\(name)")
             }
         }
 

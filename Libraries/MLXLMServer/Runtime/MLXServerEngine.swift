@@ -151,7 +151,7 @@ extension GenerateStopReason {
             return "stop"
         case .length:
             return "length"
-        case .cancelled:
+        case .cancelled, .steered, .interrupted:
             return "stop"
         }
     }

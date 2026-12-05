@@ -255,13 +255,6 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
         let promptTokens = input.text.tokens.asArray(Int.self)
         let totalPromptTokens = promptTokens.count
-        let taggedReasoning = Self.taggedReasoningConfig(
-            for: request.reasoningParser, configuration: configuration)
-        let emitter = taggedReasoning.map {
-            Self.reasoningEmitter(
-                config: $0, tokenizer: tokenizer,
-                promptTail: Array(promptTokens.suffix(64)))
-        }
 
         let parameters = request.generationParameters
         let tools = request.tools?.map { $0.toolSpec() }
@@ -319,25 +312,17 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         gateTransferred = true
         return AsyncThrowingStream { continuation in
             let task = Task {
-                var reasoning = emitter
                 for await item in stream {
                     switch item {
                     case .chunk(let text):
-                        if let segments = reasoning?.process(text) {
-                            for segment in segments { continuation.yield(segment.serverEvent) }
-                        } else {
-                            continuation.yield(.content(text))
+                        continuation.yield(.content(text))
+                    case .reasoning(let text):
+                        if !text.isEmpty {
+                            continuation.yield(.parsed(.init(content: "", reasoningContent: text)))
                         }
                     case .toolCall(let toolCall):
-                        if let segments = reasoning?.finalize(), let taggedReasoning {
-                            for segment in segments { continuation.yield(segment.serverEvent) }
-                            reasoning = .init(config: taggedReasoning, primedInside: false)
-                        }
                         continuation.yield(.toolCall(toolCall))
                     case .info(let info):
-                        if let segments = reasoning?.finalize() {
-                            for segment in segments { continuation.yield(segment.serverEvent) }
-                        }
                         if cachedPromptTokenCount > 0 || prefixPrefillTime > 0 {
                             continuation.yield(
                                 .info(
@@ -356,11 +341,11 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         } else {
                             continuation.yield(.info(.init(info)))
                         }
-                    case .rejectedToolCall:
+                    case .rejectedToolCall, .steering:
                         // The default frame state machine returns failed calls as
                         // `.chunk` text. A rejection comes only from a request that
                         // selects upstream's recovery state machine; the OpenAI wire
-                        // has no field for it.
+                        // has no field for it or steering acknowledgements.
                         continue
                     }
                 }

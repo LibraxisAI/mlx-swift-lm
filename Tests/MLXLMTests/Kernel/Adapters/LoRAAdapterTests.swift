@@ -150,7 +150,7 @@ extension KernelTests {
             Self.randomizeAdapter(dora, magnitude: true)
             let p = SyntheticModel.flatParameters(dora)
             let expected = Self.doraReference(
-                x: x, weight: base.dequantizedWeight, bias: base.bias,
+                x: x, weight: base.dequantizedWeight(), bias: base.bias,
                 a: p["lora_a"]!, b: p["lora_b"]!, m: p["m"]!,
                 scale: 2)
             #expect(SyntheticModel.maxAbsDifference(dora(x), expected) <= Self.tolerance)

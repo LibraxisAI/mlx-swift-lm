@@ -854,6 +854,12 @@ struct ToolCallParserIntegrationTests {
             case .atem:
                 #expect(parser.startTag == "<atem:function_calls>")
                 #expect(parser.endTag == "</atem:function_calls>")
+            case .miniCPM5:
+                #expect(parser.startTag == "<function name=\"")
+                #expect(parser.endTag == "</function>")
+            case .inkling:
+                #expect(parser.startTag == "<|content_invoke_tool_json|>")
+                #expect(parser.endTag == "<|end_message|>")
             case .gptOSS:
                 #expect(parser.startTag == "<tool_call>")
                 #expect(parser.endTag == "</tool_call>")

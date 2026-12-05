@@ -63,11 +63,11 @@ final class PrismHadamardCheckpointTests: XCTestCase {
              "full_attention_interval":4,"vocab_size":4,"mtp_num_hidden_layers":0}
             """.utf8))
         let model = Qwen35TextModel(config)
-        let embedding = try HadamardQuantizedEmbedding(
+        let embedding = try MLXNN.HadamardQuantizedEmbedding(
             weight: .zeros([4, 32], dtype: .uint32),
             scales: .ones([4, 4], dtype: .float16), biases: .zeros([4, 4], dtype: .float16),
             groupSize: 128, bits: 2,
-            transform: SignedBlockHadamard(blockSize: 512, signs: Array(repeating: 1, count: 512)))
+            transform: MLXNN.SignedBlockHadamard(blockSize: 512, signs: Array(repeating: 1, count: 512)))
         model.update(modules: ModuleChildren.unflattened([("model.embed_tokens", embedding)]))
         XCTAssertEqual(model.cbv2CheckpointActivationDType, .float32)
         XCTAssertEqual(model.cbv2CompleteCheckpointKVDTypes, [.float32])

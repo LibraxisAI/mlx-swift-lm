@@ -371,7 +371,7 @@ private class MuseGlimmerTextMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // Compiled `silu(gate) * up` — identical arithmetic, one kernel.
-        downProj(compiledSiluProduct(gateProj(x), upProj(x)))
+        downProj(swiGLU(gateProj(x), upProj(x)))
     }
 }
 
@@ -457,9 +457,9 @@ private class MuseGlimmerTextAttention: Module {
         values = values.transposed(0, 2, 1, 3)
 
         if useRope {
-            let offset = cache?.offset ?? 0
-            queries = rope(queries, offset: offset)
-            keys = rope(keys, offset: offset)
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rope, to: queries, offset: offset)
+            keys = applyRotaryPosition(rope, to: keys, offset: offset)
         }
 
         var output = attentionWithCacheUpdate(
@@ -1132,11 +1132,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
     public var kvHeads: [Int] { languageModel.kvHeads }
     public var kvCacheStart: KVCacheStart { .deferred }
     public var toolCallFormat: ToolCallFormat? { .atem }
-    public var reasoningConfig: ReasoningConfig? {
-        ReasoningConfig(
-            startDelimiter: "to=self<|message|>", endDelimiter: "<|eom|>",
-            promptStrategy: .none, isSpecialToken: true)
-    }
+    public var reasoningConfig: ReasoningConfig? { OnyxReasoningProtocol.glimmer }
 
     public init(_ config: MuseGlimmerConfiguration) {
         self.config = config
@@ -1288,12 +1284,7 @@ extension MuseGlimmer: ModelComponentsProviding {
     // The bf16 vision stack is ~3.7 GB. With it, the 4-bit model exceeds the wired limit of a
     // 24 GB Mac.
     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
-        let modules = ["vision_tower", "vision_adapter", "vision_projection"]
-        return [
-            .vision: modules.map {
-                CheckpointComponent(name: $0, namespaces: [$0, "model.\($0)"], destination: $0)
-            }
-        ]
+        [.vision: .modules("vision_tower", "vision_adapter", "vision_projection")]
     }
 
     public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
@@ -1571,9 +1562,8 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
         promptTokens = expanded
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray),
             image: .init(pixels: pixels, frames: frames)
         )
     }

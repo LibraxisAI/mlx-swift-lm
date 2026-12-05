@@ -1,21 +1,21 @@
-title: "Layr-Labs/mlx-swift-lm - mlx-swift-lm fork diff overview"
+title: "LibraxisAI/mlx-swift-lm - mlx-swift-lm fork diff overview"
 footer: |
-  Fork-diff overview of [`Layr-Labs/mlx-swift-lm`](https://github.com/Layr-Labs/mlx-swift-lm), a fork of
-  [`ml-explore/mlx-swift-lm`](https://github.com/ml-explore/mlx-swift-lm) &middot; created with
+  Fork-diff overview of [`LibraxisAI/mlx-swift-lm`](https://github.com/LibraxisAI/mlx-swift-lm) against
+  [`LibraxisAI/mlx-swift-lm-official`](https://github.com/LibraxisAI/mlx-swift-lm-official) &middot; created with
   [Forkdiff](https://github.com/protolambda/forkdiff)
 base:
-  name: ml-explore/mlx-swift-lm
-  url: https://github.com/ml-explore/mlx-swift-lm
+  name: LibraxisAI/mlx-swift-lm-official
+  url: https://github.com/LibraxisAI/mlx-swift-lm-official
   # The last upstream commit merged into the fork. CI (`scripts/check_forkdiff.py`)
   # requires this to equal `git merge-base HEAD upstream/main`.
-  # The fork merges upstream when David directs it. Each merge moves this hash
+  # Each upstream merge moves this hash
   # and re-validates every section below.
   # Between merges, upstream fixes are ported one at a time.
-  # Last merge: upstream main d02948b9 (2026-10-22). Previous base: 7e2b7107 (2026-04-17).
-  hash: d02948b99305fa74def75a2d7853013e1bb972c3
+  # Official upstream main, 2026-12-05. Previous base: d02948b9.
+  hash: d8d2de27f4d5e8b90e28e1759af4489021f4154f
 fork:
-  name: Layr-Labs/mlx-swift-lm
-  url: https://github.com/Layr-Labs/mlx-swift-lm
+  name: LibraxisAI/mlx-swift-lm
+  url: https://github.com/LibraxisAI/mlx-swift-lm
   ref: refs/heads/main
 def:
   title: "Layr-Labs/mlx-swift-lm"
@@ -39,7 +39,7 @@ def:
 
     The fork tracks the MLX core through [`Layr-Labs/mlx-swift`](https://github.com/Layr-Labs/mlx-swift)
     rather than upstream `mlx-swift`. Upstream `mlx-swift-lm` also has MTP and KV cache work under its
-    single-stream architecture. The fork merges upstream `main` when David directs it. Where both
+    single-stream architecture. Where both
     sides change the same code, the fork keeps its serving behavior and takes upstream's new models,
     parsers, fixes and API additions.
   sub:
@@ -242,6 +242,9 @@ def:
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/**"
             - "Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift"
+            - "Libraries/MLXLLM/DFlash2Registration.swift"
+            - "Libraries/MLXLLM/Models/DFlash2.swift"
+            - "Tests/MLXLMTests/QwenMTPSidecarContractTests.swift"
             - "changelog.d/cbv2-mtp-drafter-opt-ins.md"
             - "changelog.d/cbv2-mtp-draft-prompt-limit.md"
             - "changelog.d/cbv2-mtp-coupled-block-drafting.md"
@@ -297,6 +300,7 @@ def:
         Changes to upstream's shared library that the engine and models need: compilable KV caches
         (`CompilableKVCache`, `CompilableRotatingKVCache`) and KV-cache batched access, dynamic slicing,
         a sequence state machine, RoPE utilities generalized for per-row positions and M-RoPE,
+        gated-delta with the fork's fp32 recurrence and Qwen4 blocked prefill on its MLX pin,
         `SwitchLayers` fused gate+up and sorted-gather hints for MoE, hardware info, in-memory video
         assets, load/evaluate/model-container hooks, and the docc pages describing continuous batching.
         The async generate loop reads `tokenCount` from the iterator that it advances, so a stream that
@@ -311,6 +315,8 @@ def:
         (issue #234). The state of `ChunkedKVCache` holds only the valid tokens, and its setters keep
         the offset, so a saved prompt cache loads with the same offset; `MambaCache.extract(_:)` keeps
         the empty slots. `PromptCacheChunkedMambaTests` checks both (issue #239).
+        Prompt-cache reuse includes the bounded LRU and token trie. Prompt lookup also supports
+        model-free serial speculation.
         Prompt-cache loading recovers unpopulated layers from existing class metadata and rejects
         malformed state/metadata before nonthrowing setters; `PromptCacheValidationTests` covers
         empty, mixed and nested states, legacy files, malformed input and continuation boundaries.
@@ -325,6 +331,12 @@ def:
         H.264 and HEVC clips with corrupt NAL units and checks that none gives a transient code.
       globs:
         - "Libraries/MLXLMCommon/*.swift"
+        - "Libraries/MLXLMCommon/PromptCache/LRUPromptCache.swift"
+        - "Libraries/MLXLMCommon/PromptCache/PromptTrie.swift"
+        - "Tests/MLXLMTests/LMInputTextMaskTests.swift"
+        - "Tests/MLXLMTests/LRUPromptCacheTests.swift"
+        - "Tests/MLXLMTests/PromptLookup*Tests.swift"
+        - "Tests/MLXLMTests/PromptTrieTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
         - "Tests/MLXLMTests/CorruptClipDecoderCodesTests.swift"
         - "Tests/MLXLMTests/AudioReaderRetryTests.swift"
@@ -480,6 +492,7 @@ def:
             Two-draft verification rows of three tokens below 64 assignments take the trace too.
           globs:
             - "Libraries/MLXLLM/Models/Gemma4*.swift"
+            - "Libraries/MLXLMCommon/Models/Gemma4Encoders.swift"
             - "changelog.d/gemma4-lattice-decode.md"
             - "changelog.d/gemma4-sorted-feedforward.md"
             - "changelog.d/gemma4-width3-feedforward.md"
@@ -510,6 +523,7 @@ def:
             lifecycle qualification. This is diffusion, not an AR MTP drafter;
             model-quality and release limits remain explicit in the native docs.
           globs:
+            - "Libraries/MLXLMCommon/Models/DiffusionGemma.swift"
             - "Libraries/MLXLLM/Models/DiffusionGemma*.swift"
             - "Libraries/MLXVLM/DiffusionGemma*.swift"
             - "Libraries/MLXVLM/Models/DiffusionGemma*.swift"
@@ -539,11 +553,9 @@ def:
             - "Tests/MLXLMTests/GraniteMoeHybridCausalMaskTests.swift"
         - title: "Gemma 2 boolean attention mask"
           description: |
-            The attention of Gemma 2 added the boolean causal mask to the scores, so the prompt pass was not causal.
-            A boolean mask now selects the scores with `where`, as mlx-lm `gemma2.py` does (issue #250).
-            `Gemma2CausalMaskTests` checks causality and the cache against the full pass on a tiny model.
+            Upstream grouped-query attention applies the boolean mask to each row (#772).
+            The fork's `Gemma2CausalMaskTests` checks causality and the cache against the full pass on a tiny model.
           globs:
-            - "Libraries/MLXLLM/Models/Gemma2.swift"
             - "Tests/MLXLMTests/Gemma2CausalMaskTests.swift"
         - title: "Qwen 3.5 / 3.6 / 3.8 (hybrid DeltaNet MoE, MTP)"
           description: |
@@ -774,14 +786,12 @@ def:
             `NemotronHCausalMaskTests` checks causality with and without a cache on a tiny model.
             The DeepSeek V4 layer cache is not trimmable, and its `copy()` copies the pooled caches
             (issue #238).
-            Without a cache, the attention layers of LFM2-MoE get a causal mask. Upstream gave them no mask.
-            `LFM2MoECausalMaskTests` checks causality and the cache against the full pass on a tiny model.
+            The fork keeps the LFM2-MoE routing and causal-mask regression tests against upstream's model.
           globs:
             - "Libraries/MLXLLM/Models/NemotronH*.swift"
             - "Libraries/MLXLLM/Models/Nemotron35BatchDecode.swift"
             - "Libraries/MLXLLM/Models/DeepseekV4*.swift"
             - "Libraries/MLXLLM/Models/Laguna.swift"
-            - "Libraries/MLXLLM/Models/LFM2MoE.swift"
             - "Libraries/MLXLLM/LLMModelFactory.swift"
             - "Tests/MLXLMTests/NemotronH*.swift"
             - "changelog.d/nemotron35-*.md"
@@ -982,10 +992,23 @@ def:
       globs:
         - "Libraries/MLXLLM/Models/GLM5NextTextStage.swift"
         - "Tests/MLXLMTests/Kernel/LLM/GLM5NextTextStageTests.swift"
+    - title: "Guided generation and grammar caching"
+      description: |
+        The grammar bridge supports compact JSON, fresh per-request matchers and stop-token masks.
+        The FoundationModels adapter bounds cached compiled grammars and invalidates them when stop
+        tokens change. The guidance loop guards empty masks and limits terminal token emission.
+      globs:
+        - "Libraries/MLXCXGrammar/include/xgrammar_c.h"
+        - "Libraries/MLXCXGrammar/shim.cc"
+        - "Libraries/MLXFoundationModels/MLXLanguageModel.swift"
+        - "Libraries/MLXFoundationModels/ModelCache.swift"
+        - "Libraries/MLXGuidedGeneration/**"
+        - "Tests/CXGrammarTests/WhitespaceTests.swift"
     - title: "OpenAI-compatible server"
       description: |
         `mlx-server` and the `MLXLMServer` library: health, models, metrics, chat completions,
         completions, Responses, embeddings, tokenize/detokenize and chat-template routes; SSE framing;
+        audio transcriptions backed by the local MLXWhisper library;
         `response_format` (`json_object` / `json_schema`); streaming reasoning parsers (think tags,
         Gemma 4, Harmony); streamed tool-call handling; a batched engine adapter over CBv2 and a
         runtime `setMaxNumSeqs` for adaptive concurrency.
@@ -1012,6 +1035,8 @@ def:
         `Tests/MLXLMServerTests/Unit/Runtime/` and `Kernel/Runtime/` test the model-container and embedder engines with stub and scripted models and the tool-call delta rendering; `TestTypeTags.swift` and `Kernel/Support/KernelTests.swift` give this target the test types.
       globs:
         - "Libraries/MLXLMServer/**"
+        - "Libraries/MLXWhisper/**"
+        - "Tests/MLXWhisperTests/**"
         - "Executables/mlx-server/**"
         - "Tests/MLXLMServerTests/**"
         - "docs/server-request-validation.md"
@@ -1137,6 +1162,10 @@ def:
         - "Tests/MLXLMTests/MoERouterFusedIntegrationTests.swift"
         - "Tests/MLXLMTests/TiedWordEmbeddingSanitizationTests.swift"
         - "Tests/MLXLMTests/Qwen3VLMoETests.swift"
+        - "Tests/MLXLMTests/HadamardQuantizedTests.swift"
+        - "Tests/MLXLMTests/LoRABaseLayerTests.swift"
+        - "Tests/MLXLMTests/MTPDrafterModelFactoryTests.swift"
+        - "Tests/MLXLMTests/SwitchLayersTests.swift"
     - title: "Upstream test fixes for hosted CI runners"
       description: |
         `EvalTests.testVarianceNormalizedKVCache32KIngestAndDecodePeakMetalMemorySmoke` (upstream 6745899c) failed

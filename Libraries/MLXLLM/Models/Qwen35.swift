@@ -20,43 +20,40 @@ private enum RopeParametersCodingKey: String, CodingKey {
 
 public struct Qwen35TextConfiguration: Codable, Sendable {
     var modelType: String = ""
-    var hiddenSize: Int = 4096
-    var hiddenLayers: Int = 32
-    var intermediateSize: Int = 14336
-    var attentionHeads: Int = 32
-    var kvHeads: Int = 8
-    var linearNumValueHeads: Int = 64
-    var linearNumKeyHeads: Int = 16
-    var linearKeyHeadDim: Int = 192
-    var linearValueHeadDim: Int = 128
-    var linearConvKernelDim: Int = 4
+    public internal(set) var hiddenSize: Int = 4096
+    public internal(set) var hiddenLayers: Int = 32
+    public internal(set) var intermediateSize: Int = 14336
+    public internal(set) var attentionHeads: Int = 32
+    public internal(set) var kvHeads: Int = 8
+    public internal(set) var linearNumValueHeads: Int = 64
+    public internal(set) var linearNumKeyHeads: Int = 16
+    public internal(set) var linearKeyHeadDim: Int = 192
+    public internal(set) var linearValueHeadDim: Int = 128
+    public internal(set) var linearConvKernelDim: Int = 4
     var rmsNormEps: Float = 1e-6
-    var vocabularySize: Int = 151_936
+    public internal(set) var vocabularySize: Int = 151_936
     var ropeTheta: Float = 100000.0
     var partialRotaryFactor: Float = 0.25
     var maxPositionEmbeddings: Int = 131072
     var tieWordEmbeddings: Bool = false
     var attentionBias: Bool = false
-    var headDim: Int?
+    public internal(set) var headDim: Int?
     var ropeScaling: [String: StringOrNumber]?
     var fullAttentionInterval: Int = 4
     var mropeSection: [Int] = [11, 11, 10]
     var layerTypes: [String]?
-    var resolvedLayerTypes: [String] = []
+    /// The attention kind of each layer, `"linear_attention"` or `"full_attention"`.
+    public internal(set) var resolvedLayerTypes: [String] = []
+    public internal(set) var mtpNumHiddenLayers: Int = 0
     var mtpUseDedicatedEmbeddings: Bool = false
 
     // MoE fields
-    var numExperts: Int = 0
-    var numExpertsPerTok: Int = 0
+    public internal(set) var numExperts: Int = 0
+    public internal(set) var numExpertsPerTok: Int = 0
     var decoderSparseStep: Int = 1
-    var sharedExpertIntermediateSize: Int = 0
-    var moeIntermediateSize: Int = 0
+    public internal(set) var sharedExpertIntermediateSize: Int = 0
+    public internal(set) var moeIntermediateSize: Int = 0
     var normTopkProb: Bool = true
-
-    // MTP — number of Multi-Token Prediction head layers.
-    // Port of omlx commit 696d90a: patches/mlx_lm_mtp/qwen35_model.py
-    // `_patch_text_model_args` attaches this from config.json at runtime.
-    var mtpNumHiddenLayers: Int = 0
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -637,7 +634,8 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         convInput: MLXArray, output: MLXArray
     )? {
         guard qkNormalization == .qwen35RMSScaled, conv1d.bias == nil,
-            !(inProjQKV is HadamardQuantizedLinear)
+            !(inProjQKV is MLXNN.HadamardQuantizedLinear
+                || inProjQKV is MLXLMCommon.HadamardQuantizedLinear)
         else { return nil }
         return GatedDeltaConvolution.apply(state: convState, inputs: qkv, weight: conv1d.weight)
     }
@@ -696,9 +694,12 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         // entire chunk. Retaining that parent in every recurrent transaction
         // costs gigabytes. Contiguous materializes oversized backing without
         // changing any bits; leave other model families and decode untouched.
+        let isHadamardQKV =
+            inProjQKV is MLXNN.HadamardQuantizedLinear
+            || inProjQKV is MLXLMCommon.HadamardQuantizedLinear
         let newConvState = qwen4Keep(
-            S > 1 && inProjQKV is HadamardQuantizedLinear ? contiguous(convTail) : convTail)
-        if S > 1 && inProjQKV is HadamardQuantizedLinear {
+            S > 1 && isHadamardQKV ? contiguous(convTail) : convTail)
+        if S > 1 && isHadamardQKV {
             PrismHadamardPrefillCarry.submit(newConvState)
         }
         let convOut = fused?.output ?? qwen4Keep(convActivation(conv1d(convInput)))
@@ -2591,7 +2592,8 @@ public class Qwen35TextModelInner: Module {
                 liveBatchRows: inputs.dim(0), sequenceWidth: inputs.dim(1)) : nil
         defer { shapeCall?.end() }
         return PrismHadamardPrefillCarry.withScope(
-            isPacked: embedTokens is HadamardQuantizedEmbedding,
+            isPacked: embedTokens is MLXNN.HadamardQuantizedEmbedding
+                || embedTokens is MLXLMCommon.HadamardQuantizedEmbedding,
             batch: inputs.dim(0), width: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
             capturesState: captureRecurrentWindow, caches: caches
@@ -2659,7 +2661,8 @@ public class Qwen35TextModelInner: Module {
                 liveBatchRows: inputs.dim(0), sequenceWidth: inputs.dim(1)) : nil
         defer { shapeCall?.end() }
         return PrismHadamardPrefillCarry.withScope(
-            isPacked: embedTokens is HadamardQuantizedEmbedding,
+            isPacked: embedTokens is MLXNN.HadamardQuantizedEmbedding
+                || embedTokens is MLXLMCommon.HadamardQuantizedEmbedding,
             batch: inputs.dim(0), width: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
             capturesState: captureRecurrentWindow, caches: caches
@@ -2727,7 +2730,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public let model: Qwen35TextModelInner
-    let configuration: Qwen35TextConfiguration
+    /// The text model's geometry.
+    public let configuration: Qwen35TextConfiguration
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
@@ -2865,6 +2869,30 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         try cbv2LayerKinds.enumerated().map { storageIndex, kind in
             try makeLayerCache(kind.modelLayerIndex ?? storageIndex, kind)
         }
+    }
+
+
+    public var excludedCheckpointNamespaces: [String] {
+        hasMTPHead ? [] : Qwen35CheckpointPolicy.excludedTargetNamespaces
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        let rawMTPWeights =
+            hasMTPHead
+            ? checkpoint.weights.filter {
+                $0.key.hasPrefix("mtp.") || $0.key.hasPrefix("language_model.mtp.")
+            } : [:]
+        var checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
+            checkpoint, layout: .text, tiedWordEmbeddings: configuration.tieWordEmbeddings)
+        for (key, value) in rawMTPWeights {
+            let targetKey =
+                key.hasPrefix("language_model.")
+                ? String(key.dropFirst("language_model.".count)) : key
+            checkpoint.weights[targetKey] = value
+        }
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        return checkpoint
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -3357,6 +3385,12 @@ extension Qwen35TextModel: LoRAModel {
     }
 }
 
+extension Qwen35TextModel: ModelComponentsProviding {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        Qwen35CheckpointPolicy.components
+    }
+}
+
 extension Qwen35TextModel: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
@@ -3380,6 +3414,9 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
     public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
 
     @ModuleInfo(key: "language_model") var languageModel: Qwen35TextModel
+
+    /// The text backbone's geometry.
+    public var configuration: Qwen35TextConfiguration { languageModel.configuration }
 
     public init(_ args: Qwen35Configuration) {
         let textModel = Qwen35TextModel(args.textConfig)
@@ -3423,6 +3460,28 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
             any CBv2AttendingLayerCache
     ) rethrows -> [any CBv2AttendingLayerCache] {
         try languageModel.newCacheV2(makeLayerCache: makeLayerCache)
+    }
+
+
+    public var excludedCheckpointNamespaces: [String] {
+        languageModel.hasMTPHead ? [] : Qwen35CheckpointPolicy.excludedTargetNamespaces
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        let rawMTPWeights =
+            languageModel.hasMTPHead
+            ? checkpoint.weights.filter {
+                $0.key.hasPrefix("mtp.") || $0.key.hasPrefix("language_model.mtp.")
+            } : [:]
+        var checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
+            checkpoint, layout: .wrappedText,
+            tiedWordEmbeddings: languageModel.configuration.tieWordEmbeddings)
+        for (key, value) in rawMTPWeights {
+            checkpoint.weights[key.hasPrefix("language_model.") ? key : "language_model." + key] =
+                value
+        }
+        checkpoint.weights = languageModel.sanitize(weights: checkpoint.weights)
+        return checkpoint
     }
 
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
@@ -3584,6 +3643,12 @@ extension Qwen35Model: LoRAModel {
     }
 }
 
+extension Qwen35Model: ModelComponentsProviding {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        Qwen35CheckpointPolicy.components
+    }
+}
+
 extension Qwen35Model: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
 }
@@ -3593,12 +3658,12 @@ extension Qwen35Model: SpeculativeCacheRewindModel {
 // `Qwen35MoEModel` subclasses `Qwen35Model` and inherits both declarations.
 extension Qwen35Model {
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
-    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
 }
 
 extension Qwen35TextModel {
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
-    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
 }
 
 // MARK: - Qwen35Model + MTPCapable

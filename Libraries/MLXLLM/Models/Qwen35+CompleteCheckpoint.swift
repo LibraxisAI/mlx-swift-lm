@@ -9,11 +9,15 @@ extension Qwen35TextModel: CBv2CompleteCheckpointKVTypeProviding {
     /// constructing an embedding graph or enabling unvalidated formats.
     var cbv2CheckpointActivationDType: DType? {
         let dtype: DType
-        if let embedding = model.embedTokens as? HadamardQuantizedEmbedding {
+        if let embedding = model.embedTokens as? MLXNN.HadamardQuantizedEmbedding {
             guard let biases = embedding.biases, embedding.scales.dtype == biases.dtype else { return nil }
             // The published Prism pack keeps FP32 normalizers. RMSNorm promotes
             // the FP16 embedding output before projections, so native KV and
             // recurrent convolution rows are FP32, not the packed scale dtype.
+            guard model.cbv2UniformLayerNormDType == .float32 else { return nil }
+            dtype = .float32
+        } else if let embedding = model.embedTokens as? MLXLMCommon.HadamardQuantizedEmbedding {
+            guard let biases = embedding.biases, embedding.scales.dtype == biases.dtype else { return nil }
             guard model.cbv2UniformLayerNormDType == .float32 else { return nil }
             dtype = .float32
         } else if let embedding = model.embedTokens as? QuantizedEmbedding {

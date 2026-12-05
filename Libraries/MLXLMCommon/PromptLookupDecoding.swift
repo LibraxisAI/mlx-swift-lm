@@ -294,7 +294,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
             accepted = count
             correction = values[count]
             let rows = DeferredTokenLogProbabilities.recording(
-                [tokens[...count]], sampledFrom: [result.logits[0, ...count, 0...]],
+                [tokens[...count]], from: [result.logits[0, ...count, 0...]],
                 topK: base.logProbabilityTopK)
             pendingProbabilities += (0 ..< count).map { rows.isEmpty ? nil : rows[$0] }
             base.deferredLogProbabilities = rows.last

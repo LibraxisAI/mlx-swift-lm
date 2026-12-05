@@ -152,9 +152,9 @@ private enum Language {
             keys = keys.reshaped(B, L, kvHeads, headDim).transposed(0, 2, 1, 3)
             values = values.reshaped(B, L, kvHeads, headDim).transposed(0, 2, 1, 3)
 
-            let offset = cache?.offset ?? 0
-            queries = rotaryEmbedding(queries, offset: offset)
-            keys = rotaryEmbedding(keys, offset: offset)
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rotaryEmbedding, to: queries, offset: offset)
+            keys = applyRotaryPosition(rotaryEmbedding, to: keys, offset: offset)
 
             let output = attentionWithCacheUpdate(
                 queries: queries,
@@ -184,7 +184,7 @@ private enum Language {
         }
 
         public func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            down(swiGLU(gate(x), up(x)))
         }
     }
 
@@ -1088,7 +1088,9 @@ public class FastVLM: Module, VLMModel, KVCacheDimensionProvider {
             return languageModel.model.embedTokens(inputIds)
         }
 
-        let (_, imageFeatures, _) = visionModel(pixelValues.transposed(0, 2, 3, 1))
+        let dtype = visionModel.visionModel.patchEmbed.blocks[0].reparamConv.weight.dtype
+        let (_, imageFeatures, _) = visionModel(
+            pixelValues.asType(dtype).transposed(0, 2, 3, 1))
         let (B, H, W, C) = (
             imageFeatures.dim(0), imageFeatures.dim(1), imageFeatures.dim(2),
             imageFeatures.dim(3)

@@ -7,7 +7,8 @@ import MLXNN
 public enum Qwen35PromptWavefront {
     /// Whether `model` builds wavefronts: dense MLPs and a plain token embedding.
     public static func supports(_ model: Qwen35TextModel) -> Bool {
-        !(model.model.embedTokens is HadamardQuantizedEmbedding)
+        !(model.model.embedTokens is MLXNN.HadamardQuantizedEmbedding
+            || model.model.embedTokens is MLXLMCommon.HadamardQuantizedEmbedding)
             && model.model.layers.allSatisfy { $0.mlp is Qwen3NextMLP }
     }
 

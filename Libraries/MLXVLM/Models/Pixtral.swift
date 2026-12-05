@@ -325,7 +325,7 @@ internal enum PixtralVision {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            downProj(silu(gateProj(x)) * upProj(x))
+            downProj(swiGLU(gateProj(x), upProj(x)))
         }
     }
 
@@ -569,9 +569,9 @@ private enum PixtralLanguage {
                 keys = kNorm(keys)
             }
 
-            let offset = cache?.offset ?? 0
-            queries = rope(queries, offset: offset)
-            keys = rope(keys, offset: offset)
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rope, to: queries, offset: offset)
+            keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
             let output = attentionWithCacheUpdate(
                 queries: queries, keys: keys, values: values,
@@ -601,7 +601,7 @@ private enum PixtralLanguage {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            down(swiGLU(gate(x), up(x)))
         }
     }
 
@@ -1058,8 +1058,7 @@ public struct PixtralProcessor: UserInputProcessor {
         if input.images.isEmpty {
             let tokens = tokenizer.encode(text: prompt)
             let tokensArray = MLXArray(tokens).expandedDimensions(axis: 0)
-            let mask = ones(like: tokensArray)
-            return LMInput(text: .init(tokens: tokensArray, mask: mask), image: nil)
+            return LMInput(text: .init(tokens: tokensArray), image: nil)
         } else {
             guard input.images.count == 1 else {
                 throw VLMError.singleImageAllowed
@@ -1136,12 +1135,11 @@ public struct PixtralProcessor: UserInputProcessor {
             promptTokens.insert(contentsOf: imageTokens, at: insertIndex)
 
             let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-            let mask = ones(like: promptArray)
 
             // `asMLXArray` already gives the BCHW layout of the vision model.
 
             return LMInput(
-                text: .init(tokens: promptArray, mask: mask),
+                text: .init(tokens: promptArray),
                 image: .init(pixels: pixels, frames: [THW(1, paddedHeight, paddedWidth)])
             )
         }

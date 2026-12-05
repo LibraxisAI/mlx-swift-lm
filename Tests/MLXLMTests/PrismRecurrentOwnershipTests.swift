@@ -15,11 +15,11 @@ final class PrismRecurrentOwnershipTests: XCTestCase {
              "full_attention_interval":4,"vocab_size":4,"mtp_num_hidden_layers":0}
             """.utf8))
         let layer = Qwen35GatedDeltaNet(config)
-        let packed = try HadamardQuantizedLinear(
+        let packed = try MLXNN.HadamardQuantizedLinear(
             weight: .zeros([192, 32], dtype: .uint32),
             scales: .ones([192, 4], dtype: .float16), biases: .ones([192, 4], dtype: .float16),
             groupSize: 128, bits: 2,
-            transform: SignedBlockHadamard(blockSize: 512, signs: Array(repeating: 1, count: 512)))
+            transform: MLXNN.SignedBlockHadamard(blockSize: 512, signs: Array(repeating: 1, count: 512)))
         layer.update(modules: ModuleChildren.unflattened([("in_proj_qkv", packed)]))
         for batch in [1, 2] {
             let owners = try (0..<batch).map { _ in

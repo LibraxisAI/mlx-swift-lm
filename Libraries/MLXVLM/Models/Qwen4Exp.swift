@@ -485,3 +485,8 @@ extension Qwen4Exp: CBv2MTPPolicyTopTwoProviding {
         languageModel.cbv2MTPTopTwo(logits)
     }
 }
+
+extension Qwen4Exp {
+    public var toolCallFormat: ToolCallFormat? { .qwen35 }
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+}

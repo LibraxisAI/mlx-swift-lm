@@ -687,7 +687,7 @@ extension KernelTests {
                 case .info(let value):
                     info = value
                     lastIsInfo = true
-                case .rejectedToolCall:
+                case .rejectedToolCall, .reasoning, .steering:
                     break
                 }
             }

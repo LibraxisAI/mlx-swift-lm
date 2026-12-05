@@ -12,6 +12,7 @@ private enum Qwen3VLError: Error {
     case featureTokenMismatch(expected: Int, actual: Int)
     case missingImageGrid
     case invalidImagePixels(shape: [Int], expectedWidth: Int)
+    case invalidEmbeddingInput
 }
 
 private let ropeDeltasKey = LMOutput.Key<MLXArray>("qwen35vl.ropeDeltas")
@@ -205,10 +206,9 @@ public struct Qwen3VLProcessor: UserInputProcessor {
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
 
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray),
             image: processedImage,
             video: processedVideo)
     }
@@ -1206,7 +1206,7 @@ enum Qwen3VLLanguage {
 
         func callAsFunction(
             _ x: MLXArray,
-            mask: MLXArray?,
+            mask: MLXFast.ScaledDotProductAttentionMaskMode,
             cache: KVCache?,
             positionIds: MLXArray?
         ) -> MLXArray {
@@ -1260,20 +1260,14 @@ enum Qwen3VLLanguage {
                 return wo(output)
             }
 
-            var kvSequenceLength = keys.dim(-2)
             var positionIds = positionIds
 
             if positionIds == nil {
                 let offset = cache?.offset ?? 0
-                kvSequenceLength += offset + 1
                 var base = MLXArray(stride(from: offset, to: offset + length, by: 1)).asType(.int32)
                 base = tiled(base[.newAxis, 0...], repetitions: [batch, 1])
                 positionIds = base[.newAxis, 0..., 0...]
                 positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
-            } else {
-                if let cache {
-                    kvSequenceLength += cache.offset + 1
-                }
             }
 
             let (cosValues, sinValues) = rotaryEmbedding(positionIds: positionIds!, dtype: x.dtype)
@@ -1281,21 +1275,13 @@ enum Qwen3VLLanguage {
             (queries, keys) = Qwen3VLLanguage.applyMultimodalRotary(
                 q: queries, k: keys, cos: cosValues, sin: sinValues)
 
-            let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode
-            if let mask {
-                let slicedMask = mask[.ellipsis, 0 ..< kvSequenceLength]
-                attentionMask = .array(slicedMask)
-            } else {
-                attentionMask = .none
-            }
-
             let output = attentionWithCacheUpdate(
                 queries: queries,
                 keys: keys,
                 values: values,
                 cache: cache,
                 scale: scale,
-                mask: attentionMask
+                mask: mask
             )
             .transposed(0, 2, 1, 3)
             .reshaped(batch, length, -1)
@@ -1419,7 +1405,7 @@ enum Qwen3VLLanguage {
 
         func callAsFunction(
             _ x: MLXArray,
-            mask: MLXArray?,
+            mask: MLXFast.ScaledDotProductAttentionMaskMode,
             cache: KVCache?,
             positionIds: MLXArray?
         ) -> MLXArray {
@@ -1438,7 +1424,7 @@ enum Qwen3VLLanguage {
             guard let cache = cache as? KVCache else {
                 preconditionFailure("Qwen3-VL CBv2 layer cache must conform to KVCache")
             }
-            return self(x, mask: nil, cache: cache, positionIds: positionIds)
+            return self(x, mask: .none, cache: cache, positionIds: positionIds)
         }
     }
 
@@ -1479,9 +1465,11 @@ enum Qwen3VLLanguage {
                 fatalError("Either input ids or embeddings must be provided")
             }
 
-            var mask = mask
-            if mask == nil {
-                mask = createAttentionMask(h: hidden, cache: cache)
+            let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode
+            if let mask {
+                attentionMask = .array(mask)
+            } else {
+                attentionMask = createAttentionMask(h: hidden, cache: cache?.first)
             }
 
             // Loop-invariant: the scatter targets the same token positions in
@@ -1494,7 +1482,8 @@ enum Qwen3VLLanguage {
 
             for (index, layer) in layers.enumerated() {
                 let layerCache = cache?[index]
-                hidden = layer(hidden, mask: mask, cache: layerCache, positionIds: positionIds)
+                hidden = layer(
+                    hidden, mask: attentionMask, cache: layerCache, positionIds: positionIds)
 
                 if let embeds = deepstackEmbeds, index < embeds.count,
                     let deepstackIndices
@@ -1757,8 +1746,10 @@ extension Qwen3VLLanguage {
 
         var mropePositionDeltas: [Int] = []
         let mask = attentionMask ?? ones(like: inputIds)
+        var imageIndex = 0
+        var videoIndex = 0
 
-        // Process each batch item (assume batch=1 for now)
+        // Process each batch item.
         for batchIdx in 0 ..< batchSize {
             var batchInputIds = inputIds[batchIdx, 0...]
 
@@ -1791,8 +1782,6 @@ extension Qwen3VLLanguage {
             var st = 0
             var remainImages = imageNums
             var remainVideos = videoNums
-            var imageIndex = 0
-            var videoIndex = 0
 
             // Process each image/video in sequence
             for _ in 0 ..< (imageNums + videoNums) {
@@ -1810,6 +1799,8 @@ extension Qwen3VLLanguage {
                 } else {
                     edVideo = inputTokens.count + 1
                 }
+
+                guard edImage < inputTokens.count || edVideo < inputTokens.count else { break }
 
                 let (t, h, w, ed): (Int, Int, Int, Int)
                 if edImage < edVideo {
@@ -1906,8 +1897,7 @@ extension Qwen3VLLanguage {
                     expandedMask, expandedPositions,
                     positionIds[0..., batchIdx ..< batchIdx + 1, 0...])
 
-                // Replace this batch's position IDs (assumes batch size = 1)
-                positionIds = newPositions
+                positionIds[0..., batchIdx ..< batchIdx + 1, 0...] = newPositions
 
                 let maxPosId = llmPositions.max().item(Int.self)
                 mropePositionDeltas.append(maxPosId + 1 - inputTokens.count)
@@ -1974,9 +1964,18 @@ private func qwen3VLGateUpQuantizationAliases(for path: String) -> [String] {
 
 // MARK: - Model
 
+private final class Qwen3VLVisionStack: Module {
+    @ModuleInfo(key: "vision_tower") var tower: Qwen3VLVision.VisionModel
+
+    init(_ config: Qwen3VLConfiguration.VisionConfiguration) {
+        _tower.wrappedValue = Qwen3VLVision.VisionModel(config)
+    }
+}
+
 public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
 
-    @ModuleInfo(key: "vision_tower") var visionModel: Qwen3VLVision.VisionModel
+    @ModuleInfo(key: "vision_tower") var visionModel: Qwen3VLVision.VisionModel?
+    private let onDemandVision: OnDemandComponent<Qwen3VLVisionStack>
     @ModuleInfo(key: "language_model") var languageModel: Qwen3VLLanguage.LanguageModel
 
     public let config: Qwen3VLConfiguration
@@ -1985,6 +1984,9 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
     public init(_ config: Qwen3VLConfiguration) {
         self.config = config
         _visionModel.wrappedValue = Qwen3VLVision.VisionModel(config.visionConfiguration)
+        onDemandVision = OnDemandComponent(.vision) {
+            Qwen3VLVisionStack(config.visionConfiguration)
+        }
         _languageModel.wrappedValue = Qwen3VLLanguage.LanguageModel(config)
     }
 
@@ -2167,7 +2169,8 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
 
     private func visionFeatureBundle(
         pixelParts: [MLXArray], grids: [THW], textDType: DType
-    ) -> (features: MLXArray, deepstack: [MLXArray], counts: [Int]) {
+    ) throws -> (features: MLXArray, deepstack: [MLXArray], counts: [Int]) {
+        let visionModel = try visionModel ?? onDemandVision.load().tower
         let pixels = concatenated(
             pixelParts.map {
                 $0.asType(visionModel.patchEmbed.proj.weight.dtype)
@@ -2226,7 +2229,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         let textDType = languageModel.model.embedTokens(
             MLXArray([Int32(0)]).reshaped([1, 1])
         ).dtype
-        let bundle = visionFeatureBundle(
+        let bundle = try visionFeatureBundle(
             pixelParts: [imagePixels], grids: imageGrids, textDType: textDType)
         let expectedFeatures = bundle.counts.reduce(0, +)
         guard bundle.features.ndim == 2, bundle.features.dim(0) == expectedFeatures,
@@ -2339,6 +2342,8 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
     private func visionInputs(_ input: LMInput) throws -> VisionInputs {
         var result = VisionInputs()
 
+        guard input.image != nil || input.video != nil else { return result }
+        let visionModel = try visionModel ?? onDemandVision.load().tower
         let dtype = visionModel.patchEmbed.proj.weight.dtype
         var pixelParts: [MLXArray] = []
 
@@ -2367,7 +2372,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         let inputIds = input.text.tokens
         let textEmbeds = languageModel.model.embedTokens(inputIds)
         // The same tower, split, and dtype cast the CBv2 vision seam uses.
-        let bundle = visionFeatureBundle(
+        let bundle = try visionFeatureBundle(
             pixelParts: [pixelValues], grids: framesList, textDType: textEmbeds.dtype)
 
         let (mergedEmbeds, visualIndices) = try mergeInputIdsWithImageFeatures(
@@ -2382,6 +2387,31 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         result.deepstackEmbeds = bundle.deepstack.isEmpty ? nil : bundle.deepstack
 
         return result
+    }
+
+    /// Returns final normalized hidden states before vocabulary projection for one unpadded input.
+    public func hiddenStates(_ input: LMInput) throws -> MLXArray {
+        let tokens = input.text.tokens
+        guard tokens.ndim == 2, tokens.dim(0) == 1, tokens.dim(1) > 0,
+            input.text.mask == nil
+                || (input.text.mask?.shape == tokens.shape
+                    && (input.text.mask?.all().item(Bool.self) ?? false))
+        else {
+            throw Qwen3VLError.invalidEmbeddingInput
+        }
+        let vision = try visionInputs(input)
+        let (positions, _) = Qwen3VLLanguage.getRopeIndex(
+            inputIds: tokens,
+            imageGridTHW: vision.imageFrames,
+            videoGridTHW: vision.videoFrames,
+            spatialMergeSize: config.visionConfiguration.spatialMergeSize,
+            imageTokenId: config.imageTokenIndex,
+            videoTokenId: config.videoTokenIndex,
+            visionStartTokenId: config.visionStartTokenId)
+        return languageModel.model(
+            tokens, cache: nil, inputEmbeddings: vision.inputEmbeddings,
+            mask: nil, positionIds: positions, visualIndices: vision.visualIndices,
+            deepstackEmbeds: vision.deepstackEmbeds)
     }
 
     public func prepare(
@@ -2627,8 +2657,39 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
                     aliases: qwen3VLPolicyPathCandidates(for: path),
                     in: self)
             })
-        return visionModel.sanitize(weights: fused)
+        return Qwen3VLVision.VisionModel.sanitize(weights: fused, config: config.visionConfiguration)
     }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var rules: [CheckpointNameMapping.Rule] = [
+            .replacePrefix("model.visual", with: "vision_tower"),
+            .replacePrefix("visual", with: "vision_tower"),
+            .replacePrefix("model.vision_tower", with: "vision_tower"),
+            .replacePrefix("model.language_model", with: "language_model.model"),
+            .replacePrefix("lm_head", with: "language_model.lm_head"),
+        ]
+        if config.textConfiguration.tieWordEmbeddings {
+            rules.append(.excludePrefix("language_model.lm_head"))
+        }
+        var checkpoint = try checkpoint.mapNames(using: CheckpointNameMapping(rules))
+        checkpoint.weights = sanitize(weights: checkpoint.weights)
+        return checkpoint
+    }
+}
+
+extension Qwen3VL: ModelComponentsProviding {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        [
+            .vision: [
+                CheckpointComponent(
+                    name: "vision_tower",
+                    namespaces: ["vision_tower", "model.vision_tower", "visual", "model.visual"],
+                    destination: "vision_tower")
+            ]
+        ]
+    }
+
+    public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
 }
 
 extension Qwen3VL: QuantizationPathAliasing {
@@ -2650,6 +2711,19 @@ extension Qwen3VL: PreparedInputSplitting {
             imageTokenId: config.imageTokenIndex,
             videoTokenId: config.videoTokenIndex,
             mergeSize: config.visionConfiguration.spatialMergeSize)
+    }
+}
+
+extension Qwen3VL: ModelStateRewinding {
+
+    public func rewoundState(
+        _ state: LMOutput.State, keeping prefix: [Int], dropping dropped: [Int]
+    ) -> LMOutput.State? {
+        QwenVL.rewoundState(
+            state, keeping: prefix, dropping: dropped,
+            imageTokenId: config.imageTokenIndex,
+            videoTokenId: config.videoTokenIndex,
+            key: ropeDeltasKey)
     }
 }
 
@@ -2776,7 +2850,11 @@ public struct Qwen3VLMessageGenerator: MessageGenerator {
             let startDelimiter = reasoningProtocol.startDelimiter
             let endDelimiter = reasoningProtocol.endDelimiter
             let reasoningAndContent: Substring?
-            if message.prefilledReasoningStartDelimiter == startDelimiter {
+            if let recorded = message.reasoning {
+                // The session already streamed reasoning apart from the content.
+                reasoning = recorded
+                reasoningAndContent = nil
+            } else if message.prefilledReasoningStartDelimiter == startDelimiter {
                 reasoningAndContent = message.content[...]
             } else if message.content.hasPrefix(startDelimiter) {
                 reasoningAndContent = message.content.dropFirst(startDelimiter.count)

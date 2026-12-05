@@ -203,7 +203,7 @@ struct Gemma4VideoInputTests {
         return try JSONDecoder().decode(Gemma4Configuration.self, from: Data(json.utf8))
     }
 
-    private static func makeProcessorConfig(videoBudgetLine: String) throws
+    static func makeProcessorConfig(videoBudgetLine: String = "") throws
         -> Gemma4ProcessorConfiguration
     {
         let json = """

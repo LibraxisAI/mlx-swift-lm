@@ -286,6 +286,14 @@ public enum Qwen4WeightedExpertUnsort: Sendable {
     }
 }
 
+/// Quantized expert projections benefit from grouping repeated expert routes at smaller batch
+/// sizes because each unsorted route can require another quantized weight read. Dense projections
+/// retain the higher crossover point, where sorting overhead is more readily amortized.
+@inline(__always)
+func shouldSortExpertRoutes(routeCount: Int, quantized: Bool) -> Bool {
+    routeCount >= (quantized ? 16 : 64)
+}
+
 // MARK: - SwitchGLU
 
 /// Semantic profile required by the exact Gemma direct-reduction experiment.

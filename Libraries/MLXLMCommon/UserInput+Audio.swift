@@ -20,32 +20,21 @@ extension UserInput.AudioFormat {
 
 extension UserInput.Audio {
 
-    /// The samples of the audio. A `.url` reader pass that fails runs once more with a
-    /// new reader; a second failure throws `VideoReaderFailure` with medium `.audio`.
-    public func asMLXArray(processing: UserInput.AudioProcessing = .init()) async throws -> MLXArray
+    /// Decodes the file or reads its embedded track, retrying a failed track read once.
+    public func asMLXArray(processing: UserInput.AudioProcessing = .init()) async throws
+        -> MaterializedArray
     {
         switch source {
         case .url(let url):
             #if canImport(AVFoundation)
-            let asset = AVURLAsset(url: url)
-
-            guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
-                throw UserInputError.noAudioData(url)
+            let samples: [Float]
+            if let file = try? AVAudioFile(forReading: url) {
+                samples = try Self.decode(file, url: url, processing: processing)
+            } else {
+                // Containers Core Audio cannot open, such as movies.
+                samples = try await Self.decodeWithAssetReader(url, processing: processing)
             }
-
-            let settings: [String: Any] = [
-                AVFormatIDKey: processing.audioFormat.asAudioFormatID,
-                AVSampleRateKey: processing.sampleRate,
-                AVNumberOfChannelsKey: processing.channels,
-                AVLinearPCMBitDepthKey: 32,
-                AVLinearPCMIsFloatKey: true,
-                AVLinearPCMIsNonInterleaved: false,
-            ]
-
-            let samples = try await VideoReaderRetry.run {
-                try Self.samples(asset, track: track, settings: settings)
-            }
-            return MLXArray(samples)
+            return MLXArray(samples).materialized()
             #else
             fatalError("Audio processing is not supported on this platform.")
             #endif
@@ -55,32 +44,119 @@ extension UserInput.Audio {
     }
 
     #if canImport(AVFoundation)
-    /// One reader pass over `track`. A reader that does not complete throws
-    /// `VideoReaderFailure`.
-    private static func samples(
-        _ asset: AVAsset, track: AVAssetTrack, settings: [String: Any]
+
+    /// Decodes with AVAudioFile and AVAudioConverter. Unlike AVAssetReader, these do not
+    /// start the CoreAudio HAL, which can block on a microphone TCC check on headless hosts.
+    private static func decode(
+        _ file: AVAudioFile, url: URL, processing: UserInput.AudioProcessing
     ) throws -> [Float] {
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
-        let reader = try AVAssetReader(asset: asset)
-        reader.add(output)
-        reader.startReading()
-
-        var samples: [Float] = []
-
-        while let sampleBuffer = VideoReaderRetry.nextSample(output, of: reader) {
-            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-
-            let byteCount = CMBlockBufferGetDataLength(blockBuffer)
-            var chunk = [Float](repeating: 0, count: byteCount / MemoryLayout<Float>.size)
-            CMBlockBufferCopyDataBytes(
-                blockBuffer, atOffset: 0, dataLength: byteCount, destination: &chunk)
-            samples.append(contentsOf: chunk)
+        let channels = AVAudioChannelCount(processing.channels)
+        guard
+            let target = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: processing.sampleRate,
+                channels: channels, interleaved: true)
+        else {
+            throw UserInputError.unableToLoad(url)
         }
 
-        guard reader.status == .completed else {
-            throw VideoReaderFailure(reader: reader, medium: .audio)
+        let source = file.processingFormat
+        let frames = AVAudioFrameCount(file.length)
+        guard frames > 0 else { return [] }
+        guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: frames) else {
+            throw UserInputError.unableToLoad(url)
         }
-        return samples
+        try file.read(into: input)
+
+        if source.sampleRate == target.sampleRate, source.channelCount == 1, channels == 1 {
+            return samples(input)
+        }
+
+        guard let converter = AVAudioConverter(from: source, to: target) else {
+            throw UserInputError.unableToLoad(url)
+        }
+        converter.downmix = true
+
+        let ratio = target.sampleRate / source.sampleRate
+        let capacity = AVAudioFrameCount((Double(input.frameLength) * ratio).rounded(.up)) + 1024
+        var result: [Float] = []
+        var consumed = false
+        while true {
+            guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
+                throw UserInputError.unableToLoad(url)
+            }
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { _, inputStatus in
+                if consumed {
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                consumed = true
+                inputStatus.pointee = .haveData
+                return input
+            }
+            if let error { throw error }
+            result.append(contentsOf: samples(output))
+            switch status {
+            case .haveData:
+                continue
+            case .endOfStream, .inputRanDry:
+                return result
+            case .error:
+                throw UserInputError.unableToLoad(url)
+            @unknown default:
+                return result
+            }
+        }
     }
+
+    /// Interleaved float samples of `buffer`.
+    private static func samples(_ buffer: AVAudioPCMBuffer) -> [Float] {
+        guard let data = buffer.floatChannelData else { return [] }
+        let count = Int(buffer.frameLength) * Int(buffer.format.channelCount)
+        return Array(UnsafeBufferPointer(start: data[0], count: count))
+    }
+
+    private static func decodeWithAssetReader(
+        _ url: URL, processing: UserInput.AudioProcessing
+    ) async throws -> [Float] {
+        let asset = AVURLAsset(url: url)
+
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+            throw UserInputError.noAudioData(url)
+        }
+
+        let settings: [String: Any] = [
+            AVFormatIDKey: processing.audioFormat.asAudioFormatID,
+            AVSampleRateKey: processing.sampleRate,
+            AVNumberOfChannelsKey: processing.channels,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+
+        return try await VideoReaderRetry.run {
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            let reader = try AVAssetReader(asset: asset)
+            reader.add(output)
+            reader.startReading()
+
+            var samples: [Float] = []
+            while let sampleBuffer = VideoReaderRetry.nextSample(output, of: reader) {
+                guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+
+                let byteCount = CMBlockBufferGetDataLength(blockBuffer)
+                var chunk = [Float](repeating: 0, count: byteCount / MemoryLayout<Float>.size)
+                CMBlockBufferCopyDataBytes(
+                    blockBuffer, atOffset: 0, dataLength: byteCount, destination: &chunk)
+                samples.append(contentsOf: chunk)
+            }
+
+            guard reader.status == .completed else {
+                throw VideoReaderFailure(reader: reader, medium: .audio)
+            }
+            return samples
+        }
+    }
+
     #endif
 }
