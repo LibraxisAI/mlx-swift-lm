@@ -206,6 +206,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
             throw MLXModelContainerEngineError.mediaUnsupported
         }
         let configuration = await model.configuration
+        let parameters = request.generationParameters(defaults: configuration.generationSampling)
         let tokenizer = await model.tokenizer
         let guidedConstraint = try await guided.constraint(
             for: request.responseFormat, tokenizer: tokenizer, configuration: configuration)
@@ -226,7 +227,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
         if let constraint = guidedConstraint {
             let guidedStream = MLXServerGuidedGeneration.serialStream(
-                model: model, input: input, parameters: request.generationParameters,
+                model: model, input: input, parameters: parameters,
                 constraint: constraint)
             let gate = executionGate
             gateTransferred = true
@@ -256,7 +257,6 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         let promptTokens = input.text.tokens.asArray(Int.self)
         let totalPromptTokens = promptTokens.count
 
-        let parameters = request.generationParameters
         let tools = request.tools?.map { $0.toolSpec() }
 
         let stream: AsyncStream<Generation>
@@ -555,9 +555,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     }
 
     func prepareUserInput(for request: OpenAIChatCompletionRequest) throws -> sending UserInput {
-        let context: [String: any Sendable]? = try Self.reasoningEffort(for: request).map {
-            ["enable_thinking": $0 != "none", "reasoning_effort": $0]
-        }
+        let context = try Self.chatTemplateContext(for: request)
         let tools = request.tools?.map { $0.toolSpec() }
         if supportsVision {
             let images = try MLXServerMediaDecoder.imagesByMessage(request.messages)
@@ -612,6 +610,24 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
     static func validateReasoningControls(_ request: OpenAIChatCompletionRequest) throws {
         _ = try reasoningEffort(for: request)
+    }
+
+    /// Chat-template variables derived from the reasoning controls.
+    ///
+    /// Structured output (`json_object` / `json_schema`) is enforced by a grammar from
+    /// the first generated token, so a thinking channel opened by the template would
+    /// collide with it. Observed on Gemma-4-26B: with thinking enabled, a strict
+    /// `json_schema` request looped inside the first string until the token ceiling
+    /// (0/2 valid, 146 s); with thinking disabled it was 2/2 valid in under 2 s.
+    /// Guided requests therefore always render the template without thinking.
+    static func chatTemplateContext(
+        for request: OpenAIChatCompletionRequest
+    ) throws -> [String: any Sendable]? {
+        let effort = try reasoningEffort(for: request)
+        if request.responseFormat?.requiresJSONOutput == true {
+            return ["enable_thinking": false, "reasoning_effort": "none"]
+        }
+        return effort.map { ["enable_thinking": $0 != "none", "reasoning_effort": $0] }
     }
 
     static func reasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {

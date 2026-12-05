@@ -61,6 +61,7 @@ public enum MiMoV26ModelFactory {
         let template: String
         let templateSource: String
         let generationSHA256: String?
+        let generationSampling: GenerationConfigFile.SamplingDefaults?
         let nativeEOS: Set<Int>
     }
     private static let assetNames = [
@@ -178,13 +179,14 @@ public enum MiMoV26ModelFactory {
             }
             let model = MiMoV26LoadedModel(loaded: loaded, prepared: prepared)
             try work.retainOwner(model)
-            let config = ModelConfiguration(
+            var config = ModelConfiguration(
                 directory: prepared.metadata.root,
                 defaultPrompt: prepared.configuration.defaultPrompt,
                 extraEOSTokens: prepared.configuration.extraEOSTokens,
                 eosTokenIds: prepared.nativeEOS,
                 toolCallFormat: prepared.configuration.toolCallFormat
                     ?? ToolCallFormat.infer(from: "mimo_v2"))
+            config.generationSampling = prepared.metadata.generationSampling
             return ModelContext(
                 configuration: config, model: model,
                 processor: prepared.processor, tokenizer: prepared.tokenizer)
@@ -281,12 +283,14 @@ public enum MiMoV26ModelFactory {
         }
         var eos = config.eosTokenIDs
         var generationHash: String?
+        var generationSampling: GenerationConfigFile.SamplingDefaults?
         if assets.contains(where: { $0.name == "generation_config.json" }) {
             let generation = try readSmall(root.appendingPathComponent("generation_config.json"))
             generationHash = hash(generation)
-            if let explicit = try JSONDecoder().decode(GenerationConfigFile.self, from: generation)
-                .eosTokenIds
-            {
+            let generationConfig = try JSONDecoder().decode(
+                GenerationConfigFile.self, from: generation)
+            generationSampling = generationConfig.sampling
+            if let explicit = generationConfig.eosTokenIds {
                 eos = Set(explicit.values)
             }
         }
@@ -299,7 +303,8 @@ public enum MiMoV26ModelFactory {
         return .init(
             root: root, assets: assets, configSHA256: hash(data),
             tokenizerConfigSHA256: hash(tokenizerData), template: template,
-            templateSource: source, generationSHA256: generationHash, nativeEOS: eos)
+            templateSource: source, generationSHA256: generationHash,
+            generationSampling: generationSampling, nativeEOS: eos)
     }
 
     private static func captureAssets(_ root: URL) throws -> [Asset] {

@@ -49,12 +49,18 @@ public enum MLXServer {
             embeddingEngine = nil
         }
 
+        let metrics = ServerMetrics()
         let batchEngine: MLXCBv2ServerEngine?
         if configuration.batchV2 {
             let batch = try await MLXCBv2ServerEngine(
-                fallback: containerEngine, maxConcurrency: configuration.maxConcurrency,
+                fallback: containerEngine,
+                maxConcurrency: configuration.maxConcurrency,
                 kvCacheMB: configuration.kvCacheMB,
-                enablePrefixCache: loopbackPrefixCache)
+                enablePrefixCache: loopbackPrefixCache,
+                mtpMode: configuration.mtpMode,
+                mtpMaxDraft: configuration.mtpMaxDraft,
+                qwen4BatchedQSA: configuration.qwen4BatchedQSA,
+                metrics: metrics)
             batchEngine = batch
             if !batch.usesBatching {
                 let message =
@@ -102,13 +108,15 @@ public enum MLXServer {
             engine: engine,
             embeddingEngine: embeddingEngine,
             whisperEngine: whisperEngine,
+            metrics: metrics,
             defaultReasoningParser: configuration.reasoningParser,
             servedModelName: configuration.servedModelName
         )
         let app = MLXServerApplication.buildApplication(
             service: service,
             host: configuration.host,
-            port: configuration.port
+            port: configuration.port,
+            engineCapabilities: batchEngine?.engineCapabilities
         )
 
         do {

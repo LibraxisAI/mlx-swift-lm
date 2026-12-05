@@ -28,8 +28,7 @@
 //  (d) SEAM BUDGET: on a tiny random-weight MLXVLM `Gemma4`,
 //      `perVideoFrameVisionFeatures` runs the real tower at the VIDEO patch
 //      budget — per-frame soft-token counts match the processor's
-//      placeholder runs (regressing `isVideo: false` here inflates them to
-//      the image budget and fails), the wrapper's own `prepare` accepts the
+//      placeholder runs, the wrapper's own `prepare` accepts the
 //      congruent counts (maskedScatter throws on any mismatch), and
 //      `videoPlaceholderTokenId` mirrors `video_token_id` including its
 //      258_884 default.
@@ -403,17 +402,13 @@ final class CBv2VideoSeamTests: XCTestCase {
                 "per-frame features must use the VIDEO patch budget in the text hidden size")
         }
 
-        // Regression tripwire for hardcoding `isVideo: false`: the image
-        // seam on the SAME pixels yields the (larger) image budget.
+        // The same resized grid yields the same number of real tokens in both seams.
         let asImages = vlm.perImageVisionFeatures(
             pixels: video.pixels, frames: video.frames)
         XCTAssertEqual(asImages.count, 2)
-        for features in asImages {
-            XCTAssertEqual(features.shape, [1, Self.imageSoftTokens, 32])
+        for (image, video) in zip(asImages, perFrame) {
+            XCTAssertEqual(image.shape, video.shape)
         }
-        XCTAssertNotEqual(
-            perFrame[0].dim(1), asImages[0].dim(1),
-            "video and image budgets must be distinguishable on this fixture")
         XCTAssertEqual(
             perFrame[0].dtype, asImages[0].dtype,
             "both seams cast to the language model's embedding dtype")
@@ -443,6 +438,126 @@ final class CBv2VideoSeamTests: XCTestCase {
             vlm.videoPlaceholderTokenId, Gemma4VideoStubTokenizer.videoMarkerId)
         XCTAssertEqual(
             vlm.imagePlaceholderTokenId, Gemma4VideoStubTokenizer.imageMarkerId)
+    }
+
+    func testEncodedPaddingDoesNotChangeTheFirstPooledFeature() throws {
+        let config = try JSONDecoder().decode(
+            MLXVLM.Gemma4Configuration.self,
+            from: Data(
+                Self.tinyVLMConfigJSON.replacingOccurrences(
+                    of: "\"default_output_length\":",
+                    with: "\"use_clipped_linears\": true, \"default_output_length\":"
+                ).utf8))
+        let tower = Gemma4VisionTower(config.visionConfig)
+        // Force padding queries to carry nonzero encoder activations, even when their
+        // input embeddings are zero.
+        try tower.update(
+            parameters: ModuleParameters.unflattened([
+                "encoder.layers.0.self_attn.o_proj.output_min": MLXArray(Float(1))
+            ]), verify: [.noUnusedKeys, .shapeMismatch])
+
+        let pixels = MLXArray.ones([1, 3, 32, 32]) * Float(0.75)
+        let reference = tower(pixels, outputLength: 4)
+        let padded = tower(pixels)
+        XCTAssertEqual(padded.shape, reference.shape)
+        let first = padded[0..., 0 ..< 1]
+        let expected = reference[0..., 0 ..< 1]
+        XCTAssertTrue(allClose(first, expected, rtol: 2e-4, atol: 2e-4).item(Bool.self))
+    }
+
+    func testMixedImageGridsMatchTheirPromptSpansAndScatter() async throws {
+        let color = CIImage(color: CIColor(red: 0.3, green: 0.5, blue: 0.7))
+        let images: [UserInput.Image] = [
+            .ciImage(color.cropped(to: CGRect(x: 0, y: 0, width: 96, height: 32))),
+            .ciImage(color.cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))),
+        ]
+        let prepared = try await makeProcessor().prepare(
+            input: UserInput(chat: [.user("describe both", images: images)]))
+        let pixels = try XCTUnwrap(prepared.image)
+        let tokens = promptTokens(of: prepared)
+        let spans = placeholderRuns(in: tokens, id: Gemma4VideoStubTokenizer.imageMarkerId)
+        XCTAssertEqual(spans.map(\.length), [12, 16])
+
+        // 26B-A4B uses ordinary linears and standardizes pooled features.
+        let configJSON = Self.tinyVLMConfigJSON.replacingOccurrences(
+            of: "\"default_output_length\":",
+            with:
+                "\"standardize\": true, \"use_clipped_linears\": false, \"default_output_length\":")
+        let model = try makeTinyVLM(configJSON: configJSON)
+        let features = model.perImageVisionFeatures(pixels: pixels.pixels, frames: pixels.frames)
+        XCTAssertEqual(features.map { $0.dim(1) }, [12, 16])
+
+        let result = try model.prepare(
+            prepared, cache: model.newCache(parameters: nil), state: nil,
+            prefill: .init(stepSize: 1024))
+        guard case .logits(let output) = result else {
+            return XCTFail("Gemma4.prepare must return logits for the image prompt")
+        }
+        XCTAssertEqual(output.logits.shape, [1, tokens.count, 512])
+        XCTAssertTrue(all(isFinite(output.logits)).item(Bool.self))
+    }
+
+    func testClippedVisionFeaturesNormalizeBeforeProjection() throws {
+        try assertVisionProjectsNormalizedFeatures(standardize: false, epsilon: 0.25)
+    }
+
+    func testPlainVisionFeaturesStandardizeThenNormalizeBeforeProjection() throws {
+        try assertVisionProjectsNormalizedFeatures(standardize: true, epsilon: 1e-6)
+    }
+
+    private func assertVisionProjectsNormalizedFeatures(standardize: Bool, epsilon: Float) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let configJSON = Self.tinyVLMConfigJSON
+                .replacingOccurrences(
+                    of: "\"num_hidden_layers\": 1", with: "\"num_hidden_layers\": 0"
+                )
+                .replacingOccurrences(
+                    of: "\"rms_norm_eps\": 1e-6", with: "\"rms_norm_eps\": \(epsilon)"
+                )
+                .replacingOccurrences(
+                    of: "\"default_output_length\":",
+                    with: """
+                        "standardize": \(standardize),
+                        "use_clipped_linears": \(!standardize),
+                        "default_output_length":
+                        """)
+            let model = try makeTinyVLM(configJSON: configJSON)
+            let position = MLXArray([Float(0.125), 0.25] + Array(repeating: 0, count: 14))
+                .reshaped(1, 1, 16)
+            let projection = MLXArray.zeros([32, 16])
+            projection[0, 0] = MLXArray(Float(3))
+            projection[1, 1] = MLXArray(Float(-2))
+            var weights = [
+                "vision_tower.patch_embedder.input_proj.weight": MLXArray.zeros([16, 192]),
+                "vision_tower.patch_embedder.position_embedding_table": broadcast(
+                    position, to: [2, 64, 16]),
+                "embed_vision.embedding_projection.weight": projection,
+            ]
+            if standardize {
+                weights["vision_tower.std_bias"] = MLXArray(
+                    [Float(0.5), 1.5] + Array(repeating: 0, count: 14))
+                weights["vision_tower.std_scale"] = MLXArray(
+                    [Float(2), 3] + Array(repeating: 1, count: 14))
+            }
+            try model.update(
+                parameters: ModuleParameters.unflattened(weights),
+                verify: [.noUnusedKeys, .shapeMismatch])
+
+            let features = model.perImageVisionFeatures(
+                pixels: MLXArray.zeros([1, 3, 16, 16]), frames: nil)
+            let actual = try XCTUnwrap(features.first)
+            XCTAssertEqual(actual.shape, [1, 1, 32])
+            // Pooling adds both positional axes then scales by sqrt(16).
+            let first: Float = 1
+            let second: Float = standardize ? 1.5 : 2
+            let rms = sqrt((first * first + second * second) / 16 + epsilon)
+            let expected = [3 * first / rms, -2 * second / rms] + Array(repeating: 0, count: 30)
+            let values = actual.asArray(Float.self)
+            XCTAssertEqual(values.count, expected.count)
+            for (value, reference) in zip(values, expected) {
+                XCTAssertEqual(value, reference, accuracy: 1e-5)
+            }
+        }
     }
 
     /// The wrapper owns one shared Gemma4TextModel: repeated access, direct
@@ -731,5 +846,47 @@ final class CBv2VideoSeamTests: XCTestCase {
         XCTAssertFalse(json.contains("video_token_id"), "fixture must omit the key")
         let vlm = try makeTinyVLM(configJSON: json)
         XCTAssertEqual(vlm.videoPlaceholderTokenId, 258_884)
+    }
+
+    func testImageDetailBudgetScalesRetinaFrameAndScattersCleanly() async throws {
+        let prodProcJSON = """
+            {
+                "processor_class": "Gemma4Processor",
+                "patch_size": 16,
+                "max_soft_tokens": 280,
+                "pooling_kernel_size": 3,
+                "image_seq_length": 280,
+                "boi_token_id": \(Self.boiTokenId),
+                "eoi_token_id": \(Self.eoiTokenId),
+                "video_processor": { "max_soft_tokens": 70 }
+            }
+            """
+        let procConfig = try JSONDecoder().decode(
+            MLXVLM.Gemma4ProcessorConfiguration.self, from: Data(prodProcJSON.utf8))
+        XCTAssertEqual(procConfig.imageSoftTokenBudget(forDetail: nil), 280)
+        XCTAssertEqual(procConfig.imageSoftTokenBudget(forDetail: "auto"), 280)
+        XCTAssertEqual(procConfig.imageSoftTokenBudget(forDetail: "high"), 560)
+        XCTAssertEqual(procConfig.imageSoftTokenBudget(forDetail: "low"), 140)
+
+        let retina = CIImage(color: CIColor(red: 0.2, green: 0.4, blue: 0.8))
+            .cropped(to: CGRect(x: 0, y: 0, width: 4096, height: 2304))
+        let processor = MLXVLM.Gemma4Processor(procConfig, tokenizer: Gemma4VideoStubTokenizer())
+        let images: [UserInput.Image] = [
+            .init(source: .ciImage(retina), detail: nil),
+            .init(source: .ciImage(retina), detail: "high"),
+            .init(source: .ciImage(retina), detail: "low"),
+        ]
+        let prepared = try await processor.prepare(
+            input: UserInput(chat: [.user("ocr frame", images: images)]))
+        let imageBatch = try XCTUnwrap(prepared.image)
+        XCTAssertEqual(imageBatch.outputLengths, [280, 560, 140])
+        let spans = placeholderRuns(
+            in: promptTokens(of: prepared), id: Gemma4VideoStubTokenizer.imageMarkerId)
+        XCTAssertEqual(spans.count, 3)
+        XCTAssertEqual(spans[0].length, 264)
+        XCTAssertEqual(spans[1].length, 527)
+        XCTAssertLessThanOrEqual(spans[2].length, 140)
+        XCTAssertGreaterThan(spans[1].length, spans[0].length)
+        XCTAssertLessThan(spans[2].length, spans[0].length)
     }
 }

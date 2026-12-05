@@ -157,6 +157,9 @@ public struct UserInput: Sendable {
         /// whose `[label]` form contains a special token, such as `IMG` on Mistral3.
         public var label: String?
 
+        /// Optional per-image resolution hint (e.g. OpenAI `"low"`, `"high"`, `"auto"`).
+        public var detail: String?
+
         /// The characters that delimit image placeholders, such as `<|image_pad|>` and `[IMG]`.
         package static let markerCharacters: Set<Character> = ["<", ">", "|", "[", "]"]
 
@@ -168,9 +171,10 @@ public struct UserInput: Sendable {
             "[\(label)]"
         }
 
-        public init(source: Source, label: String? = nil) {
+        public init(source: Source, label: String? = nil, detail: String? = nil) {
             self.source = source
             self.label = label
+            self.detail = detail
         }
 
         #if canImport(CoreImage)

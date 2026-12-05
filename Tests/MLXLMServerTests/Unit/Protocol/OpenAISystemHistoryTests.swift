@@ -152,7 +152,7 @@ extension UnitTests {
                     uri: path, method: .post,
                     headers: [.contentType: "application/json"], body: ByteBuffer(string: broken)
                 ) { response in
-                    #expect(response.status == .internalServerError)
+                    #expect(response.status == .badRequest)
                 }
             }
         }

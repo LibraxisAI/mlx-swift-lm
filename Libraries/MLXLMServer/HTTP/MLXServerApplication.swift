@@ -15,12 +15,43 @@ public struct ServerHealthResponse: Codable, Sendable, Equatable {
     }
 }
 
+public struct ServerEngineCapabilities: Codable, Sendable, Equatable {
+    public var maxConcurrency: Int
+    public var mtpMode: String
+    public var mtpMaxDraft: Int
+    public var prefixCacheMode: String
+    public var qwen4BatchedQSA: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case maxConcurrency = "max_concurrency"
+        case mtpMode = "mtp_mode"
+        case mtpMaxDraft = "mtp_max_draft"
+        case prefixCacheMode = "prefix_cache_mode"
+        case qwen4BatchedQSA = "qwen4_batched_qsa"
+    }
+
+    public init(
+        maxConcurrency: Int,
+        mtpMode: String,
+        mtpMaxDraft: Int,
+        prefixCacheMode: String,
+        qwen4BatchedQSA: Bool
+    ) {
+        self.maxConcurrency = maxConcurrency
+        self.mtpMode = mtpMode
+        self.mtpMaxDraft = mtpMaxDraft
+        self.prefixCacheMode = prefixCacheMode
+        self.qwen4BatchedQSA = qwen4BatchedQSA
+    }
+}
+
 public struct ServerPropsResponse: Codable, Sendable, Equatable {
     public var server: String
     public var routes: [MLXServerRoute]
     public var supportsChatCompletions: Bool
     public var supportsResponses: Bool
     public var supportsTokenUtilities: Bool
+    public var engine: ServerEngineCapabilities?
 
     private enum CodingKeys: String, CodingKey {
         case server
@@ -28,19 +59,27 @@ public struct ServerPropsResponse: Codable, Sendable, Equatable {
         case supportsChatCompletions = "supports_chat_completions"
         case supportsResponses = "supports_responses"
         case supportsTokenUtilities = "supports_token_utilities"
+        case engine
     }
 
-    public init(server: String = MLXLMServer.defaultServerName) {
+    public init(
+        server: String = MLXLMServer.defaultServerName,
+        engine: ServerEngineCapabilities? = nil
+    ) {
         self.server = server
         self.routes = MLXServerRoute.manifest
         self.supportsChatCompletions = true
         self.supportsResponses = true
         self.supportsTokenUtilities = true
+        self.engine = engine
     }
 }
 
 public enum MLXServerApplication {
-    public static func buildRouter(service: MLXOpenAIService) -> Router<BasicRequestContext> {
+    public static func buildRouter(
+        service: MLXOpenAIService,
+        engineCapabilities: ServerEngineCapabilities? = nil
+    ) -> Router<BasicRequestContext> {
         let router = Router()
         router.middlewares.add(ServerErrorMiddleware())
 
@@ -51,7 +90,13 @@ public enum MLXServerApplication {
             try jsonResponse(ServerHealthResponse())
         }
         router.get("/props") { _, _ async throws -> Response in
-            try jsonResponse(ServerPropsResponse())
+            let caps: ServerEngineCapabilities?
+            if let engineCapabilities {
+                caps = engineCapabilities
+            } else {
+                caps = await service.metricsSnapshot().engine
+            }
+            return try jsonResponse(ServerPropsResponse(engine: caps))
         }
         router.get("/metrics") { _, _ async -> Response in
             textResponse(await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")
@@ -76,9 +121,10 @@ public enum MLXServerApplication {
     public static func buildApplication(
         service: MLXOpenAIService,
         host: String,
-        port: Int
+        port: Int,
+        engineCapabilities: ServerEngineCapabilities? = nil
     ) -> Application<RouterResponder<BasicRequestContext>> {
-        let router = buildRouter(service: service)
+        let router = buildRouter(service: service, engineCapabilities: engineCapabilities)
         return Application(
             router: router,
             configuration: .init(
@@ -276,7 +322,11 @@ public enum MLXServerApplication {
 }
 
 private struct JSONBodyContext: ChildRequestContext {
-    static let maxUploadMiB = 64
+    static var maxUploadMiB: Int {
+        ProcessInfo.processInfo.environment["MLX_SERVER_MAX_UPLOAD_MIB"]
+            .flatMap(Int.init)
+            .map { max(1, $0) } ?? 64
+    }
 
     var coreContext: CoreRequestContextStorage
     var maxUploadSize: Int { Self.maxUploadMiB * 1024 * 1024 }
@@ -333,6 +383,13 @@ private struct ServerErrorMiddleware: RouterMiddleware {
             return try jsonResponse(
                 OpenAIErrorResponse(
                     message: message ?? "Chat template rejected the request.",
+                    type: "invalid_request_error"),
+                status: .badRequest
+            )
+        } catch is Jinja.JinjaError {
+            return try jsonResponse(
+                OpenAIErrorResponse(
+                    message: "Chat template rejected the request.",
                     type: "invalid_request_error"),
                 status: .badRequest
             )

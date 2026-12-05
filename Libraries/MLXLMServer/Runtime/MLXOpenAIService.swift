@@ -50,6 +50,7 @@ public struct MLXOpenAIService: Sendable {
         var hasNativeChannels = false
         var toolCalls: [OpenAIToolCall] = []
         var usage: OpenAIUsage?
+        var reasoningTokens: Int?
         var finishReason = "stop"
     }
 
@@ -428,7 +429,9 @@ public struct MLXOpenAIService: Sendable {
     public func createResponse(request: OpenAIResponseRequest) async throws -> OpenAIResponse {
         await metrics.recordResponseRequest()
         do {
-            let output = try await collectChatOutput(request: request.chatCompletionRequest)
+            var chatRequest = request.chatCompletionRequest
+            chatRequest.reasoningParser = responseReasoningParser(for: request)
+            let output = try await collectChatOutput(request: chatRequest)
             let response = try responseObject(request: request, output: output)
             if request.store != false {
                 await responseStore.save(response)
@@ -563,6 +566,7 @@ public struct MLXOpenAIService: Sendable {
                     completionTokens: info.completionTokens,
                     cachedPromptTokens: info.cachedPromptTokens
                 )
+                output.reasoningTokens = info.reasoningTokens
                 if output.finishReason != "tool_calls" {
                     output.finishReason = info.stopReason
                 }
@@ -650,7 +654,14 @@ public struct MLXOpenAIService: Sendable {
             model: responseModelName(for: request.model),
             output: outputItems,
             outputText: content,
-            usage: output.usage.map(OpenAIResponseUsage.init(chatUsage:)),
+            usage: output.usage.map {
+                OpenAIResponseUsage(
+                    inputTokens: $0.promptTokens,
+                    outputTokens: $0.completionTokens,
+                    cachedInputTokens: $0.promptTokensDetails?.cachedTokens,
+                    reasoningTokens: output.reasoningTokens
+                )
+            },
             metadata: request.metadata,
             incompleteDetails: incomplete
                 ? .init(
@@ -665,13 +676,17 @@ public struct MLXOpenAIService: Sendable {
         servedModelName ?? requestedModel
     }
 
-    private func responseReasoningParser(for request: OpenAIResponseRequest) -> ReasoningParserFormat {
+    private func responseReasoningParser(for request: OpenAIResponseRequest)
+        -> ReasoningParserFormat
+    {
         if request.text?.asResponseFormat()?.requiresJSONOutput == true { return .none }
         if request.reasoning?.effort?.lowercased() == "none" { return .none }
         return request.reasoning?.parser ?? defaultReasoningParser ?? .none
     }
 
-    private func chatReasoningParser(for request: OpenAIChatCompletionRequest) -> ReasoningParserFormat {
+    private func chatReasoningParser(for request: OpenAIChatCompletionRequest)
+        -> ReasoningParserFormat
+    {
         if request.responseFormat?.requiresJSONOutput == true { return .none }
         if request.reasoning?.effort?.lowercased() == "none" { return .none }
         return request.reasoningParser ?? defaultReasoningParser ?? .none

@@ -38,6 +38,7 @@ public struct OpenAIInputAudio: Codable, Sendable, Equatable {
 public enum OpenAIContentPart: Codable, Sendable, Equatable {
     case text(String)
     case imageURL(String)
+    case imageURLDetail(String, detail: String)
     case videoURL(String)
     case inputAudio(OpenAIInputAudio)
     case unsupported(type: String)
@@ -50,6 +51,7 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
         case videoURL = "video_url"
         case inputAudio = "input_audio"
         case url
+        case detail
     }
 
     private enum PartType: String, Codable {
@@ -69,7 +71,10 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
             self = .text(try container.decode(String.self, forKey: .text))
         case PartType.imageURL.rawValue:
             let image = try container.nestedContainer(keyedBy: CodingKeys.self, forKey: .imageURL)
-            self = .imageURL(try image.decode(String.self, forKey: .url))
+            let url = try image.decode(String.self, forKey: .url)
+            self = Self.decodedImagePart(
+                url: url,
+                detail: try image.decodeIfPresent(String.self, forKey: .detail))
         case PartType.inputImage.rawValue:
             // Responses uses a direct URL string; Chat uses {"url": ...}.
             // Preserve the media in the canonical Chat translation instead of
@@ -79,7 +84,10 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
                     forKey: .fileID, in: container,
                     debugDescription: "Uploaded image file IDs are unsupported; supply image_url")
             }
-            self = .imageURL(try container.decode(String.self, forKey: .imageURL))
+            let url = try container.decode(String.self, forKey: .imageURL)
+            self = Self.decodedImagePart(
+                url: url,
+                detail: try container.decodeIfPresent(String.self, forKey: .detail))
         case PartType.videoURL.rawValue:
             let video = try container.nestedContainer(keyedBy: CodingKeys.self, forKey: .videoURL)
             self = .videoURL(try video.decode(String.self, forKey: .url))
@@ -100,6 +108,11 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
             try container.encode(PartType.imageURL.rawValue, forKey: .type)
             var image = container.nestedContainer(keyedBy: CodingKeys.self, forKey: .imageURL)
             try image.encode(url, forKey: .url)
+        case .imageURLDetail(let url, let detail):
+            try container.encode(PartType.imageURL.rawValue, forKey: .type)
+            var image = container.nestedContainer(keyedBy: CodingKeys.self, forKey: .imageURL)
+            try image.encode(url, forKey: .url)
+            try image.encode(detail, forKey: .detail)
         case .videoURL(let url):
             try container.encode(PartType.videoURL.rawValue, forKey: .type)
             var video = container.nestedContainer(keyedBy: CodingKeys.self, forKey: .videoURL)
@@ -110,6 +123,18 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
         case .unsupported(let type):
             try container.encode(type, forKey: .type)
         }
+    }
+    private static func decodedImagePart(url: String, detail: String?) -> Self {
+        guard
+            let normalized = detail?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+            !normalized.isEmpty,
+            normalized != "auto"
+        else {
+            return .imageURL(url)
+        }
+        return .imageURLDetail(url, detail: normalized)
     }
 }
 
@@ -176,7 +201,7 @@ public enum OpenAIMessageContent: Codable, Sendable, Equatable {
         if case .parts(let parts) = self {
             return parts.contains { part in
                 switch part {
-                case .imageURL, .videoURL, .inputAudio: return true
+                case .imageURL, .imageURLDetail, .videoURL, .inputAudio: return true
                 case .text, .unsupported: return false
                 }
             }
@@ -369,7 +394,8 @@ public struct OpenAITool: Codable, Sendable, Equatable {
             functionObject["description"] = description
         }
         if let parameters = function.parameters {
-            functionObject["parameters"] = parameters.sanitizedToolSchema(isRoot: true).sendableValue
+            functionObject["parameters"] =
+                parameters.sanitizedToolSchema(isRoot: true).sendableValue
         }
         if let strict = function.strict {
             functionObject["strict"] = strict
@@ -740,14 +766,20 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     }
 
     public var generationParameters: GenerateParameters {
+        generationParameters(defaults: nil)
+    }
+
+    func generationParameters(defaults: GenerationConfigFile.SamplingDefaults?)
+        -> GenerateParameters
+    {
         GenerateParameters(
             maxTokens: maxTokens,
-            temperature: temperature ?? 0.6,
-            topP: topP ?? 1.0,
-            topK: topK ?? 0,
+            temperature: temperature ?? defaults?.temperature ?? 0.6,
+            topP: topP ?? defaults?.topP ?? 1.0,
+            topK: topK ?? defaults?.topK ?? 0,
             minP: minP ?? 0,
-            repetitionPenalty: repetitionPenalty,
-            presencePenalty: presencePenalty,
+            repetitionPenalty: repetitionPenalty ?? defaults?.repetitionPenalty,
+            presencePenalty: presencePenalty ?? defaults?.presencePenalty,
             frequencyPenalty: frequencyPenalty
         )
     }

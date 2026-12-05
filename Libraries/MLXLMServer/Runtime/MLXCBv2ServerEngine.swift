@@ -16,6 +16,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     private let prefixCacheEnabled: Bool
     private let supportsCausalVision: Bool
     private let requestIDs = RequestIDs()
+    public let engineCapabilities: ServerEngineCapabilities?
 
     /// `false` means this loaded model is intentionally served by the generic engine.
     public var usesBatching: Bool { engine != nil }
@@ -24,7 +25,12 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         fallback: MLXModelContainerEngine,
         maxConcurrency: Int? = nil,
         kvCacheMB: Int? = nil,
-        enablePrefixCache: Bool = false
+        enablePrefixCache: Bool = false,
+        mtpMode: MLXServerMTPMode? = nil,
+        mtpMaxDraft: Int? = nil,
+        qwen4BatchedQSA: Bool? = nil,
+        metrics: ServerMetrics? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) async throws {
         self.fallback = fallback
         self.prefixCacheEnabled = enablePrefixCache
@@ -32,16 +38,36 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             throw MLXServerCLIError.invalidPositiveInteger(
                 "--max-concurrency", String(maxConcurrency))
         }
+        if let mtpMaxDraft, !MLXServerMTPMode.supportedDepthRange.contains(mtpMaxDraft) {
+            throw MLXServerCLIError.invalidMTPMaxDraft("--mtp-max-draft", String(mtpMaxDraft))
+        }
+        if case .fixed(let depth)? = mtpMode, !MLXServerMTPMode.supportedDepthRange.contains(depth) {
+            throw MLXServerCLIError.invalidMTPMode("--mtp-mode", "fixed:\(depth)")
+        }
+        let requestedBatchedQSA: Bool
+        if let qwen4BatchedQSA {
+            requestedBatchedQSA = qwen4BatchedQSA
+        } else {
+            requestedBatchedQSA = try MLXServerCLI.parseBoolean(
+                environment["MLX_SERVER_QWEN4_BATCHED_QSA"],
+                option: "MLX_SERVER_QWEN4_BATCHED_QSA")
+        }
         let totalCapacity = try Self.kvCapacity(kvCacheMB)
         let cacheCapacity = enablePrefixCache ? totalCapacity / 8 : 0
         let residentCapacity = totalCapacity - cacheCapacity
         let modelDir = fallback.modelDirectory
         let modelID = fallback.modelID
-        let (engine, supportsCausalVision) = try await fallback.model.perform {
-            context -> (EngineV2?, Bool) in
+        let (engine, supportsCausalVision, serverCapabilities) = try await fallback.model.perform {
+            context -> (EngineV2?, Bool, ServerEngineCapabilities?) in
             guard let hooks = Self.hooks(for: context.model) else {
-                return (nil, false)
+                return (nil, false, nil)
             }
+            // Configure Qwen4 batched QSA before backend probes because the first forward pass seals it.
+            let qwen4BatchedQSAActive = Self.configureQwen4BatchedAttentionIfRequested(
+                requestedBatchedQSA: requestedBatchedQSA,
+                explicitMaxConcurrency: maxConcurrency,
+                contextModel: context.model,
+                hooksModel: hooks.model)
             let adapter = CBv2SteppableLanguageModelAdapter(hooks.model)
             let capabilities =
                 (hooks.model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities
@@ -75,14 +101,14 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                             CBv2LayerCache(layerIndex: layerIndex, kind: kind)
                         }
                     } catch {
-                        return (nil, false)
+                        return (nil, false, nil)
                     }
                     let observed: CBv2NativeKVTypeProbe.Result
                     do {
                         observed = try CBv2NativeKVTypeProbe.run(
                             model: adapter, layerKinds: hooks.layerKinds, caches: probeCaches)
                     } catch {
-                        return (nil, false)
+                        return (nil, false, nil)
                     }
                     layerDTypes = observed.layerDTypes
                 }
@@ -98,11 +124,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                             segmentSizeBytes: segmentBytes,
                             layerDTypes: layerDTypes))
                 } catch {
-                    return (nil, false)
+                    return (nil, false, nil)
                 }
                 guard EngineV2.backendCapabilityViolation(
                     capabilities: capabilities, backend: paged) == nil
-                else { return (nil, false) }
+                else { return (nil, false, nil) }
                 backend = paged
                 caches = paged.makeLayerCaches()
                 isPaged = true
@@ -111,13 +137,13 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     config: .init(bytesCapacity: residentCapacity))
                 guard EngineV2.backendCapabilityViolation(
                     capabilities: capabilities, backend: contiguous) == nil
-                else { return (nil, false) }
+                else { return (nil, false, nil) }
                 do {
                     caches = try hooks.makeCaches { layerIndex, kind in
                         CBv2LayerCache(layerIndex: layerIndex, kind: kind)
                     }
                 } catch Gemma4TextModel.CBv2CompatibilityError.fullyBidirectionalAttentionUnsupported {
-                    return (nil, false)
+                    return (nil, false, nil)
                 }
                 backend = contiguous
                 isPaged = false
@@ -129,12 +155,23 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             if mtpAssistant is Inkling2DSparkDrafter {
                 mtpConfig = Inkling2DSparkDrafter.defaultMTPConfig()
                     .requiring(Inkling2DSparkDrafter.servingVerificationMode)
-            } else if mtpAssistant != nil {
-                mtpConfig = .init(
-                    enabled: true,
-                    maxDraftTokens: 2,
-                    fixedDraftTokens: 2,
-                    verificationMode: .rectangular)
+            } else if let mtpAssistant {
+                let resolved = Self.resolveInlineMTPConfig(
+                    drafterMaximum: mtpAssistant.maximumDraftTokens,
+                    environment: environment,
+                    mtpMode: mtpMode,
+                    mtpMaxDraft: mtpMaxDraft)
+                mtpConfig = resolved.config
+                if resolved.invalidFixedDraft {
+                    let source =
+                        mtpMode == nil && environment["MLX_SERVER_MTP_MODE"] != nil
+                        ? "MLX_SERVER_MTP_MODE"
+                        : "MLX_SERVER_MTP_FIXED_DRAFT"
+                    FileHandle.standardError.write(
+                        Data(
+                            "mlx-server: invalid \(source); using fixed depth 2.\n"
+                                .utf8))
+                }
             } else {
                 mtpConfig = CBv2MTPConfig()
             }
@@ -161,9 +198,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 hooksModel: hooks.model
             )
 
-            let status =
-                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(hybridPrefixCache != nil ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")), mtp=\(mtpAssistant != nil), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20))).\n"
-            FileHandle.standardError.write(Data(status.utf8))
+            let prefixCacheMode =
+                hybridPrefixCache != nil
+                ? "hybrid" : (attentionPrefixCache != nil ? "attention" : "off")
 
             let built = EngineV2(
                 model: adapter,
@@ -180,10 +217,133 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 mtpDrafter: mtpAssistant,
                 mtpConfig: mtpConfig,
                 reasoningBudgetsEnabled: true)
-            return (built, causalVisionCapable)
+
+            let effectiveMTP = built.mtpEffectiveConfig
+            let effectiveMTPMode =
+                effectiveMTP.map { $0.fixedDraftTokens.map { "fixed=\($0)" } ?? "adaptive" }
+                ?? "off"
+            let effectiveMTPMaxDraft = effectiveMTP?.maxDraftTokens ?? 0
+            let serverCapabilities = ServerEngineCapabilities(
+                maxConcurrency: effectiveConcurrency,
+                mtpMode: effectiveMTPMode,
+                mtpMaxDraft: effectiveMTPMaxDraft,
+                prefixCacheMode: prefixCacheMode,
+                qwen4BatchedQSA: qwen4BatchedQSAActive)
+            let status =
+                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(prefixCacheMode), mtp=\(effectiveMTP != nil), mtpMaxDraft=\(effectiveMTPMaxDraft), mtpMode=\(effectiveMTPMode), qwen4BatchedQSA=\(qwen4BatchedQSAActive), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20))).\n"
+            FileHandle.standardError.write(Data(status.utf8))
+            return (built, causalVisionCapable, serverCapabilities)
         }
         self.engine = engine
         self.supportsCausalVision = supportsCausalVision
+        self.engineCapabilities = serverCapabilities
+        if let metrics, engine != nil {
+            await attachTelemetry(to: metrics)
+        }
+    }
+
+    public func runtimeTelemetrySnapshot() -> CBv2RuntimeTelemetrySnapshot? {
+        engine?.runtimeTelemetrySnapshot()
+    }
+
+    public func attachTelemetry(to metrics: ServerMetrics) async {
+        guard engine != nil else { return }
+        await metrics.attachRuntimeTelemetry(
+            capabilities: engineCapabilities,
+            provider: { [weak self] in self?.runtimeTelemetrySnapshot() })
+    }
+
+    static func resolveInlineMTPConfig(
+        drafterMaximum: Int?,
+        environment: [String: String],
+        mtpMode: MLXServerMTPMode? = nil,
+        mtpMaxDraft: Int? = nil
+    ) -> (config: CBv2MTPConfig, invalidFixedDraft: Bool) {
+        let supportedDepths = MLXServerMTPMode.supportedDepthRange
+        let legacy = CBv2MTPConfig(
+            enabled: true, maxDraftTokens: 2, fixedDraftTokens: 2, verificationMode: .rectangular)
+        let validExplicitMaxDraft = mtpMaxDraft.flatMap { supportedDepths.contains($0) ? $0 : nil }
+        let envMaxDraft =
+            environment["MLX_SERVER_MTP_MAX_DRAFT"].flatMap(Int.init)
+            .flatMap { supportedDepths.contains($0) ? $0 : nil }
+        let maximum = validExplicitMaxDraft ?? envMaxDraft ?? drafterMaximum ?? 2
+
+        let fixed: Int?
+        if let mtpMode {
+            switch mtpMode {
+            case .adaptive:
+                fixed = nil
+            case .fixed(let depth):
+                guard supportedDepths.contains(depth) else { return (legacy, true) }
+                fixed = min(depth, maximum)
+            }
+        } else if let mode = environment["MLX_SERVER_MTP_MODE"] {
+            guard let parsed = MLXServerMTPMode(cliValue: mode) else { return (legacy, true) }
+            switch parsed {
+            case .adaptive:
+                fixed = nil
+            case .fixed(let depth):
+                fixed = min(depth, maximum)
+            }
+        } else if let mode = environment["MLX_SERVER_MTP_FIXED_DRAFT"] {
+            switch mode.lowercased() {
+            case "adaptive", "auto", "none", "0":
+                fixed = nil
+            default:
+                guard let depth = Int(mode), supportedDepths.contains(depth) else {
+                    return (legacy, true)
+                }
+                fixed = min(depth, maximum)
+            }
+        } else if let validExplicitMaxDraft {
+            return (
+                .init(
+                    enabled: true,
+                    maxDraftTokens: validExplicitMaxDraft,
+                    fixedDraftTokens: min(2, validExplicitMaxDraft),
+                    verificationMode: .rectangular),
+                false
+            )
+        } else {
+            return (legacy, false)
+        }
+
+        return (
+            .init(
+                enabled: true, maxDraftTokens: maximum, fixedDraftTokens: fixed,
+                verificationMode: .rectangular), false
+        )
+    }
+
+    static func configureQwen4BatchedAttentionIfRequested(
+        requestedBatchedQSA: Bool,
+        explicitMaxConcurrency: Int?,
+        contextModel: any LanguageModel,
+        hooksModel: any LanguageModel,
+        logError: (String) -> Void = { line in
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+    ) -> Bool {
+        guard
+            let batchCap = (contextModel as? any CBv2Qwen4BatchCapabilityConfiguring)
+                ?? (hooksModel as? any CBv2Qwen4BatchCapabilityConfiguring)
+        else {
+            return false
+        }
+        if requestedBatchedQSA || (explicitMaxConcurrency ?? 0) > 1 {
+            do {
+                try batchCap.cbv2ConfigureQwen4BatchedAttention(enabled: true)
+            } catch let error as CBv2Qwen4BatchPolicyError {
+                logError(
+                    "mlx-server: failed to enable Qwen4 batched QSA (\(error)); falling back to maxConcurrency=\(batchCap.cbv2Qwen4MaximumBatchRows).\n"
+                )
+            } catch {
+                logError(
+                    "mlx-server: failed to enable Qwen4 batched QSA (code \((error as NSError).code)); falling back to maxConcurrency=\(batchCap.cbv2Qwen4MaximumBatchRows).\n"
+                )
+            }
+        }
+        return batchCap.cbv2Qwen4BatchedAttentionEnabled
     }
 
     static func effectiveMaxConcurrency(
@@ -235,19 +395,23 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let userInput = try fallback.prepareUserInput(for: request)
         let effort = try MLXModelContainerEngine.reasoningEffort(for: request)
         let guided = fallback.guided
+        let defaultOutputLimit = MLXLMServer.resolvedOutputTokenLimit(nil)
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)
+            let sampling = Self.sampling(
+                for: request, defaults: context.configuration.generationSampling)
             guard
                 let maxTokens = Self.fittingOutputTokenLimit(
-                    request.maxTokens,
+                    request.maxTokens, defaultLimit: defaultOutputLimit,
                     fits: { limit in
                         (try? engine.requireRequestCanEverFit(
                             promptTokenCount: promptTokens.count, maxTokens: limit)) != nil
                     })
             else {
                 throw MLXCBv2ServerEngineError.contextLengthExceeded(
-                    promptTokens: promptTokens.count, maxTokens: Self.minimumDefaultOutputTokens,
+                    promptTokens: promptTokens.count,
+                    maxTokens: min(defaultOutputLimit, Self.minimumDefaultOutputTokens),
                     capacityBytes: engine.admissibleKVBytesCapacity)
             }
             let multimodal = try Self.prepareCausalMultimodalInput(
@@ -266,12 +430,14 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 return PreparedRequest(
                     promptTokens: promptTokens,
                     maxTokens: maxTokens,
+                    sampling: sampling,
                     multimodal: multimodal,
                     stopTokens: [primaryEOS],
                     stopStrings: [],
                     tokenConstraint: constraint,
                     reasoningBudget: nil,
                     reasoningConfig: nil,
+                    reasoningTokenConfig: nil,
                     toolFormat: format,
                     tokenizer: context.tokenizer)
             }
@@ -287,6 +453,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             return PreparedRequest(
                 promptTokens: promptTokens,
                 maxTokens: maxTokens,
+                sampling: sampling,
                 multimodal: multimodal,
                 stopTokens: stopTokens,
                 stopStrings: stopStrings,
@@ -299,6 +466,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     maxTokens: maxTokens),
                 reasoningConfig: MLXModelContainerEngine.taggedReasoningConfig(
                     for: request.reasoningParser, configuration: context.configuration),
+                reasoningTokenConfig: Self.reasoningUsageConfig(
+                    for: context.model, configured: context.configuration.reasoningConfig),
                 toolFormat: format,
                 tokenizer: context.tokenizer)
         }
@@ -308,7 +477,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         var cbv2Request = CBv2Request(
             id: id,
             promptTokens: prepared.promptTokens,
-            sampling: Self.sampling(for: request),
+            sampling: prepared.sampling,
             maxTokens: prepared.maxTokens,
             stopTokens: prepared.stopTokens,
             stopStrings: prepared.stopStrings,
@@ -338,10 +507,20 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
         return AsyncThrowingStream { continuation in
             let task = Task {
-                var reasoning = prepared.reasoningConfig.map {
+                func reasoningEmitter(for config: ReasoningConfig) -> ReasoningEventEmitter {
                     MLXModelContainerEngine.reasoningEmitter(
-                        config: $0, tokenizer: prepared.tokenizer,
+                        config: config, tokenizer: prepared.tokenizer,
                         promptTail: Array(prepared.promptTokens.suffix(64)))
+                }
+                var reasoning = prepared.reasoningConfig.map {
+                    reasoningEmitter(for: $0)
+                }
+                var reasoningTokens = prepared.reasoningTokenConfig.flatMap { config in
+                    ReasoningTokenCounter(
+                        config: config,
+                        emitter: reasoning ?? reasoningEmitter(for: config),
+                        tokenizer: prepared.tokenizer, stopTokens: prepared.stopTokens,
+                        tracksTools: toolHandler != nil)
                 }
                 var nextToolCallIndex = 0
                 var activeToolCallIndex: Int?
@@ -404,7 +583,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                         return
                     }
                     switch event {
-                    case .delta(let text, _, let logprobs):
+                    case .delta(let text, let tokens, let logprobs):
+                        reasoningTokens?.ingest(tokens)
                         if let logprobs {
                             continuation.yield(.logprobs(
                                 Self.logprobs(logprobs, tokenizer: prepared.tokenizer)))
@@ -437,7 +617,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                                 }
                             }
                             flushReasoning()
-                            continuation.yield(.info(Self.info(usage, reason: reason)))
+                            continuation.yield(
+                                .info(
+                                    Self.info(
+                                        usage, reason: reason,
+                                        reasoningTokens: reasoningTokens?.count)))
                             continuation.finish()
                         case .cancelled:
                             continuation.finish(throwing: CancellationError())
@@ -475,11 +659,15 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         return nil
     }
 
-    static func fittingOutputTokenLimit(_ requested: Int?, fits: (Int) -> Bool) -> Int? {
+    static func fittingOutputTokenLimit(
+        _ requested: Int?, defaultLimit: Int = MLXLMServer.resolvedOutputTokenLimit(nil),
+        fits: (Int) -> Bool
+    ) -> Int? {
         if let requested { return requested }
-        let defaultLimit = MLXLMServer.resolvedOutputTokenLimit(nil)
         if fits(defaultLimit) { return defaultLimit }
-        guard fits(minimumDefaultOutputTokens) else { return nil }
+        guard defaultLimit > minimumDefaultOutputTokens, fits(minimumDefaultOutputTokens) else {
+            return nil
+        }
 
         // Admission charges are nondecreasing as the output budget grows.
         var lower = minimumDefaultOutputTokens
@@ -635,8 +823,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         return nil
     }
 
-    private static func sampling(for request: OpenAIChatCompletionRequest) -> CBv2SamplingParams {
-        let parameters = request.generationParameters
+    static func sampling(
+        for request: OpenAIChatCompletionRequest, defaults: GenerationConfigFile.SamplingDefaults?
+    ) -> CBv2SamplingParams {
+        let parameters = request.generationParameters(defaults: defaults)
         let bias = (request.logitBias ?? [:]).reduce(into: [Int: Float]()) { result, pair in
             if let token = Int(pair.key) { result[token] = pair.value }
         }
@@ -685,6 +875,14 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             startsInsideThought: startsInsideThought)
     }
 
+    static func reasoningUsageConfig(
+        for model: any LanguageModel, configured: ReasoningConfig?
+    ) -> ReasoningConfig? {
+        if let configured { return configured }
+        // Qwen4 uses these tags without declaring a hard-budget protocol.
+        return model is any Qwen4ExpMTPTargeting ? QwenReasoningProtocol.tagged : nil
+    }
+
     private static func atomicTokenID(_ text: String, tokenizer: any Tokenizer) -> Int? {
         if let token = tokenizer.convertTokenToId(text) { return token }
         let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
@@ -703,8 +901,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
     }
 
-    private static func info(
-        _ usage: CBv2Usage, reason: CBv2FinishReason
+    static func info(
+        _ usage: CBv2Usage, reason: CBv2FinishReason, reasoningTokens: Int?
     ) -> ServerGenerationInfo {
         let promptNanos = usage.timing.promptComputedNanos >= usage.timing.prefillFirstLaunchNanos
             ? usage.timing.promptComputedNanos - usage.timing.prefillFirstLaunchNanos
@@ -719,7 +917,56 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             promptTime: Double(promptNanos) / 1_000_000_000,
             generationTime: Double(generationNanos) / 1_000_000_000,
             stopReason: reason == .length ? "length" : "stop",
-            cachedPromptTokens: usage.prefixCachePrefillTokensSaved)
+            cachedPromptTokens: usage.prefixCachePrefillTokensSaved,
+            reasoningTokens: reasoningTokens)
+    }
+
+    struct ReasoningTokenCounter {
+        private var emitter: ReasoningEventEmitter
+        private let markers: [Int: String]
+        private let stopTokens: Set<Int>
+        private let toolStart: Int?
+        private let toolEnd: Int?
+        private var insideTool = false
+        private(set) var count = 0
+
+        init?(
+            config: ReasoningConfig, emitter: ReasoningEventEmitter, tokenizer: any Tokenizer,
+            stopTokens: Set<Int>, tracksTools: Bool
+        ) {
+            func exactToken(_ marker: String) -> Int? {
+                guard let token = MLXCBv2ServerEngine.atomicTokenID(marker, tokenizer: tokenizer),
+                    tokenizer.decode(tokenIds: [token], skipSpecialTokens: false) == marker
+                else { return nil }
+                return token
+            }
+            var markers: [Int: String] = [:]
+            let delimiters = Set(
+                [config.startDelimiter, config.endDelimiter] + config.implicitEndDelimiters)
+            for delimiter in delimiters {
+                guard let token = exactToken(delimiter), markers[token] == nil else { return nil }
+                markers[token] = delimiter
+            }
+            self.emitter = emitter
+            self.markers = markers
+            self.stopTokens = stopTokens
+            self.toolStart = tracksTools ? exactToken("<tool_call>") : nil
+            self.toolEnd = tracksTools ? exactToken("</tool_call>") : nil
+        }
+
+        mutating func ingest(_ tokens: [Int]) {
+            // MTP can deliver both sides of a boundary in one text delta.
+            for token in tokens where !stopTokens.contains(token) {
+                if insideTool {
+                    if token == toolEnd { insideTool = false }
+                } else if let marker = markers[token] {
+                    _ = emitter.process(marker)
+                    if token == toolStart, toolEnd != nil { insideTool = true }
+                } else if emitter.isInsideReasoning {
+                    count += 1
+                }
+            }
+        }
     }
 
     private static func kvCapacity(_ megabytes: Int?) throws -> Int {
@@ -791,12 +1038,14 @@ private extension MLXCBv2ServerEngine {
     struct PreparedRequest: Sendable {
         let promptTokens: [Int]
         let maxTokens: Int
+        let sampling: CBv2SamplingParams
         let multimodal: CBv2MultimodalInput?
         let stopTokens: Set<Int>
         let stopStrings: [String]
         let tokenConstraint: (any CBv2TokenConstraint)?
         let reasoningBudget: CBv2ReasoningBudget?
         let reasoningConfig: ReasoningConfig?
+        let reasoningTokenConfig: ReasoningConfig?
         let toolFormat: ToolCallFormat
         let tokenizer: any Tokenizer
     }
