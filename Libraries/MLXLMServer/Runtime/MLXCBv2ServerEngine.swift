@@ -300,6 +300,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     tokenConstraint: constraint,
                     reasoningBudget: nil,
                     reasoningConfig: nil,
+                    reasoningTokenConfig: nil,
                     toolFormat: format,
                     tokenizer: context.tokenizer)
             }
@@ -327,6 +328,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     maxTokens: maxTokens),
                 reasoningConfig: MLXModelContainerEngine.taggedReasoningConfig(
                     for: request.reasoningParser, configuration: context.configuration),
+                reasoningTokenConfig: context.configuration.reasoningConfig,
                 toolFormat: format,
                 tokenizer: context.tokenizer)
         }
@@ -366,10 +368,20 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
         return AsyncThrowingStream { continuation in
             let task = Task {
-                var reasoning = prepared.reasoningConfig.map {
+                func reasoningEmitter(for config: ReasoningConfig) -> ReasoningEventEmitter {
                     MLXModelContainerEngine.reasoningEmitter(
-                        config: $0, tokenizer: prepared.tokenizer,
+                        config: config, tokenizer: prepared.tokenizer,
                         promptTail: Array(prepared.promptTokens.suffix(64)))
+                }
+                var reasoning = prepared.reasoningConfig.map {
+                    reasoningEmitter(for: $0)
+                }
+                var reasoningTokens = prepared.reasoningTokenConfig.flatMap { config in
+                    ReasoningTokenCounter(
+                        config: config,
+                        emitter: reasoning ?? reasoningEmitter(for: config),
+                        tokenizer: prepared.tokenizer, stopTokens: prepared.stopTokens,
+                        tracksTools: toolHandler != nil)
                 }
                 var nextToolCallIndex = 0
                 var activeToolCallIndex: Int?
@@ -432,7 +444,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                         return
                     }
                     switch event {
-                    case .delta(let text, _, let logprobs):
+                    case .delta(let text, let tokens, let logprobs):
+                        reasoningTokens?.ingest(tokens)
                         if let logprobs {
                             continuation.yield(.logprobs(
                                 Self.logprobs(logprobs, tokenizer: prepared.tokenizer)))
@@ -465,7 +478,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                                 }
                             }
                             flushReasoning()
-                            continuation.yield(.info(Self.info(usage, reason: reason)))
+                            continuation.yield(.info(Self.info(
+                                usage, reason: reason, reasoningTokens: reasoningTokens?.count)))
                             continuation.finish()
                         case .cancelled:
                             continuation.finish(throwing: CancellationError())
@@ -735,8 +749,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
     }
 
-    private static func info(
-        _ usage: CBv2Usage, reason: CBv2FinishReason
+    static func info(
+        _ usage: CBv2Usage, reason: CBv2FinishReason, reasoningTokens: Int?
     ) -> ServerGenerationInfo {
         let promptNanos = usage.timing.promptComputedNanos >= usage.timing.prefillFirstLaunchNanos
             ? usage.timing.promptComputedNanos - usage.timing.prefillFirstLaunchNanos
@@ -751,7 +765,55 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             promptTime: Double(promptNanos) / 1_000_000_000,
             generationTime: Double(generationNanos) / 1_000_000_000,
             stopReason: reason == .length ? "length" : "stop",
-            cachedPromptTokens: usage.prefixCachePrefillTokensSaved)
+            cachedPromptTokens: usage.prefixCachePrefillTokensSaved,
+            reasoningTokens: reasoningTokens)
+    }
+
+    struct ReasoningTokenCounter {
+        private var emitter: ReasoningEventEmitter
+        private let markers: [Int: String]
+        private let stopTokens: Set<Int>
+        private let toolStart: Int?
+        private let toolEnd: Int?
+        private var insideTool = false
+        private(set) var count = 0
+
+        init?(
+            config: ReasoningConfig, emitter: ReasoningEventEmitter, tokenizer: any Tokenizer,
+            stopTokens: Set<Int>, tracksTools: Bool
+        ) {
+            func exactToken(_ marker: String) -> Int? {
+                guard let token = MLXCBv2ServerEngine.atomicTokenID(marker, tokenizer: tokenizer),
+                    tokenizer.decode(tokenIds: [token], skipSpecialTokens: false) == marker
+                else { return nil }
+                return token
+            }
+            var markers: [Int: String] = [:]
+            let delimiters = Set([config.startDelimiter, config.endDelimiter] + config.implicitEndDelimiters)
+            for delimiter in delimiters {
+                guard let token = exactToken(delimiter), markers[token] == nil else { return nil }
+                markers[token] = delimiter
+            }
+            self.emitter = emitter
+            self.markers = markers
+            self.stopTokens = stopTokens
+            self.toolStart = tracksTools ? exactToken("<tool_call>") : nil
+            self.toolEnd = tracksTools ? exactToken("</tool_call>") : nil
+        }
+
+        mutating func ingest(_ tokens: [Int]) {
+            // MTP can deliver both sides of a boundary in one text delta.
+            for token in tokens where !stopTokens.contains(token) {
+                if insideTool {
+                    if token == toolEnd { insideTool = false }
+                } else if let marker = markers[token] {
+                    _ = emitter.process(marker)
+                    if token == toolStart, toolEnd != nil { insideTool = true }
+                } else if emitter.isInsideReasoning {
+                    count += 1
+                }
+            }
+        }
     }
 
     private static func kvCapacity(_ megabytes: Int?) throws -> Int {
@@ -829,6 +891,7 @@ private extension MLXCBv2ServerEngine {
         let tokenConstraint: (any CBv2TokenConstraint)?
         let reasoningBudget: CBv2ReasoningBudget?
         let reasoningConfig: ReasoningConfig?
+        let reasoningTokenConfig: ReasoningConfig?
         let toolFormat: ToolCallFormat
         let tokenizer: any Tokenizer
     }
