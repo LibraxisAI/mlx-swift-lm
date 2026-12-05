@@ -265,6 +265,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)
+            let sampling = Self.sampling(for: request, defaults: context.configuration.generationSampling)
             guard
                 let maxTokens = Self.fittingOutputTokenLimit(
                     request.maxTokens, defaultLimit: defaultOutputLimit,
@@ -294,6 +295,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 return PreparedRequest(
                     promptTokens: promptTokens,
                     maxTokens: maxTokens,
+                    sampling: sampling,
                     multimodal: multimodal,
                     stopTokens: [primaryEOS],
                     stopStrings: [],
@@ -316,6 +318,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             return PreparedRequest(
                 promptTokens: promptTokens,
                 maxTokens: maxTokens,
+                sampling: sampling,
                 multimodal: multimodal,
                 stopTokens: stopTokens,
                 stopStrings: stopStrings,
@@ -338,7 +341,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         var cbv2Request = CBv2Request(
             id: id,
             promptTokens: prepared.promptTokens,
-            sampling: Self.sampling(for: request),
+            sampling: prepared.sampling,
             maxTokens: prepared.maxTokens,
             stopTokens: prepared.stopTokens,
             stopStrings: prepared.stopStrings,
@@ -681,8 +684,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         return nil
     }
 
-    private static func sampling(for request: OpenAIChatCompletionRequest) -> CBv2SamplingParams {
-        let parameters = request.generationParameters
+    static func sampling(
+        for request: OpenAIChatCompletionRequest, defaults: GenerationConfigFile.SamplingDefaults?
+    ) -> CBv2SamplingParams {
+        let parameters = request.generationParameters(defaults: defaults)
         let bias = (request.logitBias ?? [:]).reduce(into: [Int: Float]()) { result, pair in
             if let token = Int(pair.key) { result[token] = pair.value }
         }
@@ -885,6 +890,7 @@ private extension MLXCBv2ServerEngine {
     struct PreparedRequest: Sendable {
         let promptTokens: [Int]
         let maxTokens: Int
+        let sampling: CBv2SamplingParams
         let multimodal: CBv2MultimodalInput?
         let stopTokens: Set<Int>
         let stopStrings: [String]

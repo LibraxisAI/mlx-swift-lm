@@ -132,6 +132,9 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
     public var store: Bool?
     public var temperature: Float?
     public var topP: Float?
+    public var topK: Int?
+    public var presencePenalty: Float?
+    public var repetitionPenalty: Float?
     public var maxOutputTokens: Int?
     public var metadata: [String: JSONValue]?
 
@@ -148,6 +151,9 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         case store
         case temperature
         case topP = "top_p"
+        case topK = "top_k"
+        case presencePenalty = "presence_penalty"
+        case repetitionPenalty = "repetition_penalty"
         case maxOutputTokens = "max_output_tokens"
         case metadata
     }
@@ -165,6 +171,9 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         store: Bool? = nil,
         temperature: Float? = nil,
         topP: Float? = nil,
+        topK: Int? = nil,
+        presencePenalty: Float? = nil,
+        repetitionPenalty: Float? = nil,
         maxOutputTokens: Int? = nil,
         metadata: [String: JSONValue]? = nil
     ) {
@@ -180,6 +189,9 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         self.store = store
         self.temperature = temperature
         self.topP = topP
+        self.topK = topK
+        self.presencePenalty = presencePenalty
+        self.repetitionPenalty = repetitionPenalty
         self.maxOutputTokens = maxOutputTokens
         self.metadata = metadata
     }
@@ -197,7 +209,10 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
             stream: stream,
             temperature: temperature,
             topP: topP,
-            maxTokens: maxOutputTokens
+            topK: topK,
+            maxTokens: maxOutputTokens,
+            presencePenalty: presencePenalty,
+            repetitionPenalty: repetitionPenalty
         )
     }
 }

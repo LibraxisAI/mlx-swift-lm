@@ -41,6 +41,9 @@ public struct OpenAICompletionRequest: Codable, Sendable, Equatable {
     public var stream: Bool?
     public var temperature: Float?
     public var topP: Float?
+    public var topK: Int?
+    public var presencePenalty: Float?
+    public var repetitionPenalty: Float?
     public var maxTokens: Int?
 
     private enum CodingKeys: String, CodingKey {
@@ -49,6 +52,9 @@ public struct OpenAICompletionRequest: Codable, Sendable, Equatable {
         case stream
         case temperature
         case topP = "top_p"
+        case topK = "top_k"
+        case presencePenalty = "presence_penalty"
+        case repetitionPenalty = "repetition_penalty"
         case maxTokens = "max_tokens"
     }
 
@@ -59,7 +65,10 @@ public struct OpenAICompletionRequest: Codable, Sendable, Equatable {
             stream: stream,
             temperature: temperature,
             topP: topP,
-            maxTokens: maxTokens
+            topK: topK,
+            maxTokens: maxTokens,
+            presencePenalty: presencePenalty,
+            repetitionPenalty: repetitionPenalty
         )
     }
 }

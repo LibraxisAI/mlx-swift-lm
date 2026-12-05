@@ -467,13 +467,7 @@ public final class VLMModelFactory: GenericModelFactory {
         do {
             // Load EOS token IDs from config.json, with optional override from generation_config.json
             var eosTokenIds = baseConfig.effectiveEOSTokenIds
-            let generationConfigURL = modelDirectory.appending(component: "generation_config.json")
-            let generationConfig: GenerationConfigFile? =
-                if let generationData = try? Data(contentsOf: generationConfigURL) {
-                    try? JSONDecoder.json5().decode(GenerationConfigFile.self, from: generationData)
-                } else {
-                    nil
-                }
+            let generationConfig = GenerationConfigFile.load(from: modelDirectory)
             if let genEosIds = generationConfig?.eosTokenIds?.values {
                 eosTokenIds = Set(genEosIds)  // Override per Python mlx-lm behavior
             }
@@ -579,7 +573,7 @@ public final class VLMModelFactory: GenericModelFactory {
                 configuration.tokenizerDirectory == modelDirectory
                 ? nil
                 : .directory(configuration.tokenizerDirectory)
-            let modelConfig = ModelConfiguration(
+            var modelConfig = ModelConfiguration(
                 directory: modelDirectory,
                 tokenizerSource: tokenizerSource,
                 defaultPrompt: configuration.defaultPrompt,
@@ -589,6 +583,7 @@ public final class VLMModelFactory: GenericModelFactory {
                 toolCallFormat: mutableConfiguration.toolCallFormat,
                 reasoningConfig: mutableConfiguration.reasoningConfig,
                 messageGenerator: mutableConfiguration.messageGenerator)
+            modelConfig.generationSampling = generationConfig?.sampling
 
             components = (modelConfig, processor, tokenizer)
         } catch {

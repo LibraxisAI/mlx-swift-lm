@@ -206,6 +206,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
             throw MLXModelContainerEngineError.mediaUnsupported
         }
         let configuration = await model.configuration
+        let parameters = request.generationParameters(defaults: configuration.generationSampling)
         let tokenizer = await model.tokenizer
         let guidedConstraint = try await guided.constraint(
             for: request.responseFormat, tokenizer: tokenizer, configuration: configuration)
@@ -226,7 +227,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
         if let constraint = guidedConstraint {
             let guidedStream = MLXServerGuidedGeneration.serialStream(
-                model: model, input: input, parameters: request.generationParameters,
+                model: model, input: input, parameters: parameters,
                 constraint: constraint)
             let gate = executionGate
             gateTransferred = true
@@ -263,7 +264,6 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 promptTail: Array(promptTokens.suffix(64)))
         }
 
-        let parameters = request.generationParameters
         let tools = request.tools?.map { $0.toolSpec() }
 
         let stream: AsyncStream<Generation>

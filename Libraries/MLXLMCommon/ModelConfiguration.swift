@@ -114,6 +114,7 @@ public struct ModelConfiguration: Sendable {
 
     /// EOS token IDs loaded from config.json/generation_config.json
     public var eosTokenIds: Set<Int> = []
+    package var generationSampling: GenerationConfigFile.SamplingDefaults?
 
     /// Tool call format for this model (nil = default JSON format)
     public var toolCallFormat: ToolCallFormat?
@@ -226,6 +227,7 @@ extension ModelConfiguration: Equatable {
             && lhs.extraEOSTokens == rhs.extraEOSTokens
             && lhs.stopStrings == rhs.stopStrings
             && lhs.eosTokenIds == rhs.eosTokenIds
+            && lhs.generationSampling == rhs.generationSampling
             && lhs.toolCallFormat == rhs.toolCallFormat
             && lhs.reasoningConfig == rhs.reasoningConfig
             && lhs.weightFileSelection == rhs.weightFileSelection
