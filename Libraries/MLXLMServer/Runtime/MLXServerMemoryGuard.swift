@@ -40,6 +40,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         public let warnCompressorRatio: Double
         public let criticalCompressorRatio: Double
         public let checkIntervalSeconds: TimeInterval
+        public let warnCooldownSeconds: TimeInterval
 
         public init(
             hostBytes: Int,
@@ -50,7 +51,8 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             warnFootprintRatio: Double = 0.75,
             warnCompressorRatio: Double = 0.50,
             criticalCompressorRatio: Double = 0.75,
-            checkIntervalSeconds: TimeInterval = 2.0
+            checkIntervalSeconds: TimeInterval = 2.0,
+            warnCooldownSeconds: TimeInterval = 60.0
         ) {
             self.hostBytes = hostBytes
             self.cacheLimitBytes = cacheLimitBytes
@@ -61,6 +63,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             self.warnCompressorRatio = warnCompressorRatio
             self.criticalCompressorRatio = criticalCompressorRatio
             self.checkIntervalSeconds = checkIntervalSeconds
+            self.warnCooldownSeconds = max(0, warnCooldownSeconds)
         }
     }
 
@@ -112,6 +115,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         private var pressureSource: DispatchSourceMemoryPressure?
     #endif
     private var stopped = false
+    private var lastWarnUptime: TimeInterval = -.infinity
 
     public static func hostPhysicalMemoryBytes() -> Int {
         Int(ProcessInfo.processInfo.physicalMemory)
@@ -136,13 +140,31 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             return Int(gb * Double(gib))
         }
 
+        func envRatio(_ key: String, defaultValue: Double) -> Double {
+            guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty,
+                let ratio = Double(raw),
+                ratio > 0, ratio <= 1.0
+            else {
+                return defaultValue
+            }
+            return ratio
+        }
+
+        // On 512 GiB Apple Silicon workstations, macOS routinely parks 48-55% of
+        // inactive compressed segments even with >300 GiB free RAM and vm_pressure=1.
+        // Default runtime warn/critical thresholds to 70% / 85% so steady-state 50%
+        // compressor occupancy never thrashes Metal buffer & prefix caches.
         return Config(
             hostBytes: hostBytes,
             cacheLimitBytes: envBytes("MLX_SERVER_CACHE_LIMIT_GB", defaultValue: defaultCache),
             memoryLimitBytes: envBytes("MLX_SERVER_MEMORY_LIMIT_GB", defaultValue: defaultMemory),
             footprintCeilingBytes: envBytes(
                 "MLX_SERVER_MAX_FOOTPRINT_GB", defaultValue: defaultCeiling),
-            wiredLimitBytes: envBytes("MLX_SERVER_WIRED_LIMIT_GB", defaultValue: 0)
+            wiredLimitBytes: envBytes("MLX_SERVER_WIRED_LIMIT_GB", defaultValue: 0),
+            warnCompressorRatio: envRatio("MLX_SERVER_WARN_COMPRESSOR_RATIO", defaultValue: 0.70),
+            criticalCompressorRatio: envRatio(
+                "MLX_SERVER_CRITICAL_COMPRESSOR_RATIO", defaultValue: 0.85)
         )
     }
 
@@ -325,6 +347,13 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         #endif
     }
 
+    private func emitThrottledWarn(_ reason: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastWarnUptime >= config.warnCooldownSeconds else { return }
+        lastWarnUptime = now
+        onWarn(reason)
+    }
+
     /// Evaluates one poll step: checks pure kernel syscalls FIRST so `.critical`
     /// fires immediately without ever waiting on an MLX mutex or calling `onWarn`.
     internal func evaluatePollStep(
@@ -338,7 +367,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             onCritical(reason)
             return kernelVerdict
         case .warn(let reason):
-            onWarn(reason)
+            emitThrottledWarn(reason)
             return kernelVerdict
         case .ok:
             break
@@ -359,7 +388,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
                     let usedMB = metalBytes / (1 << 20)
                     let warnMB = warnBytes / (1 << 20)
                     let reason = "metal_footprint=\(usedMB)MB >= warn=\(warnMB)MB"
-                    onWarn(reason)
+                    emitThrottledWarn(reason)
                     return .warn(reason)
                 }
             }
@@ -381,7 +410,7 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
                         // before onCritical on a kernel critical memory pressure event.
                         self.onCritical("dispatch_memory_pressure=critical")
                     } else if event.contains(.warning) {
-                        self.onWarn("dispatch_memory_pressure=warning")
+                        self.emitThrottledWarn("dispatch_memory_pressure=warning")
                     }
                 }
                 source.resume()

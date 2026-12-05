@@ -17,6 +17,39 @@ extension UnitTests {
             #expect(cfg.memoryLimitBytes == 48 * gib)
             #expect(cfg.wiredLimitBytes == 0)
             #expect(cfg.footprintCeilingBytes == 48 * gib)
+            #expect(cfg.warnCompressorRatio == 0.70)
+            #expect(cfg.criticalCompressorRatio == 0.85)
+        }
+
+        @Test("Warn cooldown suppresses back-to-back cache purges during active decode")
+        func warnCooldownSuppressesThrashing() {
+            let cfg = MLXServerMemoryGuard.Config(
+                hostBytes: 512 * gib,
+                cacheLimitBytes: 2 * gib,
+                memoryLimitBytes: 48 * gib,
+                footprintCeilingBytes: 48 * gib,
+                warnCompressorRatio: 0.70,
+                criticalCompressorRatio: 0.85,
+                warnCooldownSeconds: 60.0
+            )
+            final class Counter: @unchecked Sendable { var count = 0 }
+            let box = Counter()
+            let guardInstance = MLXServerMemoryGuard(
+                config: cfg,
+                onWarn: { _ in box.count += 1 },
+                onCritical: { _ in }
+            )
+            let snap = MLXServerMemoryGuard.Snapshot(
+                metalBytes: 18 * gib,
+                physFootprintBytes: 20 * gib,
+                vmPressureLevel: 1,
+                compressorSegmentTotal: 750,
+                compressorSegmentLimit: 1000
+            )
+            _ = guardInstance.evaluatePollStep(kernelSample: { snap }, metalBytesSample: { 0 })
+            _ = guardInstance.evaluatePollStep(kernelSample: { snap }, metalBytesSample: { 0 })
+            _ = guardInstance.evaluatePollStep(kernelSample: { snap }, metalBytesSample: { 0 })
+            #expect(box.count == 1)
         }
 
         @Test("Environment overrides customize cache, memory, wired limit, and footprint ceiling")
