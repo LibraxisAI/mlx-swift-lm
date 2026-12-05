@@ -1,4 +1,6 @@
+import MLXLLM
 import MLXLMCommon
+import MLXNN
 import Testing
 
 @testable import MLXLMServer
@@ -6,6 +8,18 @@ import Testing
 extension UnitTests {
     struct CBv2ReasoningUsageTests {
         private let config = QwenReasoningProtocol.tagged
+
+        @Test func qwen4UsesTaggedAccountingWithoutModelBudgetMetadata() {
+            let qwen4 = Qwen4UsageStub()
+            #expect(qwen4.reasoningConfig == nil)
+            #expect(MLXCBv2ServerEngine.reasoningUsageConfig(for: qwen4, configured: nil) == config)
+            #expect(
+                MLXCBv2ServerEngine.reasoningUsageConfig(
+                    for: qwen4, configured: .alwaysOnThinking) == .alwaysOnThinking)
+            #expect(
+                MLXCBv2ServerEngine.reasoningUsageConfig(
+                    for: StubLanguageModel(), configured: nil) == nil)
+        }
 
         @Test(arguments: [false, true], [false, true])
         func countsRawThoughtTokensInResponsesUsage(primed: Bool, coalesced: Bool) throws {
@@ -81,6 +95,21 @@ extension UnitTests {
                 messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
                 additionalContext: [String: any Sendable]?
             ) throws -> [Int] { [] }
+        }
+
+        private final class Qwen4UsageStub: Module, LanguageModel, Qwen4ExpMTPTargeting {
+            var qwen4ExpTextTarget: Qwen4ExpTextModel {
+                fatalError("Usage must not access the model's tensors.")
+            }
+
+            func prepare(
+                _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
+                prefill: PrefillParameters
+            ) throws -> PrepareResult {
+                throw StubModelError()
+            }
+
+            func newCache(parameters: GenerateParameters?) -> [KVCache] { [] }
         }
     }
 }

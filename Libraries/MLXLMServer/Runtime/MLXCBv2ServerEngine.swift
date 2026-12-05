@@ -339,7 +339,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     maxTokens: maxTokens),
                 reasoningConfig: MLXModelContainerEngine.taggedReasoningConfig(
                     for: request.reasoningParser, configuration: context.configuration),
-                reasoningTokenConfig: context.configuration.reasoningConfig,
+                reasoningTokenConfig: Self.reasoningUsageConfig(
+                    for: context.model, configured: context.configuration.reasoningConfig),
                 toolFormat: format,
                 tokenizer: context.tokenizer)
         }
@@ -745,6 +746,14 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             openTokenID: open,
             closeTokenID: close,
             startsInsideThought: startsInsideThought)
+    }
+
+    static func reasoningUsageConfig(
+        for model: any LanguageModel, configured: ReasoningConfig?
+    ) -> ReasoningConfig? {
+        if let configured { return configured }
+        // Qwen4 uses these tags without declaring a hard-budget protocol.
+        return model is any Qwen4ExpMTPTargeting ? QwenReasoningProtocol.tagged : nil
     }
 
     private static func atomicTokenID(_ text: String, tokenizer: any Tokenizer) -> Int? {
