@@ -60,7 +60,7 @@ extension UnitTests {
             #expect(config.eosTokenIds?.values == [42])
             #expect(config.suppressTokens?.values == [3])
             #expect(config.sampling.temperature == nil)
-            #expect(config.sampling.topP == nil)
+            #expect(config.sampling.topP == 0)
             #expect(config.sampling.topK == 17)
             #expect(config.sampling.repetitionPenalty == nil)
             let roundTrip = try JSONDecoder().decode(

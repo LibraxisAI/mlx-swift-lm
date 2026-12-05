@@ -60,7 +60,7 @@ public struct GenerationConfigFile: Codable, Sendable {
             sampling.temperature = temperature
         }
         if let topP = try? container.decode(Float.self, forKey: .topP),
-            topP > 0, topP <= 1
+            topP >= 0, topP <= 1
         {
             sampling.topP = topP
         }
