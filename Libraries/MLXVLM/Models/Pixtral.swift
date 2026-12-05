@@ -691,6 +691,7 @@ private enum PixtralLanguage {
         var kvHeads: [Int] {
             Array(repeating: config.numKeyValueHeads, count: config.numHiddenLayers)
         }
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(_ config: PixtralTextConfiguration) {
             self.config = config
@@ -717,7 +718,7 @@ private enum PixtralLanguage {
 
         func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
             try (0 ..< config.numHiddenLayers).map { _ in
-                try makeAttentionKVCache(parameters: parameters)
+                try makeAttentionKVCache(parameters: parameters, start: .deferred)
             }
         }
     }
@@ -765,6 +766,7 @@ public class PixtralVLM: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabSize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public init(_ config: PixtralConfiguration) {
         self.config = config

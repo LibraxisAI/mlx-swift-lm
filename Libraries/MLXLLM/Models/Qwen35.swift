@@ -1031,6 +1031,27 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         return qwen4Linear(outProj, normedOut.reshaped(B, S, -1))
     }
 
+    func dflash2Verify(
+        _ inputs: MLXArray, convState: MLXArray, recState: MLXArray
+    ) -> (MLXArray, GatedDeltaCapture) {
+        let B = inputs.dim(0)
+        let S = inputs.dim(1)
+        let (qkv, z, b, a) = projectInputs(inputs, B: B, S: S)
+        let convInput = concatenated([qwen4Keep(convState), qwen4Keep(qkv)], axis: 1)
+        let convOut = qwen4Keep(convActivation(conv1d(convInput)))
+        let split = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+        let v = qwen4Keep(split[2].reshaped(B, S, numVHeads, headVDim))
+        let (q, k) = normalizedQK(
+            q: split[0].reshaped(B, S, numKHeads, headKDim),
+            k: split[1].reshaped(B, S, numKHeads, headKDim))
+        let (out, _) = applyGatedDelta(
+            q: q, k: k, v: v, a: a, b: b, state: recState, mask: nil)
+        let capture = GatedDeltaCapture(
+            convInput: convInput, q: q, k: k, v: v, a: a, b: b,
+            aLog: aLog, dtBias: dtBias, initialState: recState)
+        return (qwen4Linear(outProj, gatedOutputNorm(out, gate: z).reshaped(B, S, -1)), capture)
+    }
+
     /// CBv2 target path. Request-owned conv/SSM rows are gathered into the
     /// active rectangle, evaluated once, then split back into their owning
     /// transactions. No recurrent tensor is represented as attention KV.
@@ -1346,15 +1367,18 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
 
 // MARK: - Attention
 
-final class Qwen35Attention: Module {
+final class Qwen35Attention: Module, ParameterUpdateObserving {
+    private static let qkvProjectionKeys: Set<String> = ["q_proj", "k_proj", "v_proj"]
     let attentionHeads: Int
     let kvHeads: Int
+    let headDim: Int
     let scale: Float
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
     @ModuleInfo(key: "v_proj") var vProj: Linear
     @ModuleInfo(key: "o_proj") var oProj: Linear
+    private let fusedQKVProjection = FusedQuantizedLinearProjectionCache()
 
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
@@ -1366,6 +1390,7 @@ final class Qwen35Attention: Module {
         let headDim = args.headDim ?? (args.hiddenSize / args.attentionHeads)
         self.attentionHeads = args.attentionHeads
         self.kvHeads = args.kvHeads
+        self.headDim = headDim
         self.scale = pow(Float(headDim), -0.5)
 
         _qProj.wrappedValue = Linear(
@@ -1396,6 +1421,68 @@ final class Qwen35Attention: Module {
         super.init()
     }
 
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        defer { fusedQKVProjection.invalidateIfReplacing(parameters: parameters, keys: Self.qkvProjectionKeys) }
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        defer { fusedQKVProjection.invalidateIfReplacing(moduleKey: key, keys: Self.qkvProjectionKeys) }
+        try super.updateModule(key: key, value)
+    }
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        fusedQKVProjection.invalidateIfReplacing(paths: keys, keys: Self.qkvProjectionKeys)
+    }
+
+    @discardableResult
+    func prepareFusedQKVProjection(enabled: Bool = qwen35FourGDNEnabled) throws -> Bool {
+        try fusedQKVProjection.prepare(enabled: enabled, linears: [qProj, kProj, vProj]) { sourceViews in
+            try update(modules: ModuleChildren(values: [
+                "q_proj": .value(sourceViews[0]), "k_proj": .value(sourceViews[1]),
+                "v_proj": .value(sourceViews[2]),
+            ]), verify: [])
+        }
+    }
+
+    private func projectQKV(_ x: MLXArray) -> (
+        queries: MLXArray, gate: MLXArray, keys: MLXArray, values: MLXArray
+    ) {
+        let B = x.dim(0)
+        let L = x.dim(1)
+        let qProjOutput: MLXArray
+        var keys: MLXArray
+        var values: MLXArray
+        if qwen35FourGDNEnabled,
+            fusedQKVProjection.isCurrent(for: [qProj, kProj, vProj]),
+            let fusedQKV = fusedQKVProjection.fused
+        {
+            let projected = fusedQKV(x)
+            let qEnd = attentionHeads * headDim * 2
+            let kvDim = kvHeads * headDim
+            qProjOutput = projected[0..., 0..., ..<qEnd]
+            keys = projected[0..., 0..., qEnd ..< (qEnd + kvDim)]
+            values = projected[0..., 0..., (qEnd + kvDim) ..< (qEnd + 2 * kvDim)]
+        } else {
+            qProjOutput = qProj(x)
+            keys = kProj(x)
+            values = vProj(x)
+        }
+        let qSplit = qProjOutput.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
+        var queries = qSplit[0]
+        let gate = qSplit[1].reshaped(B, L, -1)
+
+        queries = qNorm(queries).transposed(0, 2, 1, 3)
+        keys = kNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
+        values = values.reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
+
+        return (queries, gate, keys, values)
+    }
+
     /// - Parameter positionOffset: an explicit RoPE position for callers whose
     ///   cache offset is not the token position (the upstream Qwen MTP
     ///   predictor). `nil` uses the cache offset.
@@ -1407,17 +1494,9 @@ final class Qwen35Attention: Module {
         let B = x.dim(0)
         let L = x.dim(1)
 
-        let qProjOutput = qProj(x)
-        let qSplit = qProjOutput.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
-        var queries = qSplit[0]
-        let gate = qSplit[1].reshaped(B, L, -1)
-
-        var keys = kProj(x)
-        var values = vProj(x)
-
-        queries = qNorm(queries).transposed(0, 2, 1, 3)
-        keys = kNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
-        values = values.reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
+        let projection = projectQKV(x)
+        var (queries, keys) = (projection.queries, projection.keys)
+        let (gate, values) = (projection.gate, projection.values)
 
         if let positionIds {
             (queries, keys) = mrope.apply(
@@ -1441,6 +1520,21 @@ final class Qwen35Attention: Module {
         .transposed(0, 2, 1, 3)
         .reshaped(B, L, -1)
 
+        return oProj(sigmoidMultiply(output, gate))
+    }
+
+    func dflash2Project(
+        _ x: MLXArray, position: MLXArray
+    ) -> (queries: MLXArray, gate: MLXArray, keys: MLXArray, values: MLXArray) {
+        let (queries, gate, keys, values) = projectQKV(x)
+        return (
+            applyRotaryPosition(rope, to: queries, offset: .batch(position)), gate,
+            applyRotaryPosition(rope, to: keys, offset: .batch(position)), values)
+    }
+
+    func dflash2Finish(_ attention: MLXArray, gate: MLXArray) -> MLXArray {
+        let output = attention.transposed(0, 2, 1, 3).reshaped(
+            attention.dim(0), attention.dim(2), -1)
         return oProj(sigmoidMultiply(output, gate))
     }
 
@@ -1660,7 +1754,23 @@ func qwen35FlattenMoEInputs(
 
 // MARK: - SparseMoeBlock
 
-final class Qwen35SparseMoeBlock: Module, UnaryLayer {
+final class Qwen35SparseMoeBlock: Module, UnaryLayer, ParameterUpdateObserving {
+    fileprivate let fusedSharedGateUp = FusedQuantizedLinearProjectionCache()
+    func ancestorDidUpdateParameters(keys: [String]) {
+        if keys.contains(where: { $0.hasPrefix("shared_expert.") }) {
+            fusedSharedGateUp.invalidate()
+        }
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        ancestorDidUpdateParameters(keys: parameters.flattened().map(\.0))
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
     let normTopkProb: Bool
     let numExperts: Int
     let topK: Int
@@ -1789,7 +1899,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             sharedY =
                 useQwen4AffineQMM && !exactTargetVerify
                 ? sharedExpert.qwen4AffinePrefill(x)
-                : sharedExpert.qwen35TargetVerify(x, exact: exactTargetVerify)
+                : sharedExpert.qwen35TargetVerify(
+                    x, exact: exactTargetVerify, gateUpCache: fusedSharedGateUp)
         }
         // Qwen4: the N=1 8-bit gate takes the exact affine QMV at every
         // width (equal to stock qmv at T=1, the same bits at verify width).
@@ -1865,7 +1976,31 @@ extension Qwen35SparseMoeBlock {
 }
 
 extension Qwen3NextMLP {
-    func qwen35TargetVerify(_ x: MLXArray, exact: Bool) -> MLXArray {
+    fileprivate func prepareGateUp(_ cache: FusedQuantizedLinearProjectionCache) throws -> Bool {
+        if cache.isPrepared && !cache.isCurrent(for: [gateProj, upProj]) {
+            cache.invalidate()
+        }
+        return try cache.prepare(enabled: qwen35FourGDNEnabled, linears: [gateProj, upProj]) { views in
+            try update(
+                modules: ModuleChildren(values: [
+                    "gate_proj": .value(views[0]), "up_proj": .value(views[1]),
+                ]), verify: [])
+        }
+    }
+
+    fileprivate func forward(_ x: MLXArray, fusingWith cache: FusedQuantizedLinearProjectionCache)
+        -> MLXArray
+    {
+        guard qwen35FourGDNEnabled, cache.isCurrent(for: [gateProj, upProj]),
+            let fused = cache.fused
+        else { return self(x) }
+        let parts = fused(x).split(parts: 2, axis: -1)
+        return downProj(silu(parts[0]) * parts[1])
+    }
+
+    func qwen35TargetVerify(
+        _ x: MLXArray, exact: Bool, gateUpCache: FusedQuantizedLinearProjectionCache? = nil
+    ) -> MLXArray {
         if Qwen35BatchDecodeProjection.applies(x) || Qwen35BatchDecodeProjection.exactApplies(x) {
             // Exact vectors: gate, up and the SwiGLU in one launch (the same
             // values as the two projections and `siluMultiply`).
@@ -1886,7 +2021,9 @@ extension Qwen3NextMLP {
                 ? Qwen35DecodeFusions.siluMultiply(gate, up) : silu(gate) * up
             return Qwen35BatchDecodeProjection.linear(downProj, hidden)
         }
-        guard exact else { return self(x) }
+        guard exact else {
+            return gateUpCache.map { forward(x, fusingWith: $0) } ?? self(x)
+        }
         let (gate, up) = qwen35A3BExactW4G64ProjectionPair(
             gateProj, upProj, x)
         return qwen35A3BExactW4G64Projection(downProj, silu(gate) * up)
@@ -1914,7 +2051,14 @@ extension Qwen3NextMLP {
 
 // MARK: - Decoder Layer
 
-final class Qwen35DecoderLayer: Module {
+final class Qwen35DecoderLayer: Module, ParameterUpdateObserving {
+    private let fusedGateUpProjection = FusedQuantizedLinearProjectionCache()
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        if keys.contains(where: { $0.hasPrefix("mlp.") }) {
+            fusedGateUpProjection.invalidate()
+        }
+    }
 
     // A recursive update reaches nested modules without their overrides.
     @discardableResult
@@ -1922,6 +2066,7 @@ final class Qwen35DecoderLayer: Module {
         parameters: ModuleParameters, verify: VerifyUpdate,
         path: [String] = [], modulePath: [String] = []
     ) throws -> Self {
+        ancestorDidUpdateParameters(keys: parameters.flattened().map(\.0))
         defer { notifyParameterUpdateObservers(of: parameters) }
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
@@ -1935,6 +2080,24 @@ final class Qwen35DecoderLayer: Module {
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
 
     @ModuleInfo(key: "mlp") var mlp: Module
+
+    @discardableResult
+    func prepareFusedGateUpProjection() throws -> Bool {
+        if let dense = mlp as? Qwen3NextMLP {
+            return try dense.prepareGateUp(fusedGateUpProjection)
+        }
+        if let sparse = mlp as? Qwen35SparseMoeBlock {
+            return try sparse.sharedExpert.prepareGateUp(sparse.fusedSharedGateUp)
+        }
+        return false
+    }
+
+    private func ordinaryMLP(_ x: MLXArray) -> MLXArray {
+        if let dense = mlp as? Qwen3NextMLP {
+            return dense.forward(x, fusingWith: fusedGateUpProjection)
+        }
+        return (mlp as! UnaryLayer)(x)
+    }
 
     /// - Parameters:
     ///   - forceFullAttention: build a full-attention layer whatever the
@@ -1999,7 +2162,21 @@ final class Qwen35DecoderLayer: Module {
         }
 
         let h = x + r
-        return h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
+        return h + ordinaryMLP(postAttentionLayerNorm(h))
+    }
+
+    func dflash2LinearVerify(
+        _ x: MLXArray, cache: MambaCache
+    ) -> (MLXArray, GatedDeltaCapture) {
+        let (r, capture) = linearAttn!.dflash2Verify(
+            inputLayerNorm(x), convState: cache[0]!, recState: cache[1]!)
+        let h = x + r
+        return (h + ordinaryMLP(postAttentionLayerNorm(h)), capture)
+    }
+
+    func dflash2AttentionFinish(_ x: MLXArray, attention: MLXArray, gate: MLXArray) -> MLXArray {
+        let h = x + selfAttn!.dflash2Finish(attention, gate: gate)
+        return h + ordinaryMLP(postAttentionLayerNorm(h))
     }
 
     func cbv2Forward(
@@ -2255,7 +2432,8 @@ public class Qwen35TextModelInner: Module {
         nConfirmed: Int = 0,
         inputEmbeddings: MLXArray? = nil,
         positionIds: MLXArray? = nil,
-        checkpointAfter: Int? = nil
+        checkpointAfter: Int? = nil,
+        observeLayer: ((Int, MLXArray) -> Void)? = nil
     ) -> MLXArray {
         var hiddenStates = inputEmbeddings ?? embedTokens(inputs)
 
@@ -2281,6 +2459,7 @@ public class Qwen35TextModelInner: Module {
                 hiddenStates, attentionMask: attnMask, ssmMask: mask,
                 cache: cacheArray?[i], nConfirmed: nConfirmed, positionIds: positionIds,
                 checkpointAfter: checkpointAfter)
+            observeLayer?(i, hiddenStates)
         }
 
         // Return pre-norm hidden states. Norm is applied by Qwen35TextModel.
@@ -2297,6 +2476,52 @@ public class Qwen35TextModelInner: Module {
     ) -> MLXArray {
         let hidden = self(inputs, cache: cache, checkpointAfter: checkpointAfter)
         return applyFinalNorm ? norm(hidden) : hidden
+    }
+
+    func dflash2Prefill(
+        _ inputs: MLXArray, cache: [KVCache], captureLayers: [Int]
+    ) -> (hidden: MLXArray, captured: [MLXArray]) {
+        var captured: [Int: MLXArray] = [:]
+        let hidden = self(inputs, cache: cache) { index, output in
+            if captureLayers.contains(index) { captured[index] = output }
+        }
+        return (hidden, captureLayers.map { captured[$0]! })
+    }
+
+    func dflash2Verify(
+        _ request: DFlash2VerifyRequest, cache: [KVCache]
+    ) -> (hidden: MLXArray, captured: [MLXArray], recurrent: [GatedDeltaCapture]) {
+        let length = request.tokens.dim(1)
+        let visibleLength = request.positionUpperBound + length
+        let columns = MLXArray(Int32(0) ..< Int32(visibleLength)).expandedDimensions(axis: 0)
+        let rows = (request.position.asType(.int32) + MLXArray(Int32(0) ..< Int32(length)))
+            .expandedDimensions(axis: 1)
+        let mask = columns .< (rows + 1)
+        var hidden = embedTokens(request.tokens)
+        var captured: [Int: MLXArray] = [:]
+        var recurrent: [GatedDeltaCapture] = []
+
+        for (index, layer) in layers.enumerated() {
+            if layer.isLinear {
+                let result = layer.dflash2LinearVerify(hidden, cache: cache[index] as! MambaCache)
+                hidden = result.0
+                recurrent.append(result.1)
+            } else {
+                let projected = layer.selfAttn!.dflash2Project(
+                    layer.inputLayerNorm(hidden), position: request.position)
+                let kv = cache[index] as! KVCacheSimple
+                let stored = kv.writeRows(
+                    keys: projected.keys, values: projected.values,
+                    position: request.position, visibleLength: visibleLength)
+                let attended = MLXFast.scaledDotProductAttention(
+                    queries: projected.queries, keys: stored.0, values: stored.1,
+                    scale: layer.selfAttn!.scale, mask: .array(mask))
+                hidden = layer.dflash2AttentionFinish(
+                    hidden, attention: attended, gate: projected.gate)
+            }
+            if request.captureLayers.contains(index) { captured[index] = hidden }
+        }
+        return (hidden, request.captureLayers.map { captured[$0]! }, recurrent)
     }
 
     /// Rebuild every recurrent layer at the same committed verify boundary.
@@ -2495,6 +2720,11 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
     }
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart {
+        .compressed(
+            headDim: configuration.headDim ?? configuration.hiddenSize
+                / configuration.attentionHeads)
+    }
 
     public let model: Qwen35TextModelInner
     let configuration: Qwen35TextConfiguration
@@ -2534,6 +2764,10 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
     public func prepare() throws {
         for layer in model.layers {
             layer.linearAttn?.prepareFusedInputProjection()
+            if let selfAttn = layer.selfAttn {
+                _ = try selfAttn.prepareFusedQKVProjection()
+            }
+            _ = try layer.prepareFusedGateUpProjection()
         }
     }
 
@@ -2611,7 +2845,7 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
             }
             // Full-attention layers honor maxKVSize; GDN / linear layers keep
             // a fixed recurrent state that cannot be token-windowed.
-            return try makeAttentionKVCache(parameters: parameters)
+            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
         }
     }
 
@@ -3075,6 +3309,48 @@ private func qwen35SharedKVOffsets(
     return ["full_attention": cache[fullAttentionIndex].offset]
 }
 
+extension Qwen35TextModel: DFlash2TargetModel {
+    public var dflash2Geometry: DFlash2Geometry {
+        .init(
+            layerCount: model.layers.count, hiddenSize: configuration.hiddenSize,
+            vocabularySize: vocabularySize)
+    }
+
+    public var dflash2Embedding: Embedding { model.embedTokens }
+    public var dflash2Head: Linear? { lmHead }
+
+    public func dflash2SupportsCache(_ cache: [KVCache]) -> Bool {
+        cache.count == model.layers.count
+            && zip(model.layers, cache).allSatisfy { layer, entry in
+                layer.isLinear
+                    ? type(of: entry) == MambaCache.self
+                        && layer.linearAttn?.qkNormalization == .qwen35RMSScaled
+                    : type(of: entry) == KVCacheSimple.self && usesPlainAttentionCacheRoute(entry)
+            }
+    }
+
+    public func dflash2Prefill(
+        _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
+    ) -> (logits: MLXArray, hidden: [MLXArray]) {
+        let result = model.dflash2Prefill(tokens, cache: cache, captureLayers: captureLayers)
+        return (dflash2Logits(result.hidden), result.captured)
+    }
+
+    public func dflash2Verify(
+        _ request: DFlash2VerifyRequest, cache: [KVCache]
+    ) -> DFlash2VerifyResult {
+        let result = model.dflash2Verify(request, cache: cache)
+        return .init(
+            logits: dflash2Logits(result.hidden), hidden: result.captured,
+            recurrentCaptures: result.recurrent)
+    }
+
+    private func dflash2Logits(_ hidden: MLXArray) -> MLXArray {
+        let normalized = model.norm(hidden)
+        return lmHead?(normalized) ?? model.embedTokens.asLinear(normalized)
+    }
+}
+
 extension Qwen35TextModel: LoRAModel {
     public var loraLayers: [Module] {
         model.layers
@@ -3101,6 +3377,7 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
     }
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
 
     @ModuleInfo(key: "language_model") var languageModel: Qwen35TextModel
 
@@ -3276,6 +3553,28 @@ extension Qwen35Model: CBv2MTPPolicyTopTwoProviding {
         _ logits: MLXArray
     ) -> (ids: MLXArray, values: MLXArray) {
         languageModel.cbv2MTPTopTwo(logits)
+    }
+}
+
+extension Qwen35Model: DFlash2TargetModel {
+    public var dflash2Geometry: DFlash2Geometry { languageModel.dflash2Geometry }
+    public var dflash2Embedding: Embedding { languageModel.dflash2Embedding }
+    public var dflash2Head: Linear? { languageModel.dflash2Head }
+
+    public func dflash2SupportsCache(_ cache: [KVCache]) -> Bool {
+        languageModel.dflash2SupportsCache(cache)
+    }
+
+    public func dflash2Prefill(
+        _ tokens: MLXArray, cache: [KVCache], captureLayers: [Int]
+    ) -> (logits: MLXArray, hidden: [MLXArray]) {
+        languageModel.dflash2Prefill(tokens, cache: cache, captureLayers: captureLayers)
+    }
+
+    public func dflash2Verify(
+        _ request: DFlash2VerifyRequest, cache: [KVCache]
+    ) -> DFlash2VerifyResult {
+        languageModel.dflash2Verify(request, cache: cache)
     }
 }
 

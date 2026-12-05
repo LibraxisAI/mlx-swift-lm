@@ -265,6 +265,7 @@ private enum Language {
         @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         public init(_ args: Qwen25VLConfiguration.TextConfiguration) {
             self.model = Qwen25Model(args)
@@ -934,6 +935,7 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.baseConfiguration.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers

@@ -700,6 +700,7 @@ final class TinyTestModel: Module, LanguageModel, KVCacheDimensionProvider,
 
     var vocabularySize: Int { config.vocabSize }
     var kvHeads: [Int] { blocks.map { _ in config.kvHeads } }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     /// Model structure as data (report 10 §4 invariant 11).
     var layerKinds: [CBv2LayerKind] {

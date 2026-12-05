@@ -144,8 +144,12 @@ public final class Qwen4Exp:
     /// Whether this wrapper instantiated the vision tower.
     public var servesVision: Bool { visionModel != nil }
 
+    /// The underlying text model for ContinuousBatchingV2 and inline MTP serving.
+    public var cbv2LanguageModel: Qwen4ExpTextModel { languageModel }
+
     public var vocabularySize: Int { languageModel.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
     public var loraLayers: [Module] { languageModel.loraLayers }
 
     public var cbv2LayerKinds: [CBv2LayerKind] { languageModel.cbv2LayerKinds }

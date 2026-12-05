@@ -92,6 +92,7 @@ struct ParoQuantCheckpointTests {
     private final class CheckpointModel: Module, LanguageModel, KVCacheDimensionProvider {
         @ModuleInfo var layer: Linear
         let kvHeads: [Int] = []
+        var kvCacheStart: KVCacheStart { .deferred }
 
         override init() {
             _layer.wrappedValue = Linear(32, 32, bias: false)

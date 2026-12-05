@@ -242,6 +242,10 @@ public struct GenerateParameters: Sendable {
     /// Recovery and validation rules for generated tool calls.
     public var toolCallPolicy: ToolCallPolicy
 
+    /// Optional model-free speculation for streaming generation and ``ChatSession``.
+    /// An explicitly supplied iterator or auxiliary draft model takes precedence.
+    public var promptLookup: PromptLookupConfiguration?
+
     public init(
         maxTokens: Int? = nil,
         maxKVSize: Int? = nil,
@@ -263,7 +267,8 @@ public struct GenerateParameters: Sendable {
         frequencyContextSize: Int = 20,
         prefill: PrefillParameters = .init(),
         seed: UInt64? = nil,
-        toolCallPolicy: ToolCallPolicy = .init()
+        toolCallPolicy: ToolCallPolicy = .init(),
+        promptLookup: PromptLookupConfiguration? = nil
     ) {
         self.maxTokens = maxTokens
         self.maxKVSize = maxKVSize
@@ -286,6 +291,7 @@ public struct GenerateParameters: Sendable {
         self.prefill = prefill
         self.seed = seed
         self.toolCallPolicy = toolCallPolicy
+        self.promptLookup = promptLookup
     }
 
     @available(
@@ -852,6 +858,46 @@ public struct DeferredTokenLogProbabilities {
             .asType(.float32)
     }
 
+    private init(
+        token: MLXArray, chosenLogProbability: MLXArray,
+        topTokenIDs: MLXArray?, topLogProbabilities: MLXArray?
+    ) {
+        self.token = token
+        self.chosenLogProbability = chosenLogProbability
+        self.topTokenIDs = topTokenIDs
+        self.topLogProbabilities = topLogProbabilities
+    }
+
+    /// Records the log probabilities of tokens sampled from the rows of processed logits.
+    ///
+    /// One batch serves every row and evaluates in the background, so a speculative round
+    /// pays one normalization for the tokens it emits, outside its accept loop.
+    ///
+    /// - Parameters:
+    ///   - tokens: The sampled tokens, in emission order, one or more per array.
+    ///   - logits: The processed logits each token was sampled from, one row per token.
+    ///   - topK: The candidates to report per token; `nil` records nothing.
+    /// - Returns: One value per token, or none when `topK` is `nil`.
+    static func recording(
+        _ tokens: [MLXArray], sampledFrom logits: [MLXArray], topK: Int?
+    ) -> [DeferredTokenLogProbabilities] {
+        guard let topK, !tokens.isEmpty else { return [] }
+        let tokens = concatenated(tokens.map { $0.flattened() })
+        let batch = LogProbabilityDistribution(
+            logits: concatenated(logits.map { $0.reshaped(-1, $0.dim(-1)) })
+        ).recording(token: tokens, topK: topK)
+        let rows = (0 ..< tokens.dim(0)).map { row in
+            DeferredTokenLogProbabilities(
+                token: batch.token[row ..< row + 1],
+                chosenLogProbability: batch.chosenLogProbability[row ..< row + 1],
+                topTokenIDs: batch.topTokenIDs?[row ..< row + 1],
+                topLogProbabilities: batch.topLogProbabilities?[row ..< row + 1])
+        }
+        // Evaluate the row views too: each unevaluated view read later is a GPU sync.
+        asyncEval(rows.flatMap { [$0.token] + $0.arrays })
+        return rows
+    }
+
     var arrays: [MLXArray] {
         [chosenLogProbability, topTokenIDs, topLogProbabilities].compactMap { $0 }
     }
@@ -921,7 +967,7 @@ public struct TokenIterator: TokenIteratorProtocol {
     var processor: LogitProcessor?
     let sampler: LogitSampler
     let logProbabilityTopK: Int?
-    private var deferredLogProbabilities: DeferredTokenLogProbabilities?
+    var deferredLogProbabilities: DeferredTokenLogProbabilities?
 
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
@@ -1175,21 +1221,20 @@ public struct TokenIterator: TokenIteratorProtocol {
             // compute the next state and async eval the next token
             let token = step(previous: previousY)
             y = .init(tokens: token)
-            // Evaluate the cache state together with the token: caches update
-            // through functional ops (concatenation, slice assignment), and an
-            // unevaluated chain of those updates keeps every prior step's
-            // intermediates alive. Python mlx-lm settles cache state the same
-            // way in its generation loop.
-            if let deferredLogProbabilities {
-                asyncEval([token] + cache.flatMap { $0.state } + deferredLogProbabilities.arrays)
-            } else {
-                asyncEval([token] + cache.flatMap { $0.state })
-            }
+            // A step's cache update feeds the next token, so evaluating the token
+            // settles it. Caches can also hold state outside that graph, so the
+            // whole cache state is evaluated with the token on settling steps.
+            // Evaluating it on every step costs up to 3% of decode throughput.
+            let settles = tokenCount % 256 == 0
+            var arrays = [token]
+            if settles { arrays += cache.flatMap { $0.state } }
+            if let deferredLogProbabilities { arrays += deferredLogProbabilities.arrays }
+            asyncEval(arrays)
 
             // Periodically return freed buffers that cannot be reused (odd or
             // monotonically growing sizes accumulate in the pool otherwise).
             // Matches mlx-lm, which also clears on the first token, after prefill.
-            if tokenCount % 256 == 0 {
+            if settles {
                 MLX.Memory.clearCache()
             }
 
@@ -2142,10 +2187,28 @@ public func generate(
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     tools: [[String: any Sendable]]? = nil
 ) throws -> AsyncStream<Generation> {
-    let iterator = try TokenIterator(
+    let (stream, _) = try generateTask(
+        input: input, cache: cache, state: state,
+        parameters: parameters, context: context,
+        components: components, wiredMemoryTicket: wiredMemoryTicket,
+        tools: tools)
+    return stream
+}
+
+/// Generates text and tool calls asynchronously, returning both the stream and
+/// the underlying generation `Task` so callers can await complete GPU drain
+/// (`Stream.defaultStream.synchronize()`) before starting the next generation.
+public func generateTask(
+    input: LMInput, cache: [KVCache]? = nil, state: LMOutput.State? = nil,
+    parameters: GenerateParameters, context: ModelContext,
+    components: GenerationComponents = .init(),
+    wiredMemoryTicket: WiredMemoryTicket? = nil,
+    tools: [[String: any Sendable]]? = nil
+) throws -> (AsyncStream<Generation>, Task<Void, Never>) {
+    let iterator = try makeTokenIterator(
         input: input, model: context.model, cache: cache, state: state,
         parameters: parameters, components: components)
-    let (stream, _) = generateTask(
+    return generateTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
         tokenizer: context.tokenizer,
@@ -2153,7 +2216,6 @@ public func generate(
         wiredMemoryTicket: wiredMemoryTicket,
         tools: tools,
         toolCallPolicy: parameters.toolCallPolicy)
-    return stream
 }
 
 /// Generates text and tool calls asynchronously using speculative decoding with a draft model.
@@ -2370,7 +2432,7 @@ public func generateTokens(
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) throws -> AsyncStream<TokenGeneration> {
-    let iterator = try TokenIterator(
+    let iterator = try makeTokenIterator(
         input: input, model: context.model, cache: cache, state: state,
         parameters: parameters, components: components)
     let (stream, _) = generateTokenTask(
@@ -2585,7 +2647,7 @@ public func generateTokensTask(
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) throws -> (AsyncStream<TokenGeneration>, Task<Void, Never>) {
-    let iterator = try TokenIterator(
+    let iterator = try makeTokenIterator(
         input: input, model: context.model, cache: cache, state: state,
         parameters: parameters, components: components)
     return generateTokenTask(
@@ -2612,7 +2674,7 @@ package func generateProtocolTokensTask(
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) throws -> (AsyncStream<TokenGeneration>, Task<Void, Never>) {
-    let iterator = try TokenIterator(
+    let iterator = try makeTokenIterator(
         input: input, model: context.model, cache: cache, state: state,
         parameters: parameters, components: components)
     return generateLoopTask(
@@ -2643,11 +2705,11 @@ package func generateProtocolTokensTask(
 ///     concurrent tasks. This is opt-in and only applied on GPU devices that support wired
 ///     memory control (macOS 15 / iOS 18 / tvOS 18 or newer).
 /// - Returns: An `AsyncStream` that emits token IDs and a final `.info`, plus a `Task`.
-public func generateTokenTask(
+public func generateTokenTask<TOKEN: TokenIteratorProtocol>(
     promptTokenCount: Int,
     modelConfiguration: ModelConfiguration,
     tokenizer: Tokenizer,
-    iterator: consuming TokenIterator,
+    iterator: consuming TOKEN,
     includeStopToken: Bool = false,
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) -> (AsyncStream<TokenGeneration>, Task<Void, Never>) {

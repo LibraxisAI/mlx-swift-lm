@@ -26,6 +26,9 @@ let package = Package(
             name: "MLXEmbedders",
             targets: ["MLXEmbedders"]),
         .library(
+            name: "MLXWhisper",
+            targets: ["MLXWhisper"]),
+        .library(
             name: "MLXRerankers",
             targets: ["MLXRerankers"]),
         .library(
@@ -149,15 +152,29 @@ let package = Package(
             ]
         ),
         .target(
+            name: "MLXWhisper",
+            dependencies: [
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+                .product(name: "Hub", package: "swift-transformers"),
+            ],
+            path: "Libraries/MLXWhisper"
+        ),
+        .target(
             name: "MLXLMServer",
             dependencies: [
                 "MLXLLM",
                 "MLXVLM",
                 "MLXLMCommon",
                 "MLXEmbedders",
+                "MLXGuidedGeneration",
+                "MLXWhisper",
                 "MLXHuggingFace",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "Jinja", package: "swift-jinja"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ],
@@ -283,9 +300,19 @@ let package = Package(
             dependencies: [
                 "MLXLMServer",
                 "MLXLMCommon",
+                "MLXWhisper",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
+                .product(name: "Jinja", package: "swift-jinja"),
             ],
             path: "Tests/MLXLMServerTests"
+        ),
+        .testTarget(
+            name: "MLXWhisperTests",
+            dependencies: [
+                "MLXWhisper",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Tests/MLXWhisperTests"
         ),
         .macro(
             name: "MLXHuggingFaceMacros",

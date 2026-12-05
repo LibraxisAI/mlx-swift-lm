@@ -251,3 +251,18 @@ func cbv2LegacyAttentionBatchViolation(batch: Int, layerIndex: Int) -> String? {
         remains supported.
         """
 }
+
+/// Shortest query block that dequantizes a quantized cache and runs fused SDPA.
+package let dequantizedPrefillAttentionMinimumLength = 64
+
+/// Head dims whose fused SDPA kernel MLX compiles for every GPU generation.
+package let dequantizedPrefillAttentionHeadDims: Set<Int> = [64, 72, 80, 96, 128]
+
+/// Whether prefill attention over a quantized cache should dequantize and use the fused
+/// kernel. MLA-style caches with narrower values than queries stay on the quantized route.
+package func usesDequantizedPrefillAttention(queries: MLXArray, valueHeadDim: Int) -> Bool {
+    let headDim = queries.dim(-1)
+    return queries.dim(2) >= dequantizedPrefillAttentionMinimumLength
+        && headDim == valueHeadDim
+        && dequantizedPrefillAttentionHeadDims.contains(headDim)
+}

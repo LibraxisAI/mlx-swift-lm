@@ -5,8 +5,9 @@ import os
 
 /// Default native layer scheduling, adapted from the oMLX
 /// Qwen4 decoder loop's early layer submission. No model arithmetic changes.
-/// The initial proof scope is singleton text decode/verify on native paged KV;
-/// unknown caches, media/position payloads and wider prefill retain old scheduling.
+/// Proof scope covers `1...CBv2Qwen4BatchPolicy.maximumCandidateRows` on native
+/// paged KV cohorts; unknown caches, embeddings/positions and wide prefill
+/// retain old scheduling.
 enum Qwen4ExpLayerSubmission {
     static let flag = "DARKBLOOM_QWEN4_LAYER_ASYNC"
 
@@ -19,17 +20,20 @@ enum Qwen4ExpLayerSubmission {
         caches: [any CBv2AttendingLayerCache],
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Plan? {
-        guard enabled(environment: environment), batchSize == 1, (1...6).contains(sequenceWidth),
+        guard enabled(environment: environment),
+            (1 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(batchSize),
+            (1 ... 6).contains(sequenceWidth),
             !hasEmbeddings, !hasPositions, !caches.isEmpty
         else { return nil }
         let native = caches.compactMap { $0 as? PagedLayerCache }
         guard native.count == caches.count,
-            native.allSatisfy({ $0.rows.count == 1 && !$0.qwen4HasWriteFault })
+            native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        return Plan(sequenceWidth: sequenceWidth, caches: native)
+        return Plan(batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native)
     }
 
     struct Plan {
+        let batchSize: Int
         let sequenceWidth: Int
         let caches: [PagedLayerCache]
 
@@ -37,35 +41,65 @@ enum Qwen4ExpLayerSubmission {
         /// final evaluation roots, recurrent commit, page fences and retirement.
         @discardableResult
         func submit(_ hidden: MLXArray) -> Bool {
-            guard hidden.ndim == 3, hidden.dim(0) == 1, hidden.dim(1) == sequenceWidth,
-                caches.allSatisfy({ !$0.qwen4HasWriteFault })
+            guard hidden.ndim == 3, hidden.dim(0) == batchSize, hidden.dim(1) == sequenceWidth,
+                caches.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
             else { return false }
             // Chained decode can reference unfilled host-backed PLE inputs.
             // Drain registered fills, but leave the engine's scope OPEN so
             // later layers can register more. Never submit a stale placeholder.
             CBv2DeferredHostFill.resolveBeforeEvaluation()
-            guard caches.allSatisfy({ !$0.qwen4HasWriteFault }) else { return false }
+            guard caches.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault }) else {
+                return false
+            }
             asyncEval(hidden)
-            Qwen4ExpLayerSubmissionInvocation.record(width: sequenceWidth)
+            Qwen4ExpLayerSubmissionInvocation.record(batchSize: batchSize, width: sequenceWidth)
             return true
         }
     }
 }
 
 /// Numeric path witness. It contains no prompt, token, tensor or user content.
-public enum Qwen4ExpLayerSubmissionInvocation {
+public enum Qwen4ExpLayerSubmissionInvocation: Sendable {
     private static let lock = NSLock()
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4LayerSubmission")
     private static let diagnoseFirst = Qwen4ExpEnvironment.snapshot[
         "DARKBLOOM_QWEN4_LAYER_ASYNC_DIAGNOSTICS"] == "1"
     nonisolated(unsafe) private static var calls = 0
-    static func record(width: Int) {
-        let first = lock.withLock { calls += 1; return calls == 1 }
-        if first && diagnoseFirst {
+    nonisolated(unsafe) private static var callsByBatchSize: [Int: Int] = [:]
+
+    static func record(batchSize: Int = 1, width: Int) {
+        let (first, firstForBatch) = lock.withLock {
+            calls += 1
+            let batchCount = callsByBatchSize[batchSize, default: 0] + 1
+            callsByBatchSize[batchSize] = batchCount
+            return (calls == 1, batchCount == 1)
+        }
+        if (first || firstForBatch) && diagnoseFirst {
             // Numeric enqueue witness only. Completed output/state and request
             // semantics still require their independent qualification gates.
-            logger.info("qwen4_layer_async first_submitted_layer=1 width=\(width, privacy: .public)")
+            logger.info(
+                "qwen4_layer_async first_submitted_layer=1 batch=\(batchSize, privacy: .public) width=\(width, privacy: .public)"
+            )
         }
     }
+
     public static func snapshot() -> Int { lock.withLock { calls } }
+
+    /// Total submitted layers recorded for a specific batch size.
+    public static func snapshot(batchSize: Int) -> Int {
+        lock.withLock { callsByBatchSize[batchSize, default: 0] }
+    }
+
+    /// Submitted layer counts keyed by batch size (numeric only).
+    public static func snapshotByBatchSize() -> [Int: Int] {
+        lock.withLock { callsByBatchSize }
+    }
+
+    /// Reset recorded layer-submission counters for isolated tests.
+    public static func resetForTesting() {
+        lock.withLock {
+            calls = 0
+            callsByBatchSize.removeAll()
+        }
+    }
 }

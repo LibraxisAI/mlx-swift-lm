@@ -1398,11 +1398,12 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             maxBatchedTokensPerStep: schedulerConfig.maxBatchedTokensPerStep)
     }
 
-    private func requireRequestCanEverFit(_ request: CBv2Request) throws {
+    /// Checks the single-request KV ceiling without reserving any capacity.
+    package func requireRequestCanEverFit(promptTokenCount: Int, maxTokens: Int) throws {
         let pool = (backend as? PagedKVBackend)?.pool
         let completion =
-            pool?.segmentGrant != nil ? max(request.maxTokens, 1) : max(request.maxTokens, 0)
-        let (tokens, overflow) = request.promptTokens.count.addingReportingOverflow(completion)
+            pool?.segmentGrant != nil ? max(maxTokens, 1) : max(maxTokens, 0)
+        let (tokens, overflow) = promptTokenCount.addingReportingOverflow(completion)
         let overhead: Int
         if let pool, pool.segmentGrant != nil {
             overhead =
@@ -1415,7 +1416,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         }
         guard !overflow,
             admission.canEverFit(
-                promptTokens: request.promptTokens.count,
+                promptTokens: promptTokenCount,
                 maxTokens: completion,
                 additionalBackendBytes: overhead)
         else {
@@ -1481,7 +1482,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     {
         try requireAcceptingSubmissions()
         try requireRequestCanEverFit(
-            .init(id: .init(0), promptTokens: promptTokens, maxTokens: maximumOutputTokens))
+            promptTokenCount: promptTokens.count, maxTokens: maximumOutputTokens)
     }
 
     /// Cold refusal/cancellation cleanup only. A bound stream is deliberately
@@ -1589,7 +1590,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
 
         // Truthful admission: reject what could NEVER fit; everything else
         // is admitted optimistically (preemption is the backstop).
-        try requireRequestCanEverFit(request)
+        try requireRequestCanEverFit(
+            promptTokenCount: request.promptTokens.count, maxTokens: request.maxTokens)
         // Registration doubles as the duplicate-id gate: it refuses to
         // replace a live stream, so the FIRST request keeps delivering and
         // the duplicate fails here — before the scheduler ever sees it.
@@ -1689,7 +1691,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             throw CBv2KVError.capacityExhausted(needed: 1, available: 0)
         }
 
-        try requireRequestCanEverFit(request)
+        try requireRequestCanEverFit(
+            promptTokenCount: request.promptTokens.count, maxTokens: request.maxTokens)
         let stream = try registerSubmission(request)
 
         let outcome = await loop.enqueueForFirstTokenDeadline(

@@ -29,6 +29,7 @@ public final class JinaRerankerModel: Module, LanguageModel, KVCacheDimensionPro
 {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     @ModuleInfo(key: "model") var model: Qwen3ModelInner
     @ModuleInfo(key: "projector") private var projector: JinaRerankerProjector

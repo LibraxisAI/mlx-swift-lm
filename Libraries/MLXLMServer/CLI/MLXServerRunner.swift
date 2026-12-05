@@ -2,42 +2,38 @@
 
 import Foundation
 import Hummingbird
+import MLX
 import MLXLMCommon
 
 public enum MLXServer {
     public static func run(configuration: MLXServerConfiguration) async throws {
-        var primaryModelConfiguration = modelConfiguration(
+        let memoryGuardConfig = MLXServerMemoryGuard.applyAllocatorLimits()
+        let wiredMemoryTicket = await MLXServerMemoryGuard.startWiredMemoryTicket(
+            config: memoryGuardConfig
+        )
+        let primaryModelConfiguration = modelConfiguration(
             for: configuration.model,
             revision: configuration.revision
         )
-        // Pin the tool-call format ONCE, at load time. An explicit
-        // --tool-call-parser wins here; otherwise the field stays nil so
-        // LLMModelFactory's load-time inference (model_type + config.json
-        // secondary detection, e.g. Llama 3 via vocab_size/rope_scaling)
-        // fills it. Either way the LOADED configuration is the single source
-        // of truth the container engine's streaming tool parser reads;
-        // per-request overrides are validated against it, never applied by
-        // mutating shared model state (that raced across concurrent
-        // requests — see MLXModelContainerEngine).
-        if let parser = configuration.toolCallParser {
-            primaryModelConfiguration.toolCallFormat = try ServerToolParser.resolve(
-                requested: parser,
-                modelType: configuration.modelType
-            )
-        }
-
-        // v0.7.5 one-engine: the legacy continuous-batching adapter
-        // (`MLXBatchedEngineServerEngine`) died with the v1 engine. The CLI
-        // serves through the single-request container engine; batched
-        // serving lives in the Darkbloom provider (ContinuousBatchingV2).
-        let model = try await MLXServerModelLoader.load(
-            configuration: primaryModelConfiguration
-        )
-        let engine: any MLXServerEngine = MLXModelContainerEngine(
-            modelID: configuration.model,
-            model: model,
+        let loaded = try await MLXServerModelLoader.load(
+            configuration: primaryModelConfiguration,
+            toolCallParser: configuration.toolCallParser,
             modelType: configuration.modelType,
-            defaultToolCallParser: configuration.toolCallParser
+            preferCBv2Text: configuration.batchV2
+        )
+        let loopbackPrefixCache =
+            configuration.host == "127.0.0.1" || configuration.host == "::1"
+        let containerPrefixCacheBytes =
+            configuration.kvCacheMB.map { max(1, $0) * (1 << 20) / 2 }
+            ?? MLXModelContainerEngine.defaultPromptCacheMaxBytes
+        let containerEngine = MLXModelContainerEngine(
+            modelID: configuration.servedModelName ?? advertisedModelID(for: configuration.model),
+            model: loaded.model,
+            modelType: configuration.modelType,
+            supportsVision: loaded.supportsVision,
+            modelDirectory: loaded.modelDirectory,
+            enablePrefixCache: loopbackPrefixCache,
+            promptCacheMaxBytes: containerPrefixCacheBytes
         )
 
         let embeddingEngine: MLXEmbedderContainerEngine?
@@ -46,24 +42,96 @@ public enum MLXServer {
                 configuration: modelConfiguration(for: embeddingModelID)
             )
             embeddingEngine = MLXEmbedderContainerEngine(
-                modelID: embeddingModelID,
+                modelID: advertisedModelID(for: embeddingModelID),
                 model: embeddingModel
             )
         } else {
             embeddingEngine = nil
         }
+
+        let metrics = ServerMetrics()
+        let batchEngine: MLXCBv2ServerEngine?
+        if configuration.batchV2 {
+            let batch = try await MLXCBv2ServerEngine(
+                fallback: containerEngine,
+                maxConcurrency: configuration.maxConcurrency,
+                kvCacheMB: configuration.kvCacheMB,
+                enablePrefixCache: loopbackPrefixCache,
+                mtpMode: configuration.mtpMode,
+                mtpMaxDraft: configuration.mtpMaxDraft,
+                qwen4BatchedQSA: configuration.qwen4BatchedQSA,
+                metrics: metrics)
+            batchEngine = batch
+            if !batch.usesBatching {
+                let message =
+                    "mlx-server: --batch-v2 is unavailable for this model. Using container serving.\n"
+                FileHandle.standardError.write(Data(message.utf8))
+            }
+        } else {
+            batchEngine = nil
+        }
+        if (batchEngine == nil || batchEngine?.usesBatching == false) && loopbackPrefixCache {
+            let msg =
+                "mlx-server: container prefix cache active (maxMB=\(containerPrefixCacheBytes / (1 << 20)), maxEntries=\(MLXModelContainerEngine.defaultPromptCacheMaxSize)).\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+        let engine: any MLXServerEngine = batchEngine.map { $0 as any MLXServerEngine }
+            ?? containerEngine
+
+        let whisperEngine: MLXWhisperContainerEngine?
+        if let whisperModelID = configuration.whisperModel {
+            let whisperModel = try await MLXServerWhisperLoader.load(
+                configuration: modelConfiguration(for: whisperModelID)
+            )
+            whisperEngine = MLXWhisperContainerEngine(
+                modelID: advertisedModelID(for: whisperModelID),
+                engine: whisperModel
+            )
+        } else {
+            whisperEngine = nil
+        }
+
+        let memoryGuard = MLXServerMemoryGuard(
+            config: memoryGuardConfig,
+            onWarn: { reason in
+                let msg =
+                    "mlx-server: memory_guard WARN (\(reason)) — clearing prefix & Metal buffer cache.\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+                containerEngine.clearPromptCache()
+                MLX.Memory.clearCache()
+            }
+        )
+        memoryGuard.start()
+        defer { memoryGuard.stop() }
+
         let service = MLXOpenAIService(
             engine: engine,
             embeddingEngine: embeddingEngine,
-            defaultReasoningParser: configuration.reasoningParser
+            whisperEngine: whisperEngine,
+            metrics: metrics,
+            defaultReasoningParser: configuration.reasoningParser,
+            servedModelName: configuration.servedModelName
         )
         let app = MLXServerApplication.buildApplication(
             service: service,
             host: configuration.host,
-            port: configuration.port
+            port: configuration.port,
+            engineCapabilities: batchEngine?.engineCapabilities
         )
 
-        try await app.runService()
+        do {
+            try await app.runService()
+        } catch {
+            await batchEngine?.shutdown()
+            if let wiredMemoryTicket {
+                _ = await wiredMemoryTicket.end()
+            }
+            throw error
+        }
+        await batchEngine?.shutdown()
+        if let wiredMemoryTicket {
+            _ = await wiredMemoryTicket.end()
+        }
     }
 
     static func modelConfiguration(for idOrPath: String, revision: String = "main") -> ModelConfiguration {
@@ -87,5 +155,30 @@ public enum MLXServer {
         }
 
         return .init(id: idOrPath, revision: revision)
+    }
+
+    /// Sanitizes local filesystem paths so `/v1/models` never leaks host directories.
+    /// Recognizes Hugging Face hub snapshot layouts (`models--org--repo/snapshots/<rev>`)
+    /// and restores `org/repo`; other local paths fall back to their final directory name.
+    static func advertisedModelID(for idOrPath: String) -> String {
+        let trimmed = idOrPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.hasPrefix("./")
+            || trimmed.hasPrefix("../")
+        else {
+            return trimmed
+        }
+        let components = URL(fileURLWithPath: trimmed).standardized.pathComponents
+        if let modelsComponent = components.last(where: { $0.hasPrefix("models--") }) {
+            let repoPart = String(modelsComponent.dropFirst("models--".count))
+            let segments = repoPart.components(separatedBy: "--").filter { !$0.isEmpty }
+            if segments.count >= 2 {
+                return segments.joined(separator: "/")
+            }
+            if let only = segments.first {
+                return only
+            }
+        }
+        let base = URL(fileURLWithPath: trimmed).standardized.lastPathComponent
+        return base.isEmpty ? trimmed : base
     }
 }

@@ -360,6 +360,7 @@ public class LFM2ModelInner: Module {
 public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public let model: LFM2ModelInner
     let configuration: LFM2Configuration
@@ -401,7 +402,7 @@ public class LFM2Model: Module, LLMModel, KVCacheDimensionProvider {
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try (0 ..< configuration.hiddenLayers).map { layerIdx in
             if configuration.fullAttnIdxs.contains(layerIdx) {
-                try makeAttentionKVCache(parameters: parameters)
+                try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
             } else {
                 MambaCache()
             }

@@ -61,12 +61,14 @@ extension UnitTests {
                 var types: [String] = []
                 for try await frame in try await streaming.streamResponseFrames(request: streamed) {
                     for line in frame.split(separator: "\n") where line.hasPrefix("data: ") {
+                        let payload = line.dropFirst(6)
+                        if payload == "[DONE]" { continue }
                         struct Event: Decodable {
                             let type: String
                             let response: OpenAIResponse?
                         }
                         let event = try JSONDecoder().decode(
-                            Event.self, from: Data(line.dropFirst(6).utf8))
+                            Event.self, from: Data(payload.utf8))
                         if let snapshot = event.response {
                             types.append(event.type)
                             assertConfiguration(snapshot, expected: expected)

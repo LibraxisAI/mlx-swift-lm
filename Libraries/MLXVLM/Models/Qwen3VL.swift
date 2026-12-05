@@ -429,7 +429,9 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
                 default: return .fast
                 }
             }
-            guard modelType == "qwen3_vl_moe" || modelType == "qwen4_exp" else { return .fast }
+            guard modelType == "qwen3_vl_moe" || modelType == "qwen4_exp"
+                || modelType == "qwen4_moe"
+            else { return .fast }
             precondition(
                 hiddenAct == "gelu_pytorch_tanh",
                 "Qwen3-VL MoE and Qwen4 vision blocks require gelu_pytorch_tanh")
@@ -1567,6 +1569,7 @@ enum Qwen3VLLanguage {
         let config: Qwen3VLConfiguration
         let textConfig: Qwen3VLConfiguration.TextConfiguration
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         init(_ config: Qwen3VLConfiguration) {
             self.config = config
@@ -1987,6 +1990,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabSize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     /// Qwen3-VL is a full-attention decoder. Dense and MoE checkpoints share
     /// the same KV geometry.

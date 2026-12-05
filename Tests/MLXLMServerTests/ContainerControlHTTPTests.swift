@@ -14,7 +14,7 @@ struct ContainerControlHTTPTests {
         try await app.test(.router) { client in
             for streaming in [false, true] {
                 for control in [#""seed":0"#, #""logit_bias":{"0":100}"#,
-                    #""reasoning":{"effort":"none"}"#, #""reasoning":{"effort":"high"}"#,
+                    #""reasoning":{"effort":"bogus"}"#,
                     #""reasoning":{"enabled":false}"#, #""reasoning":{"enabled":true}"#]
                 {
                     let body = #"{"model":"fixture","messages":[{"role":"user","content":"hi"}],"stream":\#(streaming),\#(control)}"#
@@ -32,7 +32,7 @@ struct ContainerControlHTTPTests {
         }
     }
 
-    @Test func responsesReasoningEffortFailsBeforeStreamingHeaders() async throws {
+    @Test func responsesReasoningEffortAcceptsValidEffortsAndRejectsInvalid() async throws {
         let app = MLXServerApplication.buildApplication(
             service: MLXOpenAIService(engine: ControlFixtureEngine()), host: "127.0.0.1", port: 8080)
         try await app.test(.router) { client in
@@ -41,14 +41,19 @@ struct ContainerControlHTTPTests {
                     let body = #"{"model":"fixture","input":"hi","stream":\#(streaming),"reasoning":{"effort":"\#(effort)"}}"#
                     try await client.execute(uri: "/v1/responses", method: .post,
                         headers: [.contentType: "application/json"], body: ByteBuffer(string: body)) { response in
-                            #expect(response.status == .badRequest)
-                            let text = String(buffer: response.body)
-                            let error = try JSONDecoder().decode(OpenAIErrorResponse.self, from: Data(text.utf8))
-                            #expect(error.error.type == "invalid_request_error")
-                            #expect(error.error.message.contains("reasoning.effort"))
-                            #expect(!text.contains("data:"))
+                            #expect(response.status == .ok)
                         }
                 }
+                let invalidBody = #"{"model":"fixture","input":"hi","stream":\#(streaming),"reasoning":{"effort":"invalid"}}"#
+                try await client.execute(uri: "/v1/responses", method: .post,
+                    headers: [.contentType: "application/json"], body: ByteBuffer(string: invalidBody)) { response in
+                        #expect(response.status == .badRequest)
+                        let text = String(buffer: response.body)
+                        let error = try JSONDecoder().decode(OpenAIErrorResponse.self, from: Data(text.utf8))
+                        #expect(error.error.type == "invalid_request_error")
+                        #expect(error.error.message.contains("reasoning.effort"))
+                        #expect(!text.contains("data:"))
+                    }
             }
         }
     }

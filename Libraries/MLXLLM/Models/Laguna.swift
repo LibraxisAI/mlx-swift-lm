@@ -301,6 +301,7 @@ private class LagunaModelInner: Module {
 public class LagunaModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     fileprivate let model: LagunaModelInner
     let config: LagunaConfiguration

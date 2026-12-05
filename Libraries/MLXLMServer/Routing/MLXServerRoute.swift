@@ -37,5 +37,7 @@ public struct MLXServerRoute: Codable, Sendable, Hashable {
         .init(.post, "/tokenize"),
         .init(.post, "/detokenize"),
         .init(.post, "/apply-template"),
+        .init(.post, "/v1/audio/transcriptions"),
+        .init(.post, "/audio/transcriptions"),
     ]
 }

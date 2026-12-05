@@ -490,6 +490,7 @@ private class AfMoEModelInner: Module {
 public class AfMoEModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     let slidingWindow: Int
 
     fileprivate let model: AfMoEModelInner
@@ -561,7 +562,7 @@ public class AfMoEModel: Module, LLMModel, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: slidingWindow,
-                usesSlidingWindow: usesSliding)
+                usesSlidingWindow: usesSliding, start: .deferred)
         }
     }
 }

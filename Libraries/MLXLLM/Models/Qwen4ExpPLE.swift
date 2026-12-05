@@ -373,6 +373,10 @@ final class Qwen4ExpSafeTensorMMap {
         Qwen4ExpPLEResourceMetrics.adjustMappedFiles(by: -1)
     }
 
+    func hasTensor(_ key: String) -> Bool {
+        tensors[key] != nil
+    }
+
     func tensor(_ key: String) throws -> Tensor {
         guard let tensor = tensors[key] else {
             throw Qwen4ExpPLEError.safetensors("missing tensor \(key) in \(url.lastPathComponent)")
@@ -539,6 +543,216 @@ enum Qwen4ExpPLEError: Error, CustomStringConvertible {
         case .safetensors(let message), .gather(let message):
             return "Qwen4 PLE: \(message)"
         }
+    }
+}
+
+/// Estimates Qwen4 PLE table size from checkpoint metadata and safetensors
+/// headers without mapping or reading tensor payloads.
+enum Qwen4ExpPLEMetadata: Sendable {
+    struct Probe: Sendable, Equatable {
+        let estimatedBytes: UInt64?
+        let residentLoadable: Bool
+    }
+
+    static func isShardedPLETensorKey(_ key: String) -> Bool {
+        key.contains(".ngram_embedding.shards.") || key.contains(".ngram_embedding.shard_")
+    }
+
+    static func isResidentLoadablePLETensorKey(_ key: String) -> Bool {
+        key.contains(".ngram_embedding.shards.")
+    }
+
+    static func resolveMonolithicSidecarFile(in directory: URL) throws -> String? {
+        let configURL = directory.appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let extra = root["mlx_lm_extra_tensors"] as? [String: Any],
+            let rawFile = extra["ngram_file"]
+        else { return nil }
+        guard let fileName = rawFile as? String,
+            fileName.count > ".safetensors".count,
+            fileName.rangeOfCharacter(from: .controlCharacters) == nil,
+            !fileName.contains(".."), !fileName.contains("/"), !fileName.contains("\\"),
+            fileName == URL(fileURLWithPath: fileName).lastPathComponent,
+            fileName.hasSuffix(".safetensors")
+        else {
+            throw Qwen4ExpPLEError.safetensors("ngram_file must be a bare .safetensors filename")
+        }
+        return fileName
+    }
+
+    static func probe(at directory: URL) -> Probe {
+        let root = directory.standardizedFileURL
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        let indexURL = root.appendingPathComponent("model.safetensors.index.json")
+        let hasIndex = FileManager.default.fileExists(atPath: indexURL.path)
+
+        if hasIndex {
+            guard let indexData = try? Data(contentsOf: indexURL),
+                let object = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+                let weightMap = object["weight_map"] as? [String: String]
+            else {
+                return Probe(estimatedBytes: nil, residentLoadable: false)
+            }
+            var pleByFile: [String: [String]] = [:]
+            for (key, fileName) in weightMap where isShardedPLETensorKey(key) {
+                pleByFile[fileName, default: []].append(key)
+            }
+            if !pleByFile.isEmpty {
+                var totalBytes: UInt64 = 0
+                var allResidentLoadable = true
+                for (fileName, keys) in pleByFile.sorted(by: { $0.key < $1.key }) {
+                    let shardURL = root.appendingPathComponent(fileName).standardizedFileURL
+                    guard shardURL.path.hasPrefix(rootPrefix),
+                        let header = readSafetensorsHeader(at: shardURL)
+                    else {
+                        return Probe(estimatedBytes: nil, residentLoadable: false)
+                    }
+                    for key in keys {
+                        if !isResidentLoadablePLETensorKey(key) {
+                            allResidentLoadable = false
+                        }
+                        guard let tensorBytes = tensorByteCount(in: header, key: key) else {
+                            return Probe(estimatedBytes: nil, residentLoadable: false)
+                        }
+                        let (next, overflow) = totalBytes.addingReportingOverflow(tensorBytes)
+                        guard !overflow else {
+                            return Probe(estimatedBytes: nil, residentLoadable: false)
+                        }
+                        totalBytes = next
+                    }
+                }
+                return Probe(estimatedBytes: totalBytes, residentLoadable: allResidentLoadable)
+            }
+        }
+
+        let sidecarFile: String?
+        do {
+            sidecarFile = try resolveMonolithicSidecarFile(in: root)
+        } catch {
+            return Probe(estimatedBytes: nil, residentLoadable: false)
+        }
+        if let sidecarFile {
+            let sidecarURL = root.appendingPathComponent(sidecarFile).standardizedFileURL
+            guard sidecarURL.path.hasPrefix(rootPrefix),
+                let header = readSafetensorsHeader(at: sidecarURL)
+            else {
+                return Probe(estimatedBytes: nil, residentLoadable: false)
+            }
+            var totalBytes: UInt64 = 0
+            var matchedKeys = 0
+            for key in header.keys
+            where key != "__metadata__"
+                && (key.hasPrefix("ngram.") || key.contains(".ngram_embedding."))
+            {
+                guard let tensorBytes = tensorByteCount(in: header, key: key) else {
+                    return Probe(estimatedBytes: nil, residentLoadable: false)
+                }
+                let (next, overflow) = totalBytes.addingReportingOverflow(tensorBytes)
+                guard !overflow else {
+                    return Probe(estimatedBytes: nil, residentLoadable: false)
+                }
+                totalBytes = next
+                matchedKeys += 1
+            }
+            return Probe(
+                estimatedBytes: matchedKeys > 0 ? totalBytes : nil,
+                residentLoadable: false)
+        }
+
+        if !hasIndex {
+            let candidates = topLevelSafetensorURLs(in: root)
+            var totalBytes: UInt64 = 0
+            var allResidentLoadable = true
+            var matchedKeys = 0
+            for url in candidates {
+                guard let header = readSafetensorsHeader(at: url) else {
+                    return Probe(estimatedBytes: nil, residentLoadable: false)
+                }
+                for key in header.keys where key != "__metadata__" && isShardedPLETensorKey(key) {
+                    if !isResidentLoadablePLETensorKey(key) {
+                        allResidentLoadable = false
+                    }
+                    guard let tensorBytes = tensorByteCount(in: header, key: key) else {
+                        return Probe(estimatedBytes: nil, residentLoadable: false)
+                    }
+                    let (next, overflow) = totalBytes.addingReportingOverflow(tensorBytes)
+                    guard !overflow else {
+                        return Probe(estimatedBytes: nil, residentLoadable: false)
+                    }
+                    totalBytes = next
+                    matchedKeys += 1
+                }
+            }
+            if matchedKeys > 0 {
+                return Probe(estimatedBytes: totalBytes, residentLoadable: allResidentLoadable)
+            }
+        }
+
+        return Probe(estimatedBytes: nil, residentLoadable: false)
+    }
+
+    private static func topLevelSafetensorURLs(in root: URL) -> [URL] {
+        let contents =
+            (try? FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: nil)) ?? []
+        let present =
+            contents
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for prefix in ["model", "weight"] {
+            let matches = present.filter { $0.lastPathComponent.hasPrefix(prefix) }
+            if !matches.isEmpty { return matches }
+        }
+        return present
+    }
+
+    private static func readSafetensorsHeader(at url: URL) -> [String: Any]? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let lengthData = readExact(from: handle, count: 8) else { return nil }
+        let rawHeaderSize = lengthData.withUnsafeBytes {
+            $0.loadUnaligned(as: UInt64.self).littleEndian
+        }
+        guard rawHeaderSize > 0,
+            rawHeaderSize <= UInt64(Qwen4ExpSafeTensorMMap.maxHeaderBytes),
+            let headerSize = Int(exactly: rawHeaderSize),
+            let headerData = readExact(from: handle, count: headerSize),
+            let header = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any]
+        else { return nil }
+        return header
+    }
+
+    private static func readExact(from handle: FileHandle, count: Int) -> Data? {
+        guard count >= 0 else { return nil }
+        if count == 0 { return Data() }
+        var buffer = Data()
+        buffer.reserveCapacity(count)
+        while buffer.count < count {
+            guard let chunk = try? handle.read(upToCount: count - buffer.count), !chunk.isEmpty
+            else { return nil }
+            buffer.append(chunk)
+        }
+        return buffer
+    }
+
+    private static func tensorByteCount(in header: [String: Any], key: String) -> UInt64? {
+        guard let entry = header[key] as? [String: Any],
+            let offsets = entry["data_offsets"] as? [Any],
+            offsets.count == 2,
+            let start = nonnegativeUInt64(offsets[0]),
+            let end = nonnegativeUInt64(offsets[1]),
+            end >= start
+        else { return nil }
+        return end - start
+    }
+
+    private static func nonnegativeUInt64(_ value: Any) -> UInt64? {
+        guard let number = value as? NSNumber,
+            CFGetTypeID(number) != CFBooleanGetTypeID(),
+            let integer = UInt64(number.stringValue)
+        else { return nil }
+        return integer
     }
 }
 
@@ -754,6 +968,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     private var mmapFiles: [String: Qwen4ExpSafeTensorMMap] = [:]
     private var shardKeys: [Int: (weight: String, scales: String, biases: String, file: String)] =
         [:]
+    private var monolithicSidecar: (weight: String, scales: String, biases: String, file: String)?
     private var mmapReady = false
     private let deferredByteBudget: Int
 
@@ -833,26 +1048,11 @@ final class Qwen4ExpNGramEmbedding: Module {
             return MLXArray.zeros([0, tables.headEmbedDim], dtype: .bfloat16)
         }
         let (unique, inverse) = Qwen4ExpPLEGather.uniqueInverse(ids)
-        var sourceByShard: [Int: [Int]] = [:]
-        var destByShard: [Int: [Int]] = [:]
-        sourceByShard.reserveCapacity(min(unique.count, tables.shardCount))
-        destByShard.reserveCapacity(min(unique.count, tables.shardCount))
-        for (dest, id) in unique.enumerated() {
-            let shard = tables.shardIndex(for: id)
-            sourceByShard[shard, default: []].append(id - tables.shardOffsets[shard])
-            destByShard[shard, default: []].append(dest)
-        }
-        let shardOrder = sourceByShard.keys.sorted()
-        guard let firstShard = shardOrder.first, let firstSpec = shardKeys[firstShard] else {
-            throw Qwen4ExpPLEError.gather("batched PLE gather has no shards")
-        }
-        let firstFile = try file(named: firstSpec.file)
-        let weightTensor = try firstFile.tensor(firstSpec.weight)
-        let scaleTensor = try firstFile.tensor(firstSpec.scales)
-        let packedCols = weightTensor.shape[1]
-        let scaleCols = scaleTensor.shape[1]
-        let groupSize = tables.headEmbedDim / scaleCols
-        let bits = packedCols * 32 / tables.headEmbedDim
+        let geometry = try mmapGeometry()
+        let packedCols = geometry.packedCols
+        let scaleCols = geometry.scaleCols
+        let groupSize = geometry.groupSize
+        let bits = geometry.bits
         var packed = [UInt32](repeating: 0, count: unique.count * packedCols)
         var scaleBits = [UInt16](repeating: 0, count: unique.count * scaleCols)
         var biasBits = [UInt16](repeating: 0, count: unique.count * scaleCols)
@@ -866,22 +1066,51 @@ final class Qwen4ExpNGramEmbedding: Module {
             let destRows: [Int]
         }
         var copies: [ShardCopy] = []
-        copies.reserveCapacity(shardOrder.count)
-        for shard in shardOrder {
-            guard let spec = shardKeys[shard],
-                let sourceRows = sourceByShard[shard],
-                let destRows = destByShard[shard]
-            else {
-                throw Qwen4ExpPLEError.gather("no mmap spec for shard \(shard)")
+        if let sidecar = monolithicSidecar {
+            for id in unique {
+                guard id >= 0, id < tables.paddedVocabSize else {
+                    throw Qwen4ExpPLEError.gather("PLE id \(id) outside the padded vocabulary")
+                }
             }
             copies.append(
                 ShardCopy(
-                    file: try file(named: spec.file),
-                    weight: spec.weight,
-                    scales: spec.scales,
-                    biases: spec.biases,
-                    sourceRows: sourceRows,
-                    destRows: destRows))
+                    file: try file(named: sidecar.file),
+                    weight: sidecar.weight,
+                    scales: sidecar.scales,
+                    biases: sidecar.biases,
+                    sourceRows: unique,
+                    destRows: Array(0 ..< unique.count)))
+        } else {
+            var sourceByShard: [Int: [Int]] = [:]
+            var destByShard: [Int: [Int]] = [:]
+            sourceByShard.reserveCapacity(min(unique.count, tables.shardCount))
+            destByShard.reserveCapacity(min(unique.count, tables.shardCount))
+            for (dest, id) in unique.enumerated() {
+                let shard = tables.shardIndex(for: id)
+                sourceByShard[shard, default: []].append(id - tables.shardOffsets[shard])
+                destByShard[shard, default: []].append(dest)
+            }
+            let shardOrder = sourceByShard.keys.sorted()
+            guard !shardOrder.isEmpty else {
+                throw Qwen4ExpPLEError.gather("batched PLE gather has no shards")
+            }
+            copies.reserveCapacity(shardOrder.count)
+            for shard in shardOrder {
+                guard let spec = shardKeys[shard],
+                    let sourceRows = sourceByShard[shard],
+                    let destRows = destByShard[shard]
+                else {
+                    throw Qwen4ExpPLEError.gather("no mmap spec for shard \(shard)")
+                }
+                copies.append(
+                    ShardCopy(
+                        file: try file(named: spec.file),
+                        weight: spec.weight,
+                        scales: spec.scales,
+                        biases: spec.biases,
+                        sourceRows: sourceRows,
+                        destRows: destRows))
+            }
         }
 
         let failure = NSLock()
@@ -951,6 +1180,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     private func mmapGeometry() throws -> MmapGeometry {
         if let cachedGeometry { return cachedGeometry }
         try ensureMmapCatalog()
+        if let cachedGeometry { return cachedGeometry }
         guard let spec = shardKeys[0] else {
             throw Qwen4ExpPLEError.gather("PLE shard 0 missing from the mmap catalog")
         }
@@ -1127,16 +1357,6 @@ final class Qwen4ExpNGramEmbedding: Module {
             throw Qwen4ExpPLEError.gather(
                 "PLE deferred fill got \(ids.count) ids for a \(slot.rows)-row slot")
         }
-        var sourceByShard: [Int: [Int]] = [:]
-        var destByShard: [Int: [Int]] = [:]
-        for (dest, id) in ids.enumerated() {
-            guard id >= 0, id < tables.shardOffsets[tables.shardCount] else {
-                throw Qwen4ExpPLEError.gather("PLE id \(id) outside the padded vocabulary")
-            }
-            let shard = tables.shardIndex(for: id)
-            sourceByShard[shard, default: []].append(id - tables.shardOffsets[shard])
-            destByShard[shard, default: []].append(dest)
-        }
         struct ShardCopy: @unchecked Sendable {
             let file: Qwen4ExpSafeTensorMMap
             let weight: String
@@ -1146,17 +1366,40 @@ final class Qwen4ExpNGramEmbedding: Module {
             let destRows: [Int]
         }
         var copies: [ShardCopy] = []
-        for shard in sourceByShard.keys.sorted() {
-            guard let spec = shardKeys[shard], let sourceRows = sourceByShard[shard],
-                let destRows = destByShard[shard]
-            else {
-                throw Qwen4ExpPLEError.gather("no mmap spec for shard \(shard)")
+        if let sidecar = monolithicSidecar {
+            for id in ids {
+                guard id >= 0, id < tables.paddedVocabSize else {
+                    throw Qwen4ExpPLEError.gather("PLE id \(id) outside the padded vocabulary")
+                }
             }
             copies.append(
                 ShardCopy(
-                    file: try file(named: spec.file), weight: spec.weight,
-                    scales: spec.scales, biases: spec.biases,
-                    sourceRows: sourceRows, destRows: destRows))
+                    file: try file(named: sidecar.file), weight: sidecar.weight,
+                    scales: sidecar.scales, biases: sidecar.biases,
+                    sourceRows: ids, destRows: Array(0 ..< ids.count)))
+        } else {
+            var sourceByShard: [Int: [Int]] = [:]
+            var destByShard: [Int: [Int]] = [:]
+            for (dest, id) in ids.enumerated() {
+                guard id >= 0, id < tables.shardOffsets[tables.shardCount] else {
+                    throw Qwen4ExpPLEError.gather("PLE id \(id) outside the padded vocabulary")
+                }
+                let shard = tables.shardIndex(for: id)
+                sourceByShard[shard, default: []].append(id - tables.shardOffsets[shard])
+                destByShard[shard, default: []].append(dest)
+            }
+            for shard in sourceByShard.keys.sorted() {
+                guard let spec = shardKeys[shard], let sourceRows = sourceByShard[shard],
+                    let destRows = destByShard[shard]
+                else {
+                    throw Qwen4ExpPLEError.gather("no mmap spec for shard \(shard)")
+                }
+                copies.append(
+                    ShardCopy(
+                        file: try file(named: spec.file), weight: spec.weight,
+                        scales: spec.scales, biases: spec.biases,
+                        sourceRows: sourceRows, destRows: destRows))
+            }
         }
         let failure = NSLock()
         nonisolated(unsafe) var captured: Error?
@@ -1194,6 +1437,23 @@ final class Qwen4ExpNGramEmbedding: Module {
     }
 
     private func mmapGatherSerial(_ ids: [Int]) throws -> MLXArray {
+        if let sidecar = monolithicSidecar {
+            if ids.isEmpty {
+                return MLXArray.zeros([0, tables.headEmbedDim], dtype: .bfloat16)
+            }
+            let geometry = try mmapGeometry()
+            let mapped = try file(named: sidecar.file)
+            let packed = try mapped.rowsUInt32(key: sidecar.weight, rows: ids)
+            let scaleBits = try mapped.rowsUInt16(key: sidecar.scales, rows: ids)
+            let biasBits = try mapped.rowsUInt16(key: sidecar.biases, rows: ids)
+            let weight = MLXArray(packed).reshaped(ids.count, geometry.packedCols)
+            let scales = MLXArray(scaleBits, [ids.count, geometry.scaleCols]).view(dtype: .bfloat16)
+            let biases = MLXArray(biasBits, [ids.count, geometry.scaleCols]).view(dtype: .bfloat16)
+            return dequantized(
+                weight, scales: scales, biases: biases,
+                groupSize: geometry.groupSize, bits: geometry.bits, mode: .affine
+            ).asType(.bfloat16)
+        }
         let grouped = Dictionary(grouping: ids.enumerated()) { tables.shardIndex(for: $0.element) }
         var chunks: [MLXArray] = []
         var positions: [Int32] = []
@@ -1238,10 +1498,62 @@ final class Qwen4ExpNGramEmbedding: Module {
         return result
     }
 
+    private func resolveMonolithicSidecarFile(in directory: URL) throws -> String? {
+        try Qwen4ExpPLEMetadata.resolveMonolithicSidecarFile(in: directory)
+    }
+
     private func ensureMmapCatalog() throws {
         if mmapReady { return }
         guard let directory = Qwen4ExpPLEResidency.resolvedModelDirectory else {
             throw Qwen4ExpPLEError.missingModelDirectory
+        }
+        if let sidecarFile = try resolveMonolithicSidecarFile(in: directory) {
+            let mapped = try file(named: sidecarFile)
+            let candidateBases = [
+                "ngram",
+                weightPrefix,
+                "model.language_model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding",
+            ]
+            guard let base = candidateBases.first(where: { mapped.hasTensor("\($0).weight") }) else {
+                throw Qwen4ExpPLEError.safetensors(
+                    "PLE ngram sidecar \(sidecarFile) missing ngram.weight")
+            }
+            let weightKey = "\(base).weight"
+            let scalesKey = "\(base).scales"
+            let biasesKey = "\(base).biases"
+            let weight = try mapped.tensor(weightKey)
+            let scales = try mapped.tensor(scalesKey)
+            let biases = try mapped.tensor(biasesKey)
+            let rows = tables.paddedVocabSize
+            guard weight.dtype == "U32", scales.dtype == "BF16", biases.dtype == "BF16",
+                weight.shape.count == 2, scales.shape.count == 2,
+                biases.shape == scales.shape,
+                weight.shape[0] == rows, scales.shape[0] == rows,
+                weight.shape[1] > 0, scales.shape[1] > 0,
+                tables.headEmbedDim % scales.shape[1] == 0
+            else {
+                throw Qwen4ExpPLEError.safetensors(
+                    "PLE ngram sidecar \(sidecarFile) does not match exact affine geometry")
+            }
+            let (packedBits, packedOverflow) = weight.shape[1].multipliedReportingOverflow(by: 32)
+            guard !packedOverflow, packedBits % tables.headEmbedDim == 0 else {
+                throw Qwen4ExpPLEError.safetensors(
+                    "PLE sidecar packed affine width overflows or is misaligned")
+            }
+            monolithicSidecar = (
+                weight: weightKey,
+                scales: scalesKey,
+                biases: biasesKey,
+                file: sidecarFile
+            )
+            shardKeys = [:]
+            cachedGeometry = MmapGeometry(
+                packedCols: weight.shape[1],
+                scaleCols: scales.shape[1],
+                groupSize: tables.headEmbedDim / scales.shape[1],
+                bits: packedBits / tables.headEmbedDim)
+            mmapReady = true
+            return
         }
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         let data = try Data(contentsOf: indexURL)
@@ -1353,6 +1665,7 @@ final class Qwen4ExpNGramEmbedding: Module {
     func releaseExternalResources() {
         mmapFiles.removeAll(keepingCapacity: false)
         shardKeys.removeAll(keepingCapacity: false)
+        monolithicSidecar = nil
         mmapReady = false
         cachedGeometry = nil
         Qwen4ExpPLEResourceMetrics.adjustCachedRowBufferBytes(by: -deferredCachedBytes)

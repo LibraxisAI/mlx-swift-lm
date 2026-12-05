@@ -69,7 +69,7 @@ struct OpenAIResponsesCompatibilityTests {
             "response.output_item.done", "response.completed"])
         #expect(events.compactMap { $0["sequence_number"] as? Int } == Array(events.indices))
         #expect(!frames.joined().contains("chat.completion.chunk"))
-        #expect(!frames.joined().contains("[DONE]"))
+        #expect(frames.last == ServerSentEventEncoder.done)
         let response = try finalResponse(events)
         #expect(response.output.map(\.type) == ["function_call"])
         let call = try #require(response.output.first)
@@ -79,6 +79,7 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(try await service.retrieveResponse(id: response.id) == response)
         #expect(events[2]["output_index"] as? Int == 0)
         #expect((events[2]["item"] as? [String: Any])?["call_id"] as? String == call.callID)
+        #expect(events[4]["name"] as? String == "record")
     }
 
     @Test func streamAndCollectionPreserveNativeChannelsWithoutReparsing() async throws {
@@ -280,9 +281,11 @@ struct OpenAIResponsesCompatibilityTests {
     }
 
     private func decode(_ frames: [String]) throws -> [[String: Any]] {
-        try frames.map { frame in
+        try frames.compactMap { frame in
             let line = try #require(frame.split(separator: "\n").first { $0.hasPrefix("data: ") })
-            return try #require(JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any])
+            let payload = line.dropFirst(6)
+            if payload == "[DONE]" { return nil }
+            return try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
         }
     }
 

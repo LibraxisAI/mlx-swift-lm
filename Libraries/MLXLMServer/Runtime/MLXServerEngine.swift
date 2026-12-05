@@ -66,6 +66,8 @@ public struct ServerGenerationInfo: Sendable, Equatable {
     public var stopReason: String
     /// Request-owned engine accounting; nil means the engine did not report it.
     public var cachedPromptTokens: Int?
+    /// Request-owned reasoning token accounting; nil means the engine did not report it.
+    public var reasoningTokens: Int?
 
     public init(
         promptTokens: Int,
@@ -73,7 +75,8 @@ public struct ServerGenerationInfo: Sendable, Equatable {
         promptTime: TimeInterval,
         generationTime: TimeInterval,
         stopReason: String,
-        cachedPromptTokens: Int? = nil
+        cachedPromptTokens: Int? = nil,
+        reasoningTokens: Int? = nil
     ) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
@@ -81,6 +84,7 @@ public struct ServerGenerationInfo: Sendable, Equatable {
         self.generationTime = generationTime
         self.stopReason = stopReason
         self.cachedPromptTokens = cachedPromptTokens.map { min(max(0, $0), max(0, promptTokens)) }
+        self.reasoningTokens = reasoningTokens.map { min(max(0, $0), max(0, completionTokens)) }
     }
 
     public init(_ info: GenerateCompletionInfo) {
@@ -89,7 +93,9 @@ public struct ServerGenerationInfo: Sendable, Equatable {
             completionTokens: info.generationTokenCount,
             promptTime: info.promptTime,
             generationTime: info.generateTime,
-            stopReason: info.stopReason.openAIFinishReason
+            stopReason: info.stopReason.openAIFinishReason,
+            cachedPromptTokens: info.cachedPromptTokenCount > 0 ? info.cachedPromptTokenCount : nil,
+            reasoningTokens: info.reasoningTokenCount
         )
     }
 }

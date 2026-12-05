@@ -97,6 +97,7 @@ public enum VLMTypeRegistry {
         "prism_hadamard_qwen35": { try PrismHadamardQwen35(configurationData: $0) },
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "qwen4_exp": create(Qwen4ExpVLMConfiguration.self, Qwen4Exp.init),
+        "qwen4_moe": create(Qwen4ExpVLMConfiguration.self, Qwen4Exp.init),
         "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
@@ -466,13 +467,7 @@ public final class VLMModelFactory: GenericModelFactory {
         do {
             // Load EOS token IDs from config.json, with optional override from generation_config.json
             var eosTokenIds = baseConfig.effectiveEOSTokenIds
-            let generationConfigURL = modelDirectory.appending(component: "generation_config.json")
-            let generationConfig: GenerationConfigFile? =
-                if let generationData = try? Data(contentsOf: generationConfigURL) {
-                    try? JSONDecoder.json5().decode(GenerationConfigFile.self, from: generationData)
-                } else {
-                    nil
-                }
+            let generationConfig = GenerationConfigFile.load(from: modelDirectory)
             if let genEosIds = generationConfig?.eosTokenIds?.values {
                 eosTokenIds = Set(genEosIds)  // Override per Python mlx-lm behavior
             }
@@ -558,7 +553,8 @@ public final class VLMModelFactory: GenericModelFactory {
                 prismImageProfile: prismImageProfile)
 
             let baseProcessor = try await processorRegistry.createModel(
-                configuration: baseConfig.modelType == "qwen4_exp"
+                configuration: (baseConfig.modelType == "qwen4_exp"
+                    || baseConfig.modelType == "qwen4_moe")
                     ? Qwen4ExpProcessorFiles.combined(
                         directory: modelDirectory, fallbackImage: processorConfiguration.data)
                     : processorConfiguration.data,
@@ -577,7 +573,7 @@ public final class VLMModelFactory: GenericModelFactory {
                 configuration.tokenizerDirectory == modelDirectory
                 ? nil
                 : .directory(configuration.tokenizerDirectory)
-            let modelConfig = ModelConfiguration(
+            var modelConfig = ModelConfiguration(
                 directory: modelDirectory,
                 tokenizerSource: tokenizerSource,
                 defaultPrompt: configuration.defaultPrompt,
@@ -587,6 +583,7 @@ public final class VLMModelFactory: GenericModelFactory {
                 toolCallFormat: mutableConfiguration.toolCallFormat,
                 reasoningConfig: mutableConfiguration.reasoningConfig,
                 messageGenerator: mutableConfiguration.messageGenerator)
+            modelConfig.generationSampling = generationConfig?.sampling
 
             components = (modelConfig, processor, tokenizer)
         } catch {
@@ -616,7 +613,7 @@ extension VLMModelFactory {
     ) -> String {
         switch modelType {
         case "mistral3": "Mistral3Processor"
-        case "qwen4_exp": "Qwen4ExpProcessor"
+        case "qwen4_exp", "qwen4_moe": "Qwen4ExpProcessor"
         case "prism_hadamard_qwen35":
             prismImageProfile == .checkpoint9B ? "PrismHadamardImageProcessor" : "Qwen3VLProcessor"
         default: declaredClass

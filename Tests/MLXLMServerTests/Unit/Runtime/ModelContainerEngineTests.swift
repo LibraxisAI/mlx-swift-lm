@@ -139,10 +139,11 @@ extension UnitTests {
                     == .unsupportedSamplingControl("seed"))
 
             var reasoning = request()
-            reasoning.reasoning = .init(effort: "low")
+            reasoning.reasoning = .init(effort: "bogus")
             #expect(
                 await streamError(engine, reasoning) as? MLXModelContainerEngineError
-                    == .unsupportedReasoningControl("reasoning.effort"))
+                    == .unsupportedReasoningControl(
+                        "reasoning.effort (expected none, minimal, low, medium, high, xhigh, or max)"))
         }
 
         @Test func modelThatNeedsNativeGenerationIsRejected() async {
