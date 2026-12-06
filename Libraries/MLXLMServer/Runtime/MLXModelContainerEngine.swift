@@ -322,46 +322,87 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         }
 
         let gate = executionGate
+        let tok = tokenizer
+        let parserFormat = request.reasoningParser ?? .none
         gateTransferred = true
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var reasoning = emitter
+                var fallbackReasoningParser =
+                    (emitter == nil && parserFormat != .none)
+                    ? StreamingReasoningParser(format: parserFormat)
+                    : nil
+                var accumulatedReasoning = ""
                 for await item in stream {
                     switch item {
                     case .chunk(let text):
                         if let segments = reasoning?.process(text) {
-                            for segment in segments { continuation.yield(segment.serverEvent) }
+                            for segment in segments {
+                                if case .reasoning(let r) = segment { accumulatedReasoning += r }
+                                continuation.yield(segment.serverEvent)
+                            }
                         } else {
+                            if var parser = fallbackReasoningParser {
+                                for piece in parser.parse(text) {
+                                    if let r = piece.reasoningContent { accumulatedReasoning += r }
+                                }
+                                fallbackReasoningParser = parser
+                            }
                             continuation.yield(.content(text))
                         }
                     case .toolCall(let toolCall):
                         if let segments = reasoning?.finalize(), let taggedReasoning {
-                            for segment in segments { continuation.yield(segment.serverEvent) }
+                            for segment in segments {
+                                if case .reasoning(let r) = segment { accumulatedReasoning += r }
+                                continuation.yield(segment.serverEvent)
+                            }
                             reasoning = .init(config: taggedReasoning, primedInside: false)
+                        } else if var parser = fallbackReasoningParser {
+                            for piece in parser.finish() {
+                                if let r = piece.reasoningContent { accumulatedReasoning += r }
+                            }
+                            fallbackReasoningParser = StreamingReasoningParser(format: parserFormat)
                         }
                         continuation.yield(.toolCall(toolCall))
                     case .info(let info):
                         if let segments = reasoning?.finalize() {
-                            for segment in segments { continuation.yield(segment.serverEvent) }
+                            for segment in segments {
+                                if case .reasoning(let r) = segment { accumulatedReasoning += r }
+                                continuation.yield(segment.serverEvent)
+                            }
+                        } else if var parser = fallbackReasoningParser {
+                            for piece in parser.finish() {
+                                if let r = piece.reasoningContent { accumulatedReasoning += r }
+                            }
+                            fallbackReasoningParser = parser
                         }
-                        if cachedPromptTokenCount > 0 || prefixPrefillTime > 0 {
-                            continuation.yield(
-                                .info(
-                                    ServerGenerationInfo(
-                                        promptTokens: totalPromptTokens,
-                                        completionTokens: info.generationTokenCount,
-                                        promptTime: prefixPrefillTime + info.promptTime,
-                                        generationTime: info.generateTime,
-                                        stopReason: info.stopReason.openAIFinishReason,
-                                        cachedPromptTokens: cachedPromptTokenCount > 0
-                                            ? cachedPromptTokenCount : nil,
-                                        reasoningTokens: info.reasoningTokenCount
-                                    )
+                        let resolvedReasoningTokens: Int? =
+                            info.reasoningTokenCount
+                            ?? (accumulatedReasoning.isEmpty
+                                ? nil
+                                : min(
+                                    info.generationTokenCount,
+                                    tok.encode(
+                                        text: accumulatedReasoning,
+                                        addSpecialTokens: false
+                                    ).count
+                                ))
+                        continuation.yield(
+                            .info(
+                                ServerGenerationInfo(
+                                    promptTokens: (cachedPromptTokenCount > 0
+                                        || prefixPrefillTime > 0)
+                                        ? totalPromptTokens : info.promptTokenCount,
+                                    completionTokens: info.generationTokenCount,
+                                    promptTime: prefixPrefillTime + info.promptTime,
+                                    generationTime: info.generateTime,
+                                    stopReason: info.stopReason.openAIFinishReason,
+                                    cachedPromptTokens: cachedPromptTokenCount > 0
+                                        ? cachedPromptTokenCount : nil,
+                                    reasoningTokens: resolvedReasoningTokens
                                 )
                             )
-                        } else {
-                            continuation.yield(.info(.init(info)))
-                        }
+                        )
                     case .rejectedToolCall:
                         // The default frame state machine returns failed calls as
                         // `.chunk` text. A rejection comes only from a request that
