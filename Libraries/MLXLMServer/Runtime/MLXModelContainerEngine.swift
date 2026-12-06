@@ -734,11 +734,25 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     static func taggedReasoningConfig(
         for parser: ReasoningParserFormat?, configuration: ModelConfiguration
     ) -> ReasoningConfig? {
-        guard parser == .qwen3 || parser == .deepseekR1,
-            let config = configuration.reasoningConfig,
-            config.startDelimiter == "<think>", config.endDelimiter == "</think>"
-        else { return nil }
-        return config
+        guard parser == .qwen3 || parser == .deepseekR1 else { return nil }
+        if let config = configuration.reasoningConfig {
+            guard config.startDelimiter == "<think>", config.endDelimiter == "</think>" else {
+                return nil
+            }
+            return config
+        }
+        // Local-path checkpoints (e.g. Qwen4Exp) keep `configuration.reasoningConfig == nil`
+        // so CBv2 does not inject a hard reasoning budget transition, while still needing
+        // prompt-tail `<think>` priming so reasoning deltas stream immediately without
+        // buffering inside `StreamingThinkReasoningParser` `.undecided`.
+        return parser == .qwen3
+            ? QwenReasoningProtocol.tagged
+            : ReasoningConfig(
+                startDelimiter: "<think>",
+                endDelimiter: "</think>",
+                promptStrategy: .alwaysOn,
+                isSpecialToken: true
+            )
     }
 
     static func reasoningEmitter(

@@ -138,6 +138,47 @@ struct ServerAntiWedgeAndPrefixCacheTests {
         )
     }
 
+    @Test("local-path qwen3/deepseek_r1 checkpoints prime <think> from prompt tail without buffering until </think>")
+    func localCheckpointQwen3PrimesReasoningImmediately() throws {
+        let localConfig = ModelConfiguration(directory: URL(fileURLWithPath: "/tmp/qwen4-local"))
+        #expect(localConfig.reasoningConfig == nil)
+
+        let qwenConfig = try #require(
+            MLXModelContainerEngine.taggedReasoningConfig(
+                for: .qwen3, configuration: localConfig)
+        )
+        #expect(qwenConfig == QwenReasoningProtocol.tagged)
+        #expect(
+            MLXModelContainerEngine.taggedReasoningConfig(
+                for: .deepseekR1, configuration: localConfig)?.startDelimiter == "<think>"
+        )
+        #expect(
+            MLXModelContainerEngine.taggedReasoningConfig(
+                for: .gemma4, configuration: localConfig) == nil
+        )
+
+        // Thinking ON: Qwen4 template appends `<think>\n` at prompt tail -> first chunk streams immediately as reasoning
+        let primedOn = ReasoningEventEmitter.promptEndsInsideReasoning(
+            renderedPromptTail: "<|im_start|>assistant\n<think>\n", config: qwenConfig)
+        #expect(primedOn == true)
+        var emitterOn = ReasoningEventEmitter(config: qwenConfig, primedInside: primedOn)
+        #expect(
+            emitterOn.process("Now I've got a good grasp")
+                == [.reasoning("Now I've got a good grasp")]
+        )
+        #expect(
+            emitterOn.process(" of the plan.</think>\n\nDone.")
+                == [.reasoning(" of the plan."), .response("Done.")]
+        )
+
+        // Thinking OFF: Qwen4 template appends `<think>\n\n</think>\n\n` -> first chunk streams immediately as response
+        let primedOff = ReasoningEventEmitter.promptEndsInsideReasoning(
+            renderedPromptTail: "<|im_start|>assistant\n<think>\n\n</think>\n\n", config: qwenConfig)
+        #expect(primedOff == false)
+        var emitterOff = ReasoningEventEmitter(config: qwenConfig, primedInside: primedOff)
+        #expect(emitterOff.process("Direct answer.") == [.response("Direct answer.")])
+    }
+
     @Test("prefixCachePartition preserves 28 GiB resident floor under 16 GiB additive override")
     func additivePrefixCachePartition() throws {
         let giB = 1 << 30
