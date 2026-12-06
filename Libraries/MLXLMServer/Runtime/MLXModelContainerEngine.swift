@@ -638,11 +638,18 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     static func chatTemplateContext(
         for request: OpenAIChatCompletionRequest
     ) throws -> [String: any Sendable]? {
-        let effort = try reasoningEffort(for: request)
-        if request.responseFormat?.requiresJSONOutput == true {
-            return ["enable_thinking": false, "reasoning_effort": "none"]
-        }
+        let effort = try effectiveReasoningEffort(for: request)
         return effort.map { ["enable_thinking": $0 != "none", "reasoning_effort": $0] }
+    }
+
+    static func effectiveReasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {
+        let effort = try reasoningEffort(for: request)
+        if request.responseFormat?.requiresJSONOutput == true
+            || request.chatTemplateKwargs?.enableThinking == false
+        {
+            return "none"
+        }
+        return effort
     }
 
     static func reasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {

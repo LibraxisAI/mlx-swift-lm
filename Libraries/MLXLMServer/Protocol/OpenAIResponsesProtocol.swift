@@ -127,6 +127,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
     public var toolChoice: OpenAIToolChoice?
     public var parallelToolCalls: Bool?
     public var reasoning: OpenAIResponseReasoningOptions?
+    public var chatTemplateKwargs: OpenAIChatTemplateKwargs?
     public var text: OpenAIResponseTextOptions?
     public var stream: Bool?
     public var store: Bool?
@@ -146,6 +147,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         case toolChoice = "tool_choice"
         case parallelToolCalls = "parallel_tool_calls"
         case reasoning
+        case chatTemplateKwargs = "chat_template_kwargs"
         case text
         case stream
         case store
@@ -166,6 +168,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         toolChoice: OpenAIToolChoice? = nil,
         parallelToolCalls: Bool? = nil,
         reasoning: OpenAIResponseReasoningOptions? = nil,
+        chatTemplateKwargs: OpenAIChatTemplateKwargs? = nil,
         text: OpenAIResponseTextOptions? = nil,
         stream: Bool? = nil,
         store: Bool? = nil,
@@ -184,6 +187,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         self.toolChoice = toolChoice
         self.parallelToolCalls = parallelToolCalls
         self.reasoning = reasoning
+        self.chatTemplateKwargs = chatTemplateKwargs
         self.text = text
         self.stream = stream
         self.store = store
@@ -205,6 +209,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
             parallelToolCalls: parallelToolCalls,
             reasoningParser: reasoning?.parser,
             reasoning: reasoning.flatMap(\.effort).map { .init(effort: $0) },
+            chatTemplateKwargs: chatTemplateKwargs,
             responseFormat: text?.asResponseFormat(),
             stream: stream,
             temperature: temperature,
