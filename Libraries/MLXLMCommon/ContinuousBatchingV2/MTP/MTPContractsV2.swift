@@ -643,10 +643,8 @@ public struct CBv2MTPConfig: Sendable {
     /// Opt-in grammar-aware target-prefix verification. Unset/off preserves
     /// target-only constrained rows. Enabled by `DARKBLOOM_CBV2_MTP_GRAMMAR=1`.
     public var constrainedSpeculation: Bool
-    public static var envConstrainedSpeculation: Bool {
-        let value = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GRAMMAR"]
-        return value.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
-    }
+    public static let envConstrainedSpeculation = ["1", "true", "yes", "on"].contains(
+        ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GRAMMAR"]?.lowercased() ?? "")
 
     /// Draft only through opted-in grammar spans. Off preserves request-wide exclusion.
     public var freeSpanSpeculation: Bool
