@@ -95,9 +95,69 @@ private func lightningMTPLayerConfiguration(
 
 // MARK: - MTPModule
 
+private final class Qwen4ExpMTPInputFusionTrace: CompiledTraceInvalidating {
+    private struct Entry {
+        let generation: UInt64
+        let modules: [Module]
+        let trace: CompiledTrace<Qwen4ExpMTPModule>
+    }
+
+    private let lock = NSLock()
+    private var entry: Entry?
+
+    func invalidate() {
+        let retired = lock.withLock {
+            let retired = entry
+            entry = nil
+            return retired
+        }
+        withExtendedLifetime(retired) {}
+    }
+
+    func retire(before generation: UInt64) {
+        let retired: Entry? = lock.withLock {
+            guard let entry, entry.generation < generation else { return nil }
+            self.entry = nil
+            return entry
+        }
+        withExtendedLifetime(retired) {}
+    }
+
+    func call(
+        owner: Qwen4ExpMTPModule, embeddings: MLXArray, hidden: MLXArray, generation: UInt64
+    ) -> MLXArray? {
+        let modules = owner.inputFusionModules()
+        let (trace, retired): (CompiledTrace<Qwen4ExpMTPModule>?, Entry?) = lock.withLock {
+            if let entry, entry.generation > generation { return (nil, nil) }
+            if let entry, entry.generation == generation,
+                zip(entry.modules, modules).allSatisfy({ $0 === $1 })
+            {
+                return (entry.trace, nil)
+            }
+            let retired = entry
+            entry = nil
+            let parameters = modules.flatMap { $0.innerState() }
+            guard Set(parameters.map(ObjectIdentifier.init)).count == parameters.count else {
+                return (nil, retired)
+            }
+            let trace = CompiledTrace<Qwen4ExpMTPModule>(
+                state: { $0.inputFusionModules() }
+            ) { owner, inputs in
+                [owner.projectInputs(embeddings: inputs[0], hidden: inputs[1])]
+            }
+            entry = Entry(generation: generation, modules: modules, trace: trace)
+            return (trace, retired)
+        }
+        // Keep trace destruction and invocation outside the holder lock.
+        withExtendedLifetime(retired) {}
+        return trace?(owner, [embeddings, hidden]).first
+    }
+}
+
 /// Fusion `Qwen4ExpMTPModule`: project embed and each residual stream,
 /// add them, run one QSA decoder layer, mix for logits, keep residual.
 final class Qwen4ExpMTPModule: Module {
+    private let inputFusionTrace = Qwen4ExpMTPInputFusionTrace()
     let hiddenSize: Int
     let hcCount: Int
 
@@ -139,7 +199,38 @@ final class Qwen4ExpMTPModule: Module {
         precondition(
             hidden.ndim == 3 && hidden.dim(-1) == expectedWidth,
             "Qwen4 Lightning MTP expects hidden shape [batch, tokens, hc_count * hidden_size]")
-        let projectedEmbedding = fcEmbedding(preFcNormEmbedding(tokenEmbeddings))
+        let environment = Qwen4ExpEnvironment.current
+        inputFusionTrace.retire(before: environment.generation)
+        if environment.flags.compiledFeedforward, environment.flags.fineProfile == nil,
+            !CBv2ForwardShapeObservation.isActive, MLXHardwareInfo.isCompiledDecodeSupported,
+            Device.defaultDevice().deviceType == .gpu, !training, hidden.dtype == .bfloat16,
+            hidden.dim(0) == 1, (1 ... 6).contains(hidden.dim(1)),
+            tokenEmbeddings.dtype == .bfloat16,
+            tokenEmbeddings.shape == [1, hidden.dim(1), hiddenSize]
+        {
+            if !preFcNormEmbedding.training, !preFcNormHidden.training,
+                qwen4SupportsCompiledLinear(fcEmbedding), qwen4SupportsCompiledLinear(fcHidden)
+            {
+                if let output = inputFusionTrace.call(
+                    owner: self, embeddings: tokenEmbeddings, hidden: hidden,
+                    generation: environment.generation),
+                    Qwen4ExpEnvironment.generation == environment.generation
+                {
+                    return output
+                }
+            } else {
+                inputFusionTrace.invalidate()
+            }
+        }
+        return projectInputs(embeddings: tokenEmbeddings, hidden: hidden)
+    }
+
+    fileprivate func inputFusionModules() -> [Module] {
+        [preFcNormEmbedding, preFcNormHidden, fcEmbedding, fcHidden]
+    }
+
+    fileprivate func projectInputs(embeddings: MLXArray, hidden: MLXArray) -> MLXArray {
+        let projectedEmbedding = fcEmbedding(preFcNormEmbedding(embeddings))
         let streams = preFcNormHidden(hidden).reshaped(
             hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
         let projectedHidden = fcHidden(streams)
@@ -371,6 +462,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
+        assistant.mtp.train(false)
         eval(assistant.mtp)
         return assistant
     }

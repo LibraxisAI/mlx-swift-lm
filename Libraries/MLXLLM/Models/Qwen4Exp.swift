@@ -1554,7 +1554,7 @@ final class Qwen4ExpTextModelInner: Module {
                 recurrentState: recurrentState,
                 positionIds: positionIds,
                 captureRecurrentWindow: captureRecurrentWindow)
-            layerSubmission?.submit(hiddenStates)
+            layerSubmission?.submit(hiddenStates, layerIndex: modelLayerIndex)
         }
         return hiddenStates
     }
