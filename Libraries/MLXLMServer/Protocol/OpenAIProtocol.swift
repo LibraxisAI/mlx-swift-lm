@@ -787,11 +787,14 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         generationParameters(defaults: nil)
     }
 
-    func generationParameters(defaults: GenerationConfigFile.SamplingDefaults?)
-        -> GenerateParameters
-    {
+    func generationParameters(
+        defaults: GenerationConfigFile.SamplingDefaults?,
+        modelLimits: MLXModelCardLimits? = nil,
+        promptTokenCount: Int = 0
+    ) -> GenerateParameters {
         GenerateParameters(
-            maxTokens: MLXLMServer.resolvedOutputTokenLimit(maxTokens),
+            maxTokens: MLXLMServer.resolvedOutputTokenLimit(
+                maxTokens, modelLimits: modelLimits, promptTokenCount: promptTokenCount),
             temperature: temperature ?? defaults?.temperature ?? 0.6,
             topP: topP ?? defaults?.topP ?? 1.0,
             topK: topK ?? defaults?.topK ?? 0,

@@ -97,7 +97,7 @@ struct ServerAntiWedgeAndPrefixCacheTests {
         }
     }
 
-    @Test("omitted max_tokens resolves to finite cap and chat_template_kwargs.enable_thinking=false suppresses reasoning")
+    @Test("omitted max_tokens derives ceiling from model card without arbitrary static cap and chat_template_kwargs.enable_thinking=false suppresses reasoning")
     func omittedMaxTokensAndChatTemplateKwargs() throws {
         let raw = #"""
             {
@@ -108,8 +108,13 @@ struct ServerAntiWedgeAndPrefixCacheTests {
             }
             """#
         let req = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: Data(raw.utf8))
-        #expect(req.generationParameters.maxTokens != nil)
-        #expect((req.generationParameters.maxTokens ?? 0) > 0)
+        #expect(MLXLMServer.resolvedOutputTokenLimit(req.maxTokens, environment: [:]) == nil)
+        let cardBound = req.generationParameters(
+            defaults: nil,
+            modelLimits: MLXModelCardLimits(contextWindow: 1_048_576),
+            promptTokenCount: 16
+        )
+        #expect(cardBound.maxTokens == 1_048_560)
         #expect(req.chatTemplateKwargs?.enableThinking == false)
         #expect(try MLXModelContainerEngine.effectiveReasoningEffort(for: req) == "none")
 

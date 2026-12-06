@@ -1399,7 +1399,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     }
 
     /// Checks the single-request KV ceiling without reserving any capacity.
-    package func requireRequestCanEverFit(promptTokenCount: Int, maxTokens: Int) throws {
+    package func requireRequestCanEverFit(
+        promptTokenCount: Int, maxTokens: Int, concurrentRequests: Int = 1
+    ) throws {
         let pool = (backend as? PagedKVBackend)?.pool
         let completion =
             pool?.segmentGrant != nil ? max(maxTokens, 1) : max(maxTokens, 0)
@@ -1418,13 +1420,14 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             admission.canEverFit(
                 promptTokens: promptTokenCount,
                 maxTokens: completion,
-                additionalBackendBytes: overhead)
+                additionalBackendBytes: overhead,
+                concurrentRequests: concurrentRequests)
         else {
             let allocated = overflow ? Int.max : admission.allocatedBytes(forTokens: tokens)
             let (needed, sumOverflow) = allocated.addingReportingOverflow(overhead)
             throw CBv2KVError.capacityExhausted(
                 needed: sumOverflow ? Int.max : needed,
-                available: admission.admissibleBytesCapacity)
+                available: admission.admissibleBytesCapacity / max(1, concurrentRequests))
         }
     }
 

@@ -9,12 +9,12 @@ import MLXVLM
 /// ContinuousBatchingV2 serving for text and hybrid models with native cache geometry.
 public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     private static let defaultKVCacheBytes = 4 << 30
-    private static let minimumDefaultOutputTokens = 256
 
     private let fallback: MLXModelContainerEngine
     private let engine: EngineV2?
     private let prefixCacheEnabled: Bool
     private let supportsCausalVision: Bool
+    private let outputLimitEnvironment: [String: String]
     private let requestIDs = RequestIDs()
     public let engineCapabilities: ServerEngineCapabilities?
 
@@ -34,6 +34,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     ) async throws {
         self.fallback = fallback
         self.prefixCacheEnabled = enablePrefixCache
+        self.outputLimitEnvironment = environment.filter {
+            $0.key == "MLX_SERVER_DEFAULT_MAX_OUTPUT_TOKENS"
+        }
         if let maxConcurrency, maxConcurrency <= 0 {
             throw MLXServerCLIError.invalidPositiveInteger(
                 "--max-concurrency", String(maxConcurrency))
@@ -401,24 +404,42 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let userInput = try fallback.prepareUserInput(for: request)
         let effort = try MLXModelContainerEngine.effectiveReasoningEffort(for: request)
         let guided = fallback.guided
-        let defaultOutputLimit = MLXLMServer.resolvedOutputTokenLimit(nil)
+        let modelLimits = fallback.modelLimits
+        let environment = outputLimitEnvironment
+        // A hybrid request reserves its output KV budget up front.
+        let slots = engineCapabilities?.prefixCacheMode == "hybrid"
+            ? engineCapabilities?.maxConcurrency ?? 1 : 1
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)
+            try MLXLMServer.validateContext(
+                modelLimits, promptTokens: promptTokens.count, requestedOutput: request.maxTokens)
+            let defaultOutputLimit = MLXLMServer.resolvedOutputTokenLimit(
+                nil, modelLimits: modelLimits, promptTokenCount: promptTokens.count,
+                environment: environment)
+            let fits: (Int, Int) -> Bool = { limit, concurrentRequests in
+                (try? engine.requireRequestCanEverFit(
+                    promptTokenCount: promptTokens.count, maxTokens: limit,
+                    concurrentRequests: concurrentRequests)) != nil
+            }
+            // Let a long prompt use the full pool when it cannot fit one slot.
+            let capacitySlots = request.maxTokens == nil && slots > 1 && fits(1, slots)
+                ? slots : 1
             let sampling = Self.sampling(
                 for: request, defaults: context.configuration.generationSampling)
             guard
                 let maxTokens = Self.fittingOutputTokenLimit(
                     request.maxTokens, defaultLimit: defaultOutputLimit,
-                    fits: { limit in
-                        (try? engine.requireRequestCanEverFit(
-                            promptTokenCount: promptTokens.count, maxTokens: limit)) != nil
-                    })
+                    fits: { fits($0, capacitySlots) })
             else {
                 throw MLXCBv2ServerEngineError.contextLengthExceeded(
-                    promptTokens: promptTokens.count,
-                    maxTokens: min(defaultOutputLimit, Self.minimumDefaultOutputTokens),
+                    promptTokens: promptTokens.count, maxTokens: 1,
                     capacityBytes: engine.admissibleKVBytesCapacity)
+            }
+            if request.maxTokens == nil {
+                MLXLMServer.logDefaultOutputLimit(
+                    engine: "cbv2", promptTokens: promptTokens.count,
+                    contextWindow: modelLimits.contextWindow, maxTokens: maxTokens)
             }
             let multimodal = try Self.prepareCausalMultimodalInput(
                 for: input, promptTokens: promptTokens, model: context.model, hasMedia: hasMedia)
@@ -667,18 +688,18 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     }
 
     static func fittingOutputTokenLimit(
-        _ requested: Int?, defaultLimit: Int = MLXLMServer.resolvedOutputTokenLimit(nil),
+        _ requested: Int?, defaultLimit: Int?,
         fits: (Int) -> Bool
     ) -> Int? {
         if let requested { return requested }
-        if fits(defaultLimit) { return defaultLimit }
-        guard defaultLimit > minimumDefaultOutputTokens, fits(minimumDefaultOutputTokens) else {
-            return nil
-        }
+        let ceiling = defaultLimit ?? Int.max
+        guard ceiling > 0 else { return nil }
+        if fits(ceiling) { return ceiling }
+        guard ceiling > 1, fits(1) else { return nil }
 
         // Admission charges are nondecreasing as the output budget grows.
-        var lower = minimumDefaultOutputTokens
-        var upper = defaultLimit
+        var lower = 1
+        var upper = ceiling
         while upper - lower > 1 {
             let candidate = lower + (upper - lower) / 2
             if fits(candidate) {

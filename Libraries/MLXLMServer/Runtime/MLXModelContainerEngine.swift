@@ -148,6 +148,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     private let modelType: String?
     let supportsVision: Bool
     let modelDirectory: URL?
+    public let modelLimits: MLXModelCardLimits
     let guided = MLXServerGuidedGeneration()
     private let promptCache: ContainerPromptCacheStore?
     private let executionGate = AsyncSerialGate()
@@ -159,6 +160,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         defaultToolCallParser: String? = nil,
         supportsVision: Bool = false,
         modelDirectory: URL? = nil,
+        modelLimits: MLXModelCardLimits? = nil,
         enablePrefixCache: Bool = false,
         promptCacheMaxBytes: Int = defaultPromptCacheMaxBytes,
         promptCacheMaxSize: Int = defaultPromptCacheMaxSize,
@@ -169,6 +171,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         self.modelType = modelType
         self.supportsVision = supportsVision
         self.modelDirectory = modelDirectory
+        self.modelLimits = modelLimits ?? MLXModelCardLimits.load(from: modelDirectory)
         self.promptCache =
             enablePrefixCache
             ? ContainerPromptCacheStore(
@@ -179,7 +182,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     }
 
     public func availableModels() async throws -> [MLXServerModel] {
-        [.init(id: modelID)]
+        [.init(id: modelID, contextLength: modelLimits.contextWindow)]
     }
 
     /// Drops all cached KV prefix snapshots to relieve unified-memory pressure.
@@ -205,8 +208,21 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         if request.messages.contains(where: { $0.content.hasMedia }), input.image == nil {
             throw MLXModelContainerEngineError.mediaUnsupported
         }
+        let promptTokens = input.text.tokens.asArray(Int.self)
+        let totalPromptTokens = promptTokens.count
+        try MLXLMServer.validateContext(
+            modelLimits, promptTokens: totalPromptTokens, requestedOutput: request.maxTokens)
         let configuration = await model.configuration
-        let parameters = request.generationParameters(defaults: configuration.generationSampling)
+        let parameters = request.generationParameters(
+            defaults: configuration.generationSampling,
+            modelLimits: modelLimits,
+            promptTokenCount: totalPromptTokens
+        )
+        if request.maxTokens == nil {
+            MLXLMServer.logDefaultOutputLimit(
+                engine: "container", promptTokens: totalPromptTokens,
+                contextWindow: modelLimits.contextWindow, maxTokens: parameters.maxTokens)
+        }
         let tokenizer = await model.tokenizer
         let guidedConstraint = try await guided.constraint(
             for: request.responseFormat, tokenizer: tokenizer, configuration: configuration)
@@ -259,8 +275,6 @@ public struct MLXModelContainerEngine: MLXServerEngine {
             }
         }
 
-        let promptTokens = input.text.tokens.asArray(Int.self)
-        let totalPromptTokens = promptTokens.count
         let taggedReasoning = Self.taggedReasoningConfig(
             for: request.reasoningParser, configuration: configuration)
         let emitter = taggedReasoning.map {
