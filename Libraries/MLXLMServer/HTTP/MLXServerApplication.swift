@@ -21,6 +21,8 @@ public struct ServerEngineCapabilities: Codable, Sendable, Equatable {
     public var mtpMaxDraft: Int
     public var prefixCacheMode: String
     public var qwen4BatchedQSA: Bool
+    public var prefixCacheBytes: Int
+    public var mtpConstrainedSpeculation: Bool
 
     private enum CodingKeys: String, CodingKey {
         case maxConcurrency = "max_concurrency"
@@ -28,6 +30,8 @@ public struct ServerEngineCapabilities: Codable, Sendable, Equatable {
         case mtpMaxDraft = "mtp_max_draft"
         case prefixCacheMode = "prefix_cache_mode"
         case qwen4BatchedQSA = "qwen4_batched_qsa"
+        case prefixCacheBytes = "prefix_cache_bytes"
+        case mtpConstrainedSpeculation = "mtp_constrained_speculation"
     }
 
     public init(
@@ -35,13 +39,30 @@ public struct ServerEngineCapabilities: Codable, Sendable, Equatable {
         mtpMode: String,
         mtpMaxDraft: Int,
         prefixCacheMode: String,
-        qwen4BatchedQSA: Bool
+        qwen4BatchedQSA: Bool,
+        prefixCacheBytes: Int = 0,
+        mtpConstrainedSpeculation: Bool = false
     ) {
         self.maxConcurrency = maxConcurrency
         self.mtpMode = mtpMode
         self.mtpMaxDraft = mtpMaxDraft
         self.prefixCacheMode = prefixCacheMode
         self.qwen4BatchedQSA = qwen4BatchedQSA
+        self.prefixCacheBytes = prefixCacheBytes
+        self.mtpConstrainedSpeculation = mtpConstrainedSpeculation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            maxConcurrency: values.decode(Int.self, forKey: .maxConcurrency),
+            mtpMode: values.decode(String.self, forKey: .mtpMode),
+            mtpMaxDraft: values.decode(Int.self, forKey: .mtpMaxDraft),
+            prefixCacheMode: values.decode(String.self, forKey: .prefixCacheMode),
+            qwen4BatchedQSA: values.decode(Bool.self, forKey: .qwen4BatchedQSA),
+            prefixCacheBytes: values.decodeIfPresent(Int.self, forKey: .prefixCacheBytes) ?? 0,
+            mtpConstrainedSpeculation: values.decodeIfPresent(
+                Bool.self, forKey: .mtpConstrainedSpeculation) ?? false)
     }
 }
 

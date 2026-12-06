@@ -53,8 +53,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 option: "MLX_SERVER_QWEN4_BATCHED_QSA")
         }
         let totalCapacity = try Self.kvCapacity(kvCacheMB)
-        let cacheCapacity = enablePrefixCache ? totalCapacity / 8 : 0
-        let residentCapacity = totalCapacity - cacheCapacity
+        let (residentCapacity, cacheCapacity, cacheSource) = try Self.prefixCachePartition(
+            totalCapacity: totalCapacity, enabled: enablePrefixCache, environment: environment)
         let modelDir = fallback.modelDirectory
         let modelID = fallback.modelID
         let (engine, supportsCausalVision, serverCapabilities) = try await fallback.model.perform {
@@ -228,9 +228,13 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 mtpMode: effectiveMTPMode,
                 mtpMaxDraft: effectiveMTPMaxDraft,
                 prefixCacheMode: prefixCacheMode,
-                qwen4BatchedQSA: qwen4BatchedQSAActive)
+                qwen4BatchedQSA: qwen4BatchedQSAActive,
+                prefixCacheBytes: cacheCapacity,
+                mtpConstrainedSpeculation: effectiveMTP?.constrainedSpeculation == true)
             let status =
-                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(prefixCacheMode), mtp=\(effectiveMTP != nil), mtpMaxDraft=\(effectiveMTPMaxDraft), mtpMode=\(effectiveMTPMode), qwen4BatchedQSA=\(qwen4BatchedQSAActive), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20))).\n"
+                "mlx-server: CBv2 active (paged=\(isPaged), prefixCache=\(prefixCacheMode), mtp=\(effectiveMTP != nil), mtpMaxDraft=\(effectiveMTPMaxDraft), mtpMode=\(effectiveMTPMode), qwen4BatchedQSA=\(qwen4BatchedQSAActive), vision=\(causalVisionCapable), maxConcurrency=\(effectiveConcurrency), kvMB=\(totalCapacity / (1 << 20)))"
+                + " prefixCacheMB=\(cacheCapacity / (1 << 20)) prefixCacheSource=\(cacheSource)"
+                + " mtpGrammar=\(serverCapabilities.mtpConstrainedSpeculation ? 1 : 0)\n"
             FileHandle.standardError.write(Data(status.utf8))
             return (built, causalVisionCapable, serverCapabilities)
         }
@@ -240,6 +244,26 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         if let metrics, engine != nil {
             await attachTelemetry(to: metrics)
         }
+    }
+
+    static func prefixCachePartition(
+        totalCapacity: Int, enabled: Bool, environment: [String: String]
+    ) throws -> (residentBytes: Int, prefixCacheBytes: Int, source: String) {
+        guard enabled else { return (totalCapacity, 0, "off") }
+        let defaultCacheBytes = totalCapacity / 8
+        let residentBytes = totalCapacity - defaultCacheBytes
+        guard let raw = environment["MLX_SERVER_PREFIX_CACHE_MB"], !raw.isEmpty else {
+            return (residentBytes, defaultCacheBytes, "default")
+        }
+        guard let mb = Int(raw), mb > 0 else {
+            throw MLXCBv2ServerEngineError.invalidPrefixCacheMB
+        }
+        let (bytes, overflow) = mb.multipliedReportingOverflow(by: 1 << 20)
+        // Whole MiB are even, so halving bytes checks the 2x cap without overflowing.
+        guard !overflow, bytes / 2 <= totalCapacity else {
+            throw MLXCBv2ServerEngineError.invalidPrefixCacheMB
+        }
+        return (residentBytes, bytes, "env")
     }
 
     public func runtimeTelemetrySnapshot() -> CBv2RuntimeTelemetrySnapshot? {
@@ -1066,6 +1090,7 @@ private extension MLXCBv2ServerEngine {
 enum MLXCBv2ServerEngineError: LocalizedError {
     case contextLengthExceeded(promptTokens: Int, maxTokens: Int, capacityBytes: Int)
     case invalidKVCacheMB(Int)
+    case invalidPrefixCacheMB
     case missingEOSToken
     case missingTerminalEvent
     case engine(String)
@@ -1085,6 +1110,8 @@ enum MLXCBv2ServerEngineError: LocalizedError {
             "The prompt uses \(promptTokens) tokens with an output budget of \(maxTokens) tokens. "
                 + "Together they exceed the KV admission capacity of \(Self.capacityInMiB(capacityBytes))."
         case .invalidKVCacheMB(let value): "kvCacheMB must be a positive number of MiB, got \(value)."
+        case .invalidPrefixCacheMB:
+            "MLX_SERVER_PREFIX_CACHE_MB must be a positive number of MiB no greater than twice the KV capacity."
         case .missingEOSToken: "The loaded model does not define an EOS token."
         case .missingTerminalEvent: "The batching stream ended without a terminal event."
         case .engine(let message): message

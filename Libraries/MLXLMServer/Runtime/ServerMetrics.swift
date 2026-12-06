@@ -246,6 +246,11 @@ public actor ServerMetrics {
             lines.append("# TYPE mlx_server_engine_qwen4_batched_qsa gauge")
             lines.append(
                 "mlx_server_engine_qwen4_batched_qsa \(capabilities.qwen4BatchedQSA ? 1 : 0)")
+            appendOptional(
+                "mlx_server_engine_prefix_cache_bytes", type: "gauge", capabilities.prefixCacheBytes)
+            appendOptional(
+                "mlx_server_engine_mtp_constrained_speculation", type: "gauge",
+                capabilities.mtpConstrainedSpeculation ? 1 : 0)
             lines.append("# TYPE mlx_server_engine_info gauge")
             let mtpMode = Self.prometheusEscapedLabel(capabilities.mtpMode)
             let prefixCacheMode = Self.prometheusEscapedLabel(capabilities.prefixCacheMode)
