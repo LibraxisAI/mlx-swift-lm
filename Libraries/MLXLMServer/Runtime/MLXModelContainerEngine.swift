@@ -629,29 +629,33 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         }
     }
 
-    static func validateReasoningControls(_ request: OpenAIChatCompletionRequest) throws {
-        _ = try reasoningEffort(for: request)
-    }
-
-    /// Chat-template variables derived from the reasoning controls.
-    ///
-    /// Structured output (`json_object` / `json_schema`) is enforced by a grammar from
-    /// the first generated token, so a thinking channel opened by the template would
-    /// collide with it. Observed on Gemma-4-26B: with thinking enabled, a strict
-    /// `json_schema` request looped inside the first string until the token ceiling
-    /// (0/2 valid, 146 s); with thinking disabled it was 2/2 valid in under 2 s.
-    /// Guided requests therefore always render the template without thinking.
     static func chatTemplateContext(
         for request: OpenAIChatCompletionRequest
     ) throws -> [String: any Sendable]? {
-        let effort = try reasoningEffort(for: request)
-        if request.responseFormat?.requiresJSONOutput == true {
-            return ["enable_thinking": false, "reasoning_effort": "none"]
+        if let effort = try effectiveReasoningEffort(for: request) {
+            return ["enable_thinking": effort != "none", "reasoning_effort": effort]
         }
-        return effort.map { ["enable_thinking": $0 != "none", "reasoning_effort": $0] }
+        if request.chatTemplateKwargs?.enableThinking == true {
+            return ["enable_thinking": true]
+        }
+        return nil
     }
 
-    static func reasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {
+    static func effectiveReasoningEffort(for request: OpenAIChatCompletionRequest) throws
+        -> String?
+    {
+        let effort = try validateReasoningControls(request)
+        // The JSON grammar owns the sequence from its first generated token.
+        if request.responseFormat?.requiresJSONOutput == true
+            || request.chatTemplateKwargs?.enableThinking == false
+        {
+            return "none"
+        }
+        return effort
+    }
+
+    @discardableResult
+    static func validateReasoningControls(_ request: OpenAIChatCompletionRequest) throws -> String? {
         let effort = request.reasoning?.effort?.lowercased()
         if let effort,
             !["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(effort)
