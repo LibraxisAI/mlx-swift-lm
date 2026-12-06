@@ -1825,6 +1825,30 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer, ParameterUpdateObserving {
         callAsFunction(x, exactTargetVerify: false)
     }
 
+    func qwen4FeedforwardCompilationModules() -> [Module]? {
+        guard useQwen4AffineQMM, !training, !switchMLP.training, !sharedExpert.training,
+            type(of: switchMLP) == SwitchGLU.self
+        else { return nil }
+        let projections = [
+            gate, sharedExpertGate, sharedExpert.gateProj, sharedExpert.upProj, sharedExpert.downProj,
+        ]
+        guard projections.allSatisfy(qwen4SupportsCompiledLinear) else { return nil }
+
+        // Only the stock dense and quantized expert banks are traceable.
+        // Tensor-parallel banks and adapter subclasses require their eager dispatch.
+        let items = switchMLP.items()
+        let paths = switchMLP.hasFusedGateUp ? ["gate_up_proj"] : ["gate_proj", "up_proj"]
+        var modules: [Module] = [self, switchMLP, sharedExpert] + projections.map { $0 as Module }
+        for path in paths + ["down_proj"] {
+            guard case .module(let module)? = items[unwrapping: path],
+                !module.training, !(module is Qwen35TensorParallelSwitchLinear),
+                type(of: module) == SwitchLinear.self || type(of: module) == QuantizedSwitchLinear.self
+            else { return nil }
+            modules.append(module)
+        }
+        return modules
+    }
+
     /// Qwen4 Lightning verify columns (B1, 2...16 tokens) must route with
     /// the same bits as serial decode. The router is a dense bf16 Linear and
     /// MLX's M>1 GEMM does not reproduce its M=1 GEMV (1 of 2,560 outputs

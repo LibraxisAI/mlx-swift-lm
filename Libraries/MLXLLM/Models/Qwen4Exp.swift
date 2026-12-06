@@ -531,6 +531,11 @@ final class Qwen4ExpGatedResidual: Module {
         return (projected.mixed, hyperInput, projected.injection)
     }
 
+    func callCanonical(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        let projected = projectCanonical(hyperInput)
+        return (projected.mixed, hyperInput, projected.injection)
+    }
+
     func mix(_ hyperInput: MLXArray) -> MLXArray {
         project(hyperInput).mixed
     }
@@ -1271,6 +1276,7 @@ final class Qwen4ExpAttention: Module {
 // MARK: - Decoder
 
 final class Qwen4ExpDecoderLayer: Module {
+    let compiledFeedforward = Qwen4ExpCompiledFeedforwardCache()
     let isLinear: Bool
     let hasPLE: Bool
 
@@ -1308,6 +1314,29 @@ final class Qwen4ExpDecoderLayer: Module {
         super.init()
     }
 
+    func feedforwardCompilationModules() -> [Module]? {
+        let hyper = mlpHyperConnection
+        guard !training, !hyper.training, !hyper.hcNorm.training,
+            let inject = hyper.blockInjectWeight,
+            let moe = mlp.qwen4FeedforwardCompilationModules()
+        else { return nil }
+        let projections = [hyper.inputMixWeightDown, hyper.inputMixWeightUp, inject]
+        guard projections.allSatisfy(qwen4SupportsCompiledLinear) else { return nil }
+        let hyperModules: [Module] = [hyper, hyper.hcNorm] + projections.map { $0 as Module }
+        return hyperModules + moe
+    }
+
+    var dumpsDecoderStages: Bool {
+        Qwen4ExpDecodeProfile.dumpDirectory != nil && Qwen4ExpDecodeProfile.dumpStagesPosition != nil
+    }
+
+    /// Canonical feedforward graph shared by the trace and the eager fallback.
+    func feedforward(_ hidden: MLXArray) -> MLXArray {
+        let (mixed, hyper, injection) = mlpHyperConnection.callCanonical(hidden)
+        return applyHyperInjection(
+            branch: mlp(mixed), hyper: hyper, injection: injection, useElementwiseTrace: false)
+    }
+
     func callAsFunction(
         _ hidden: MLXArray,
         inputIds: MLXArray,
@@ -1330,9 +1359,8 @@ final class Qwen4ExpDecoderLayer: Module {
         }
         hiddenStates = applyHyperInjection(
             branch: attnBranch, hyper: attnHyper, injection: attnInject)
-        let (mlpMixed, mlpHyper, mlpInject) = mlpHyperConnection(hiddenStates)
-        let mlpBranch = mlp(mlpMixed)
-        return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
+        return Qwen4ExpCompiledFeedforwardCache.shared.call(layer: self, input: hiddenStates)
+            ?? feedforward(hiddenStates)
     }
 
     func cbv2Forward(
@@ -1390,23 +1418,28 @@ final class Qwen4ExpDecoderLayer: Module {
             applyHyperInjection(branch: attnBranch, hyper: attnHyper, injection: attnInject)
         }
         P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
+        if let output = Qwen4ExpCompiledFeedforwardCache.shared.call(layer: self, input: hiddenStates) {
+            return output
+        }
+        guard P.fineEnabled() || dumpsDecoderStages else { return feedforward(hiddenStates) }
         let (mlpMixed, mlpHyper, mlpInject) = P.stage3("mlp_hc") {
-            mlpHyperConnection(hiddenStates)
+            mlpHyperConnection.callCanonical(hiddenStates)
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
         let mlpBranch = P.stage("moe") { mlp(mlpMixed) }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
         let out = P.stage("mlp_residual") {
-            applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
+            applyHyperInjection(
+                branch: mlpBranch, hyper: mlpHyper, injection: mlpInject, useElementwiseTrace: false)
         }
         P.dumpStage("mlp_residual", layer: modelLayerIndex, out)
         return out
     }
 
     private func applyHyperInjection(
-        branch: MLXArray, hyper: MLXArray, injection: MLXArray
+        branch: MLXArray, hyper: MLXArray, injection: MLXArray, useElementwiseTrace: Bool = true
     ) -> MLXArray {
-        if Qwen4ExpFusions.isEnabled {
+        if useElementwiseTrace && Qwen4ExpFusions.isEnabled {
             return Qwen4ExpFusions.hyperInjection(
                 branch: branch, hyper: hyper, injection: injection)
         }
