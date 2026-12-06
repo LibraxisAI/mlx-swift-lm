@@ -1833,7 +1833,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer, ParameterUpdateObserving {
     /// projection is the M=1 kernel per column.
     private func qwen4RoutesTimewise(_ x: MLXArray) -> Bool {
         // DIAGNOSTIC ONLY (non-exact): DARKBLOOM_QWEN4_EXACT_ROUTER=0.
-        if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_ROUTER"] == "0" { return false }
+        if !Qwen4ExpEnvironment.flags.exactRouter { return false }
         return useQwen4AffineQMM && x.ndim == 3 && x.dim(0) == 1
             && (2 ... Qwen4ExpAffineQMV.maxTokens).contains(x.dim(1))
     }
@@ -1855,7 +1855,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer, ParameterUpdateObserving {
         let qwen4BatchedDecode =
             useQwen4AffineQMM && x.ndim == 3
             && x.dim(0) > 1 && x.dim(1) == 1
-            && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_ROUTER"] != "0"
+            && Qwen4ExpEnvironment.flags.exactRouter
         var gates: MLXArray
         if qwen4BatchedDecode {
             gates = qwen4CanonicalBatchedRouterProjection(gate, x)
@@ -1908,7 +1908,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer, ParameterUpdateObserving {
             exactTargetVerify
             ? qwen35A3BExactTimewiseProjection(sharedExpertGate, x)
             : (useQwen4AffineQMM
-                && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0"
+                && Qwen4ExpEnvironment.flags.exactSharedGate
                 ? Qwen4ExpAffineQMM.apply(sharedExpertGate, x) : sharedExpertGate(x))
         if useQwen4AffineQMM && Qwen4ExpFusions.isEnabled {
             return Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)

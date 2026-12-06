@@ -32,14 +32,7 @@ enum Qwen4ExpDecodeProfile {
         "mlp_hc", "moe", "mlp_residual", "final_hc",
     ]
 
-    enum Mode {
-        /// Fusion `_Qwen4DecodeProfileSample`: eval + synchronize after every stage.
-        case synchronized
-        /// Darkbloom addition: time only the lazy construction of each stage
-        /// (no forced eval). Exposes host-side graph-build cost and any
-        /// hidden syncs a stage performs internally.
-        case buildOnly
-    }
+    typealias Mode = Qwen4ExpFineProfileMode
 
     final class Sample {
         let callIndex: Int
@@ -71,26 +64,22 @@ enum Qwen4ExpDecodeProfile {
     }
 
     /// `1` = Fusion synchronized stages; `build` = construction-only stages.
-    static func fineMode(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Mode? {
-        switch environment["DARKBLOOM_QWEN4_DECODE_PROFILE"] {
-        case "1": return .synchronized
-        case "build": return .buildOnly
-        default: return nil
-        }
+    static func fineMode() -> Mode? { Qwen4ExpEnvironment.flags.fineProfile }
+
+    static func fineMode(environment: [String: String]) -> Mode? {
+        Qwen4ExpFlags(environment: environment).fineProfile
     }
 
-    static func fineEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
+    static func fineEnabled() -> Bool { fineMode() != nil }
+
+    static func fineEnabled(environment: [String: String]) -> Bool {
         fineMode(environment: environment) != nil
     }
 
-    static func coarseEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        environment["DARKBLOOM_QWEN4_DECODE_COARSE_PROFILE"] == "1" && !fineEnabled(environment: environment)
+    static func coarseEnabled() -> Bool { Qwen4ExpEnvironment.flags.coarseProfile }
+
+    static func coarseEnabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags(environment: environment).coarseProfile
     }
 
     static func profileInt(
@@ -110,12 +99,10 @@ enum Qwen4ExpDecodeProfile {
     /// `DARKBLOOM_QWEN4_DECODE_PROFILE_MAX_WIDTH` (default 1): widest B1
     /// text call the profiler samples. Raising it to the Lightning verify
     /// width (1+k) attributes the rectangular target forward per stage.
-    static func maxWidth(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Int {
-        profileInt(
-            "DARKBLOOM_QWEN4_DECODE_PROFILE_MAX_WIDTH", default: 1, minimum: 1,
-            environment: environment)
+    static func maxWidth() -> Int { Qwen4ExpEnvironment.flags.profileMaxWidth }
+
+    static func maxWidth(environment: [String: String]) -> Int {
+        Qwen4ExpFlags(environment: environment).profileMaxWidth
     }
 
     /// Fusion `_new_decode_profile_sample` predicate: ordinary B1/T1 text decode
@@ -141,9 +128,8 @@ enum Qwen4ExpDecodeProfile {
     nonisolated(unsafe) private static var activeSample: Sample?
 
     static var current: Sample? {
-        lock.lock()
-        defer { lock.unlock() }
-        return activeSample
+        guard fineEnabled() else { return nil }
+        return lock.withLock { activeSample }
     }
 
     static func beginFine(inputs: MLXArray, inputEmbeddings: MLXArray?, contextTokens: Int)
@@ -157,9 +143,9 @@ enum Qwen4ExpDecodeProfile {
         fineCalls += 1
         let callIndex = fineCalls
         lock.unlock()
-        let warmup = profileInt("DARKBLOOM_QWEN4_DECODE_PROFILE_WARMUP", default: 8, minimum: 0)
-        let interval = profileInt(
-            "DARKBLOOM_QWEN4_DECODE_PROFILE_INTERVAL", default: 16, minimum: 1)
+        let flags = Qwen4ExpEnvironment.flags
+        let warmup = flags.profileWarmup
+        let interval = flags.profileInterval
         guard shouldSample(callIndex: callIndex, warmup: warmup, interval: interval) else {
             return nil
         }
@@ -280,10 +266,9 @@ enum Qwen4ExpDecodeProfile {
         coarseCalls += 1
         let callIndex = coarseCalls
         lock.unlock()
-        let warmup = profileInt(
-            "DARKBLOOM_QWEN4_DECODE_COARSE_PROFILE_WARMUP", default: 8, minimum: 0)
-        let interval = profileInt(
-            "DARKBLOOM_QWEN4_DECODE_COARSE_PROFILE_INTERVAL", default: 16, minimum: 1)
+        let flags = Qwen4ExpEnvironment.flags
+        let warmup = flags.coarseProfileWarmup
+        let interval = flags.coarseProfileInterval
         guard shouldSample(callIndex: callIndex, warmup: warmup, interval: interval) else {
             return nil
         }

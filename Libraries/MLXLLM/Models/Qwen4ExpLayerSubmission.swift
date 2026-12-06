@@ -60,46 +60,53 @@ enum Qwen4ExpLayerSubmission {
 
 /// Numeric path witness. It contains no prompt, token, tensor or user content.
 public enum Qwen4ExpLayerSubmissionInvocation: Sendable {
-    private static let lock = NSLock()
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4LayerSubmission")
-    private static let diagnoseFirst = Qwen4ExpEnvironment.snapshot[
-        "DARKBLOOM_QWEN4_LAYER_ASYNC_DIAGNOSTICS"] == "1"
-    nonisolated(unsafe) private static var calls = 0
-    nonisolated(unsafe) private static var callsByBatchSize: [Int: Int] = [:]
+    private static let calls = Qwen4ExpRelaxedCounter()
+    private static let counts = (1 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).map { _ in
+        Qwen4ExpRelaxedCounter()
+    }
+    private static let overflowLock = NSLock()
+    nonisolated(unsafe) private static var overflow: [Int: Int] = [:]
 
     static func record(batchSize: Int = 1, width: Int) {
-        let (first, firstForBatch) = lock.withLock {
-            calls += 1
-            let batchCount = callsByBatchSize[batchSize, default: 0] + 1
-            callsByBatchSize[batchSize] = batchCount
-            return (calls == 1, batchCount == 1)
+        let total = calls.increment()
+        let count: Int
+        if (1 ... counts.count).contains(batchSize) {
+            count = counts[batchSize - 1].increment()
+        } else {
+            count = overflowLock.withLock {
+                overflow[batchSize, default: 0] += 1
+                return overflow[batchSize, default: 0]
+            }
         }
-        if (first || firstForBatch) && diagnoseFirst {
-            // Numeric enqueue witness only. Completed output/state and request
-            // semantics still require their independent qualification gates.
+        if (total == 1 || count == 1) && Qwen4ExpEnvironment.flags.layerAsyncDiagnostics {
             logger.info(
                 "qwen4_layer_async first_submitted_layer=1 batch=\(batchSize, privacy: .public) width=\(width, privacy: .public)"
             )
         }
     }
 
-    public static func snapshot() -> Int { lock.withLock { calls } }
+    public static func snapshot() -> Int { calls.load() }
 
-    /// Total submitted layers recorded for a specific batch size.
     public static func snapshot(batchSize: Int) -> Int {
-        lock.withLock { callsByBatchSize[batchSize, default: 0] }
-    }
-
-    /// Submitted layer counts keyed by batch size (numeric only).
-    public static func snapshotByBatchSize() -> [Int: Int] {
-        lock.withLock { callsByBatchSize }
-    }
-
-    /// Reset recorded layer-submission counters for isolated tests.
-    public static func resetForTesting() {
-        lock.withLock {
-            calls = 0
-            callsByBatchSize.removeAll()
+        if (1 ... counts.count).contains(batchSize) {
+            return counts[batchSize - 1].load()
         }
+        return overflowLock.withLock { overflow[batchSize, default: 0] }
+    }
+
+    public static func snapshotByBatchSize() -> [Int: Int] {
+        var result = overflowLock.withLock { overflow }
+        for (index, counter) in counts.enumerated() {
+            let count = counter.load()
+            if count > 0 { result[index + 1] = count }
+        }
+        return result
+    }
+
+    public static func resetForTesting() {
+        calls.reset()
+        for counter in counts { counter.reset() }
+        overflowLock.withLock { overflow.removeAll() }
     }
 }
