@@ -226,31 +226,15 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         }
 
         if let constraint = guidedConstraint {
-            let guidedStream = MLXServerGuidedGeneration.serialStream(
-                model: model, input: input, parameters: parameters,
-                constraint: constraint)
             let gate = executionGate
             gateTransferred = true
-            return AsyncThrowingStream { continuation in
-                let task = Task {
-                    defer {
-                        if carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
-                            MLX.Memory.clearCache()
-                        }
-                        gate.release()
-                    }
-                    do {
-                        for try await event in guidedStream {
-                            continuation.yield(event)
-                        }
-                        continuation.finish()
-                    } catch {
-                        continuation.finish(throwing: error)
-                    }
+            return MLXServerGuidedGeneration.serialStream(
+                model: model, input: input, parameters: parameters, constraint: constraint
+            ) {
+                if carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                    MLX.Memory.clearCache()
                 }
-                continuation.onTermination = { _ in
-                    task.cancel()
-                }
+                gate.release()
             }
         }
 

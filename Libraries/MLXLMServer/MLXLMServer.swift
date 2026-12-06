@@ -6,6 +6,15 @@ import Foundation
 public enum MLXLMServer {
     public static let defaultServerName = "mlx-server"
 
+    static func resolvedGenerationDeadline(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Duration {
+        guard let raw = environment["MLX_SERVER_MAX_GENERATION_SECONDS"],
+            let seconds = Int(raw), seconds > 0
+        else { return .seconds(180) }
+        return .seconds(seconds)
+    }
+
     static func resolvedOutputTokenLimit(
         _ requestedLimit: Int?, environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Int {

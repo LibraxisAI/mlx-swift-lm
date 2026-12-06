@@ -265,14 +265,8 @@ public enum MLXServerApplication {
                         try await service.createEmbedding(request: embeddingRequest)
                     )
                 } catch MLXOpenAIServiceError.embeddingsNotConfigured {
-                    return try jsonResponse(
-                        OpenAIErrorResponse(
-                            message: MLXOpenAIServiceError.embeddingsNotConfigured.localizedDescription,
-                            type: "unsupported_endpoint",
-                            code: "embeddings_not_configured"
-                        ),
-                        status: .notImplemented
-                    )
+                    return try MLXOpenAIServiceError.embeddingsNotConfigured.response(
+                        from: request, context: context)
                 }
             }
         router.post("/v1/embeddings", use: handler)
@@ -286,7 +280,7 @@ public enum MLXServerApplication {
     ) {
         let handler:
             @Sendable (Request, BasicRequestContext) async throws -> Response =
-            { request, _ in
+            { request, context in
                 let boundary = try MultipartFormParser.boundary(
                     fromContentType: request.headers[.contentType])
                 let body = try await collectBody(request, upTo: MultipartFormParser.maxBytes)
@@ -305,15 +299,8 @@ public enum MLXServerApplication {
                         return try jsonResponse(transcription.verboseResponse())
                     }
                 } catch MLXOpenAIServiceError.transcriptionsNotConfigured {
-                    return try jsonResponse(
-                        OpenAIErrorResponse(
-                            message: MLXOpenAIServiceError.transcriptionsNotConfigured
-                                .localizedDescription,
-                            type: "unsupported_endpoint",
-                            code: "transcriptions_not_configured"
-                        ),
-                        status: .notImplemented
-                    )
+                    return try MLXOpenAIServiceError.transcriptionsNotConfigured.response(
+                        from: request, context: context)
                 }
             }
         router.post("/v1/audio/transcriptions", use: handler)
@@ -363,6 +350,29 @@ private struct JSONBodyTooLarge: HTTPResponseError {
             OpenAIErrorResponse(
                 message: "The JSON request body exceeds the \(limit) MiB limit.",
                 type: "invalid_request_error"),
+            status: status)
+    }
+}
+
+extension MLXOpenAIServiceError: HTTPResponseError {
+    private var httpError: (status: HTTPResponse.Status, code: String) {
+        switch self {
+        case .responseNotFound: (.notFound, "response_not_found")
+        case .responseFormatCutOffByMaxTokens:
+            (.unprocessableContent, "response_format_cut_off_by_max_tokens")
+        case .invalidResponseFormatOutput: (.unprocessableContent, "invalid_response_format_output")
+        case .multipleToolCallsNotAllowed: (.unprocessableContent, "multiple_tool_calls_not_allowed")
+        case .embeddingsNotConfigured, .transcriptionsNotConfigured:
+            (.notImplemented, "not_configured")
+        }
+    }
+
+    public var status: HTTPResponse.Status { httpError.status }
+
+    public func response(from request: Request, context: some RequestContext) throws -> Response {
+        try jsonResponse(
+            OpenAIErrorResponse(
+                message: localizedDescription, type: "invalid_request_error", code: httpError.code),
             status: status)
     }
 }

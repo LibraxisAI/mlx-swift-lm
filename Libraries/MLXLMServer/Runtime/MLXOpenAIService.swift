@@ -17,16 +17,16 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .responseNotFound(let id):
-            return "Response '\(id)' was not found"
+        case .responseNotFound:
+            return "The requested response was not found."
         case .embeddingsNotConfigured:
             return
                 "Embeddings require an embedding model engine; this server instance was started without one."
         case .transcriptionsNotConfigured:
             return
                 "Transcriptions require a Whisper model; this server instance was started without --whisper-model."
-        case .invalidResponseFormatOutput(let message):
-            return "Generated output did not satisfy response_format: \(message)"
+        case .invalidResponseFormatOutput:
+            return "Generated output did not satisfy response_format."
         case .responseFormatCutOffByMaxTokens:
             return
                 "The output was cut off by max_tokens before the structured (response_format) answer was "
@@ -43,6 +43,17 @@ public struct MLXOpenAIService: Sendable {
     // claim about a model artifact's training or publication date.
     private static let modelCatalogCreatedAt = Int(Date().timeIntervalSince1970)
 
+    private struct IncompleteStreamEvent: Encodable {
+        let type = "response.incomplete"
+        let sequenceNumber: Int
+        let response: OpenAIResponse
+
+        enum CodingKeys: String, CodingKey {
+            case type, response
+            case sequenceNumber = "sequence_number"
+        }
+    }
+
     private struct CollectedChatOutput: Sendable {
         var content: String = ""
         var logprobs = ChatLogprobsBuffer()
@@ -52,6 +63,7 @@ public struct MLXOpenAIService: Sendable {
         var usage: OpenAIUsage?
         var reasoningTokens: Int?
         var finishReason = "stop"
+        var stoppedByGuard = false
     }
 
     private let engine: any MLXServerEngine
@@ -134,7 +146,8 @@ public struct MLXOpenAIService: Sendable {
         // Chat streams relay calls as OpenAI `tool_calls` fragments while they
         // are generated; the other surfaces still receive complete calls.
         generationRequest.streamToolCallDeltas = true
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let generation = try await MLXServerGuardedGeneration.start(
+            engine: engine, request: generationRequest)
         let id = idProvider("chatcmpl")
         let created = Int(Date().timeIntervalSince1970)
         let includeUsage = request.streamOptions?.includeUsage == true
@@ -229,7 +242,7 @@ public struct MLXOpenAIService: Sendable {
                             )
                         )
                     }
-                    for try await event in stream {
+                    let stopped = try await generation.consume { event in
                         switch event {
                         case .logprobs(let entries):
                             logprobs.append(entries)
@@ -294,6 +307,7 @@ public struct MLXOpenAIService: Sendable {
                         }
                     }
 
+                    if stopped { finishReason = "length" }
                     for parsed in reasoningParser.finish() {
                         try emitParsed(parsed)
                     }
@@ -353,6 +367,7 @@ public struct MLXOpenAIService: Sendable {
             }
             continuation.onTermination = { _ in
                 task.cancel()
+                generation.cancel()
             }
         }
     }
@@ -365,17 +380,25 @@ public struct MLXOpenAIService: Sendable {
             request.chatCompletionRequest)
         let reasoningParser = responseReasoningParser(for: request)
         generationRequest.reasoningParser = reasoningParser
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let generation = try await MLXServerGuardedGeneration.start(
+            engine: engine, request: generationRequest)
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var responseRequest = request
                 responseRequest.model = responseModelName(for: request.model)
                 var writer = ResponsesStreamWriter(request: responseRequest, idProvider: idProvider)
                 var parser = StreamingReasoningParser(format: reasoningParser)
+                var sequence = 0
+                func drainFrames() {
+                    for frame in writer.takeFrames() {
+                        continuation.yield(frame)
+                        sequence += 1
+                    }
+                }
                 do {
                     try writer.start()
-                    for frame in writer.takeFrames() { continuation.yield(frame) }
-                    for try await event in stream {
+                    drainFrames()
+                    let stopped = try await generation.consume { event in
                         try Task.checkCancellation()
                         switch event {
                         case .logprobs: break
@@ -395,14 +418,29 @@ public struct MLXOpenAIService: Sendable {
                         case .info(let info):
                             writer.update(info)
                         }
-                        for frame in writer.takeFrames() { continuation.yield(frame) }
+                        drainFrames()
                     }
                     try Task.checkCancellation()
                     for parsed in parser.finish() { try writer.append(parsed) }
-                    let response = try writer.finish()
+                    let response: OpenAIResponse
+                    if stopped {
+                        drainFrames()
+                        // Snapshot unfinished items without emitting successful item.done events.
+                        var partial = try writer.fail(CancellationError())
+                        _ = writer.takeFrames()
+                        partial.error = nil
+                        partial.status = .incomplete
+                        partial.incompleteDetails = .init(reason: "max_output_tokens")
+                        let terminal = IncompleteStreamEvent(sequenceNumber: sequence, response: partial)
+                        continuation.yield(
+                            "event: response.incomplete\n" + (try ServerSentEventEncoder.encode(terminal)))
+                        response = partial
+                    } else {
+                        response = try writer.finish()
+                    }
                     if request.store != false { await responseStore.save(response) }
                     if let usage = response.usage { await metrics.recordUsage(usage.chatUsage) }
-                    for frame in writer.takeFrames() { continuation.yield(frame) }
+                    drainFrames()
                     continuation.yield(ServerSentEventEncoder.done)
                     continuation.finish()
                 } catch {
@@ -422,7 +460,10 @@ public struct MLXOpenAIService: Sendable {
                     }
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { _ in
+                task.cancel()
+                generation.cancel()
+            }
         }
     }
 
@@ -525,10 +566,11 @@ public struct MLXOpenAIService: Sendable {
         request: OpenAIChatCompletionRequest
     ) async throws -> CollectedChatOutput {
         let generationRequest = try OpenAIRequestValidation.preparedRequest(request)
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let generation = try await MLXServerGuardedGeneration.start(
+            engine: engine, request: generationRequest)
         var output = CollectedChatOutput()
 
-        for try await event in stream {
+        let stopped = try await generation.consume { event in
             switch event {
             case .logprobs(let entries):
                 output.logprobs.append(entries)
@@ -550,7 +592,7 @@ public struct MLXOpenAIService: Sendable {
                 output.finishReason = "tool_calls"
             case .toolCallDelta(let delta):
                 // Not requested on this surface; keep whole calls.
-                guard let toolCall = delta.completed else { continue }
+                guard let toolCall = delta.completed else { return }
                 if request.parallelToolCalls == false,
                     !output.toolCalls.isEmpty
                 {
@@ -573,6 +615,10 @@ public struct MLXOpenAIService: Sendable {
             }
         }
 
+        if stopped {
+            output.stoppedByGuard = true
+            output.finishReason = "length"
+        }
         return output
     }
 
@@ -588,7 +634,7 @@ public struct MLXOpenAIService: Sendable {
             : ReasoningParser(format: chatReasoningParser(for: request))
                 .parse(output.content)
         let content: String
-        if output.toolCalls.isEmpty {
+        if output.toolCalls.isEmpty && !output.stoppedByGuard {
             do {
                 content = try OpenAIResponseFormatSupport.normalizedContent(
                     parsed.content,
@@ -629,7 +675,8 @@ public struct MLXOpenAIService: Sendable {
     ) throws -> OpenAIResponse {
         let parsed = responseParsedOutput(for: request, output: output)
         let incomplete =
-            output.toolCalls.isEmpty && ["length", "content_filter"].contains(output.finishReason)
+            output.stoppedByGuard
+            || (output.toolCalls.isEmpty && ["length", "content_filter"].contains(output.finishReason))
         let content: String
         if output.toolCalls.isEmpty, !incomplete {
             content = try OpenAIResponseFormatSupport.normalizedContent(

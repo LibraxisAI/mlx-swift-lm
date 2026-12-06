@@ -124,11 +124,13 @@ actor MLXServerGuidedGeneration {
         model: ModelContainer,
         input: consuming LMInput,
         parameters: GenerateParameters,
-        constraint: RequestGrammar
+        constraint: RequestGrammar,
+        onFinish: @escaping @Sendable () -> Void = {}
     ) -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
         let input = SendableBox(input)
         return AsyncThrowingStream { continuation in
             let task = Task {
+                defer { onFinish() }
                 do {
                     let info = try await model.perform { context in
                         try Task.checkCancellation()
