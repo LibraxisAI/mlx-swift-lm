@@ -20,6 +20,8 @@ public struct ServerEngineCapabilities: Codable, Sendable, Equatable {
     public var mtpMode: String
     public var mtpMaxDraft: Int
     public var prefixCacheMode: String
+    public var prefixCacheBytes: Int
+    public var mtpConstrainedSpeculation: Bool
     public var qwen4BatchedQSA: Bool
 
     private enum CodingKeys: String, CodingKey {
@@ -27,6 +29,8 @@ public struct ServerEngineCapabilities: Codable, Sendable, Equatable {
         case mtpMode = "mtp_mode"
         case mtpMaxDraft = "mtp_max_draft"
         case prefixCacheMode = "prefix_cache_mode"
+        case prefixCacheBytes = "prefix_cache_bytes"
+        case mtpConstrainedSpeculation = "mtp_constrained_speculation"
         case qwen4BatchedQSA = "qwen4_batched_qsa"
     }
 
@@ -35,12 +39,16 @@ public struct ServerEngineCapabilities: Codable, Sendable, Equatable {
         mtpMode: String,
         mtpMaxDraft: Int,
         prefixCacheMode: String,
-        qwen4BatchedQSA: Bool
+        qwen4BatchedQSA: Bool,
+        prefixCacheBytes: Int = 0,
+        mtpConstrainedSpeculation: Bool = false
     ) {
         self.maxConcurrency = maxConcurrency
         self.mtpMode = mtpMode
         self.mtpMaxDraft = mtpMaxDraft
         self.prefixCacheMode = prefixCacheMode
+        self.prefixCacheBytes = prefixCacheBytes
+        self.mtpConstrainedSpeculation = mtpConstrainedSpeculation
         self.qwen4BatchedQSA = qwen4BatchedQSA
     }
 }
