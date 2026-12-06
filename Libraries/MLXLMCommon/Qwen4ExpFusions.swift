@@ -22,11 +22,9 @@ import MLXNN
 package enum Qwen4ExpFusions: Sendable {
     package static let envFlag = "DARKBLOOM_QWEN4_FUSE_ELEMENTWISE"
 
-    package static let isEnabled: Bool = {
-        guard MLXHardwareInfo.isCompiledDecodeSupported else { return false }
-        guard let raw = Qwen4ExpEnvironment.snapshot[envFlag]?.lowercased() else { return true }
-        return !["0", "false", "off", "no"].contains(raw)
-    }()
+    package static var isEnabled: Bool {
+        MLXHardwareInfo.isCompiledDecodeSupported && Qwen4ExpEnvironment.flags.fuseElementwise
+    }
 
     // MARK: GDN gates: beta = sigmoid(b) (f32); g = exp(-exp(A_log) * softplus(a + dt_bias))
 
