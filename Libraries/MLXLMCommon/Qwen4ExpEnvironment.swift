@@ -129,6 +129,10 @@ public enum Qwen4ExpEnvironment: Sendable {
     public static var flags: Qwen4ExpFlags { box.flags }
     public static var generation: UInt64 { box.generation }
 
+    public static func flags(for environment: [String: String]?) -> Qwen4ExpFlags {
+        environment.map(Qwen4ExpFlags.init(environment:)) ?? flags
+    }
+
     public static func refresh() {
         lock.withLock {
             if #available(macOS 15, iOS 18, tvOS 18, visionOS 2, *) {

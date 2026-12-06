@@ -127,11 +127,13 @@ final class Qwen4ExpCompiledFeedforwardCache: CompiledTraceInvalidating {
         }
     }
 
+    static let maximumWidth = 6
+
     private let lock = NSLock()
     private var entry: Entry?
 
     static func admitsShape(rows: Int, width: Int) -> Bool {
-        (rows == 1 && (1 ... 6).contains(width))
+        (rows == 1 && (1 ... maximumWidth).contains(width))
             || (width == 1 && (2 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(rows))
     }
 
