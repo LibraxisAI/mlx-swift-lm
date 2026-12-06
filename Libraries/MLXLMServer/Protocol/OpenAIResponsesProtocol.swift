@@ -127,6 +127,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
     public var toolChoice: OpenAIToolChoice?
     public var parallelToolCalls: Bool?
     public var reasoning: OpenAIResponseReasoningOptions?
+    public var chatTemplateKwargs: OpenAIChatTemplateKwargs?
     public var text: OpenAIResponseTextOptions?
     public var stream: Bool?
     public var store: Bool?
@@ -146,6 +147,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         case toolChoice = "tool_choice"
         case parallelToolCalls = "parallel_tool_calls"
         case reasoning
+        case chatTemplateKwargs = "chat_template_kwargs"
         case text
         case stream
         case store
@@ -175,7 +177,8 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         presencePenalty: Float? = nil,
         repetitionPenalty: Float? = nil,
         maxOutputTokens: Int? = nil,
-        metadata: [String: JSONValue]? = nil
+        metadata: [String: JSONValue]? = nil,
+        chatTemplateKwargs: OpenAIChatTemplateKwargs? = nil
     ) {
         self.model = model
         self.input = input
@@ -194,6 +197,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         self.repetitionPenalty = repetitionPenalty
         self.maxOutputTokens = maxOutputTokens
         self.metadata = metadata
+        self.chatTemplateKwargs = chatTemplateKwargs
     }
 
     public var chatCompletionRequest: OpenAIChatCompletionRequest {
@@ -212,7 +216,8 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
             topK: topK,
             maxTokens: maxOutputTokens,
             presencePenalty: presencePenalty,
-            repetitionPenalty: repetitionPenalty
+            repetitionPenalty: repetitionPenalty,
+            chatTemplateKwargs: chatTemplateKwargs
         )
     }
 }

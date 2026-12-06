@@ -644,11 +644,22 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     static func chatTemplateContext(
         for request: OpenAIChatCompletionRequest
     ) throws -> [String: any Sendable]? {
-        let effort = try reasoningEffort(for: request)
-        if request.responseFormat?.requiresJSONOutput == true {
-            return ["enable_thinking": false, "reasoning_effort": "none"]
+        try effectiveReasoningEffort(for: request).map {
+            ["enable_thinking": $0 != "none", "reasoning_effort": $0]
         }
-        return effort.map { ["enable_thinking": $0 != "none", "reasoning_effort": $0] }
+    }
+
+    /// The single source of truth for whether a request thinks. A validated
+    /// explicit `reasoning.effort` applies unless structured output or an
+    /// explicit `chat_template_kwargs.enable_thinking == false` suppresses
+    /// `<think>`. Throws for an invalid effort or unsupported control.
+    static func effectiveReasoningEffort(
+        for request: OpenAIChatCompletionRequest
+    ) throws -> String? {
+        let effort = try reasoningEffort(for: request)
+        if request.responseFormat?.requiresJSONOutput == true { return "none" }
+        if request.chatTemplateKwargs?.enableThinking == false { return "none" }
+        return effort
     }
 
     static func reasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {

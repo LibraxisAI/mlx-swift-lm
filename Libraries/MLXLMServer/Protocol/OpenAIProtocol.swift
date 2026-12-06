@@ -658,6 +658,20 @@ public struct OpenAIReasoningConfig: Codable, Sendable, Equatable {
     }
 }
 
+/// The `chat_template_kwargs` subset the server honors. Other keys are ignored
+/// so a request cannot inject arbitrary template variables.
+public struct OpenAIChatTemplateKwargs: Codable, Sendable, Equatable {
+    public var enableThinking: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case enableThinking = "enable_thinking"
+    }
+
+    public init(enableThinking: Bool? = nil) {
+        self.enableThinking = enableThinking
+    }
+}
+
 public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     public var model: String
     public var messages: [OpenAIChatMessage]
@@ -667,6 +681,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     public var toolCallParser: String?
     public var reasoningParser: ReasoningParserFormat?
     public var reasoning: OpenAIReasoningConfig?
+    public var chatTemplateKwargs: OpenAIChatTemplateKwargs?
     public var responseFormat: OpenAIResponseFormat?
     public var stream: Bool?
     public var temperature: Float?
@@ -695,6 +710,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         case toolCallParser = "tool_call_parser"
         case reasoningParser = "reasoning_parser"
         case reasoning
+        case chatTemplateKwargs = "chat_template_kwargs"
         case responseFormat = "response_format"
         case stream
         case temperature
@@ -733,7 +749,8 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         stop: [String]? = nil,
         seed: UInt64? = nil,
         logitBias: [String: Float]? = nil,
-        streamOptions: OpenAIStreamOptions? = nil
+        streamOptions: OpenAIStreamOptions? = nil,
+        chatTemplateKwargs: OpenAIChatTemplateKwargs? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -757,6 +774,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         self.seed = seed
         self.logitBias = logitBias
         self.streamOptions = streamOptions
+        self.chatTemplateKwargs = chatTemplateKwargs
     }
 
     /// The first unsupported content part type across the messages
