@@ -773,7 +773,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         -> GenerateParameters
     {
         GenerateParameters(
-            maxTokens: maxTokens,
+            maxTokens: MLXLMServer.resolvedOutputTokenLimit(maxTokens),
             temperature: temperature ?? defaults?.temperature ?? 0.6,
             topP: topP ?? defaults?.topP ?? 1.0,
             topK: topK ?? defaults?.topK ?? 0,

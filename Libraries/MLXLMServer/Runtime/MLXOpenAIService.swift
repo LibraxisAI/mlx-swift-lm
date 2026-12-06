@@ -1,9 +1,10 @@
 // Copyright © 2026 Eigen Labs Inc.
 
 import Foundation
+import Hummingbird
 import MLXLMCommon
 
-public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
+public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPResponseError {
     case responseNotFound(String)
     case embeddingsNotConfigured
     case transcriptionsNotConfigured
@@ -15,18 +16,54 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
     /// content.
     case responseFormatCutOffByMaxTokens
 
+    public var status: HTTPResponse.Status {
+        switch self {
+        case .responseNotFound: .notFound
+        case .embeddingsNotConfigured, .transcriptionsNotConfigured: .notImplemented
+        case .invalidResponseFormatOutput, .multipleToolCallsNotAllowed,
+            .responseFormatCutOffByMaxTokens: .unprocessableContent
+        }
+    }
+
+    public func response(from request: Request, context: some RequestContext) throws -> Response {
+        let code: String
+        let message: String
+        switch self {
+        case .responseNotFound:
+            code = "response_not_found"
+            message = "The requested response was not found."
+        case .embeddingsNotConfigured, .transcriptionsNotConfigured:
+            code = "not_configured"
+            message = "The requested service is not configured."
+        case .invalidResponseFormatOutput:
+            code = "invalid_response_format_output"
+            message = "Generated output did not satisfy response_format."
+        case .multipleToolCallsNotAllowed:
+            code = "multiple_tool_calls_not_allowed"
+            message = "Multiple tool calls are not allowed."
+        case .responseFormatCutOffByMaxTokens:
+            code = "response_format_cut_off_by_max_tokens"
+            message = "The structured output was cut off by the token limit."
+        }
+        var response = try context.responseEncoder.encode(
+            OpenAIErrorResponse(message: message, type: "invalid_request_error", code: code),
+            from: request, context: context)
+        response.status = status
+        return response
+    }
+
     public var errorDescription: String? {
         switch self {
-        case .responseNotFound(let id):
-            return "Response '\(id)' was not found"
+        case .responseNotFound:
+            return "The requested response was not found."
         case .embeddingsNotConfigured:
             return
                 "Embeddings require an embedding model engine; this server instance was started without one."
         case .transcriptionsNotConfigured:
             return
                 "Transcriptions require a Whisper model; this server instance was started without --whisper-model."
-        case .invalidResponseFormatOutput(let message):
-            return "Generated output did not satisfy response_format: \(message)"
+        case .invalidResponseFormatOutput:
+            return "Generated output did not satisfy response_format."
         case .responseFormatCutOffByMaxTokens:
             return
                 "The output was cut off by max_tokens before the structured (response_format) answer was "
