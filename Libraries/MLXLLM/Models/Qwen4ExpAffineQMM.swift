@@ -26,13 +26,12 @@ import MLXLMCommon
 import MLXNN
 
 public enum Qwen4ExpAffineQMMInvocation: Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var native = 0
-    nonisolated(unsafe) private static var fallback = 0
-    nonisolated(unsafe) private static var missGeometry = 0
-    nonisolated(unsafe) private static var missDtype = 0
-    nonisolated(unsafe) private static var missType = 0
-    nonisolated(unsafe) private static var missPacked = 0
+    private static let native = Qwen4ExpRelaxedCounter()
+    private static let fallback = Qwen4ExpRelaxedCounter()
+    private static let missGeometry = Qwen4ExpRelaxedCounter()
+    private static let missDtype = Qwen4ExpRelaxedCounter()
+    private static let missType = Qwen4ExpRelaxedCounter()
+    private static let missPacked = Qwen4ExpRelaxedCounter()
 
     public struct Snapshot: Sendable, Equatable {
         public var native: Int
@@ -60,58 +59,42 @@ public enum Qwen4ExpAffineQMMInvocation: Sendable {
     }
 
     public static func reset() {
-        lock.lock()
-        native = 0
-        fallback = 0
-        missGeometry = 0
-        missDtype = 0
-        missType = 0
-        missPacked = 0
-        lock.unlock()
+        native.reset()
+        fallback.reset()
+        missGeometry.reset()
+        missDtype.reset()
+        missType.reset()
+        missPacked.reset()
     }
 
     public static func snapshot() -> Snapshot {
-        lock.lock()
-        defer { lock.unlock() }
         return Snapshot(
-            native: native, fallback: fallback, missGeometry: missGeometry,
-            missDtype: missDtype, missType: missType, missPacked: missPacked)
+            native: native.load(), fallback: fallback.load(), missGeometry: missGeometry.load(),
+            missDtype: missDtype.load(), missType: missType.load(), missPacked: missPacked.load())
     }
 
     static func recordNative() {
-        lock.lock()
-        native += 1
-        lock.unlock()
+        native.increment()
     }
 
     static func recordFallback() {
-        lock.lock()
-        fallback += 1
-        lock.unlock()
+        fallback.increment()
     }
 
     static func recordMissGeometry() {
-        lock.lock()
-        missGeometry += 1
-        lock.unlock()
+        missGeometry.increment()
     }
 
     static func recordMissDtype() {
-        lock.lock()
-        missDtype += 1
-        lock.unlock()
+        missDtype.increment()
     }
 
     static func recordMissType() {
-        lock.lock()
-        missType += 1
-        lock.unlock()
+        missType.increment()
     }
 
     static func recordMissPacked() {
-        lock.lock()
-        missPacked += 1
-        lock.unlock()
+        missPacked.increment()
     }
 }
 
@@ -139,78 +122,65 @@ enum Qwen4ExpAffineQMM: Sendable {
     nonisolated(unsafe) private static var disabled = false
     private static let paddedInject = Qwen4ExpPaddedProjectionCache()
 
-    static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
-        }
-        return true
+    static func isEnabled() -> Bool {
+        Qwen4ExpEnvironment.flags.affineQMM
     }
 
-    /// HC inject is N=4 (pad to 32). Unfused GDN N=48 pad-to-64 was
-    /// +176 ms at 128K vs stock; do not default. Default on. Restore: `=0`.
-    static func injectPadEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[injectPadEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
-        }
-        return true
+    static func isEnabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags.isEnabled(environment[envFlag])
     }
 
-    static func q8Floor(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Int {
-        let raw = environment[q8MinTokensEnv]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let raw, let parsed = Int(raw), parsed > 0 {
-            return parsed
-        }
-        return q8TileM(environment: environment) == wideBlockM ? q8WideMinTokens : q8MinTokens
+    /// Default on. The N=4 HC inject projection pads to 32 rows.
+    static func injectPadEnabled() -> Bool { Qwen4ExpEnvironment.flags.affineInjectPad }
+
+    static func injectPadEnabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags.isEnabled(environment[injectPadEnvFlag])
+    }
+
+    static func q8Floor() -> Int { q8Floor(flags: Qwen4ExpEnvironment.flags) }
+
+    static func q8Floor(environment: [String: String]) -> Int {
+        q8Floor(flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    private static func q8Floor(flags: Qwen4ExpFlags) -> Int {
+        flags.affineQ8TokenFloor ?? (flags.affineQ8WideTile ? q8WideMinTokens : q8MinTokens)
     }
 
     /// Fusion variant 9 for W8 only. Default stays variant 8 (BM=64).
-    static func q8TileM(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Int {
-        let raw = environment[q8BlockMEnv]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let raw, let parsed = Int(raw), parsed == wideBlockM {
-            return wideBlockM
-        }
-        return blockM
+    static func q8TileM() -> Int { Qwen4ExpEnvironment.flags.affineQ8WideTile ? wideBlockM : blockM }
+
+    static func q8TileM(environment: [String: String]) -> Int {
+        Qwen4ExpFlags(environment: environment).affineQ8WideTile ? wideBlockM : blockM
     }
 
-    static func tileM(
-        bits: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Int {
+    static func tileM(bits: Int) -> Int { bits == 8 ? q8TileM() : blockM }
+
+    static func tileM(bits: Int, environment: [String: String]) -> Int {
         bits == 8 ? q8TileM(environment: environment) : blockM
     }
 
-    static func padTarget(
-        for outputDim: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Int? {
-        guard injectPadEnabled(environment: environment) else { return nil }
-        if outputDim == injectOutputDim { return narrowN }
-        return nil
+    static func padTarget(for outputDim: Int) -> Int? {
+        padTarget(for: outputDim, enabled: injectPadEnabled())
     }
 
-    static func shouldPad(
-        outputDim: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
+    static func padTarget(for outputDim: Int, environment: [String: String]) -> Int? {
+        padTarget(for: outputDim, enabled: injectPadEnabled(environment: environment))
+    }
+
+    private static func padTarget(for outputDim: Int, enabled: Bool) -> Int? {
+        enabled && outputDim == injectOutputDim ? narrowN : nil
+    }
+
+    static func shouldPad(outputDim: Int) -> Bool { padTarget(for: outputDim) != nil }
+
+    static func shouldPad(outputDim: Int, environment: [String: String]) -> Bool {
         padTarget(for: outputDim, environment: environment) != nil
     }
 
-    static func tokenFloor(
-        bits: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Int {
+    static func tokenFloor(bits: Int) -> Int { bits == 8 ? q8Floor() : minTokens }
+
+    static func tokenFloor(bits: Int, environment: [String: String]) -> Int {
         bits == 8 ? q8Floor(environment: environment) : minTokens
     }
 
@@ -220,11 +190,28 @@ enum Qwen4ExpAffineQMM: Sendable {
         return nil
     }
 
+    static func matchesGeometry(tokens: Int, inputDim: Int, outputDim: Int, bits: Int, groupSize: Int)
+        -> Bool
+    {
+        matchesGeometry(
+            tokens: tokens, inputDim: inputDim, outputDim: outputDim, bits: bits,
+            groupSize: groupSize, flags: Qwen4ExpEnvironment.flags)
+    }
+
     static func matchesGeometry(
         tokens: Int, inputDim: Int, outputDim: Int, bits: Int, groupSize: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]
     ) -> Bool {
-        guard tokens >= tokenFloor(bits: bits, environment: environment) else { return false }
+        matchesGeometry(
+            tokens: tokens, inputDim: inputDim, outputDim: outputDim, bits: bits,
+            groupSize: groupSize, flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    private static func matchesGeometry(
+        tokens: Int, inputDim: Int, outputDim: Int, bits: Int, groupSize: Int,
+        flags: Qwen4ExpFlags
+    ) -> Bool {
+        guard tokens >= (bits == 8 ? q8Floor(flags: flags) : minTokens) else { return false }
         guard bits == 4 || bits == 5 || bits == 6 || bits == 8 else { return false }
         guard groupSize == 64 || groupSize == 128 else { return false }
         guard inputDim > 0, outputDim > 0 else { return false }
@@ -232,16 +219,21 @@ enum Qwen4ExpAffineQMM: Sendable {
             return false
         }
         if blockN(for: outputDim) != nil { return true }
-        return shouldPad(outputDim: outputDim, environment: environment)
+        return padTarget(for: outputDim, enabled: flags.affineInjectPad) != nil
     }
 
     /// Qwen4-only 2D affine qmm. Ineligible shapes and the kill switch fall
     /// through to stock `QuantizedLinear` / `Linear`.
-    static func apply(
-        _ linear: Linear, _ x: MLXArray,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> MLXArray {
-        if let y = tryMatmul(x, linear, environment: environment) {
+    static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray {
+        apply(linear, x, flags: Qwen4ExpEnvironment.flags)
+    }
+
+    static func apply(_ linear: Linear, _ x: MLXArray, environment: [String: String]) -> MLXArray {
+        apply(linear, x, flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    private static func apply(_ linear: Linear, _ x: MLXArray, flags: Qwen4ExpFlags) -> MLXArray {
+        if let y = tryMatmul(x, linear, flags: flags) {
             Qwen4ExpAffineQMMInvocation.recordNative()
             return y
         }
@@ -256,14 +248,16 @@ enum Qwen4ExpAffineQMM: Sendable {
         return apply(down, gated)
     }
 
-    static func tryMatmul(
-        _ x: MLXArray, _ linear: Linear,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> MLXArray? {
-        lock.lock()
-        let dead = disabled || !isEnabled(environment: environment)
-        lock.unlock()
-        if dead { return nil }
+    static func tryMatmul(_ x: MLXArray, _ linear: Linear) -> MLXArray? {
+        tryMatmul(x, linear, flags: Qwen4ExpEnvironment.flags)
+    }
+
+    static func tryMatmul(_ x: MLXArray, _ linear: Linear, environment: [String: String]) -> MLXArray? {
+        tryMatmul(x, linear, flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    private static func tryMatmul(_ x: MLXArray, _ linear: Linear, flags: Qwen4ExpFlags) -> MLXArray? {
+        guard flags.affineQMM, !lock.withLock({ disabled }) else { return nil }
         guard let quantized = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: quantized)) == ObjectIdentifier(QuantizedLinear.self),
             quantized.bias == nil,
@@ -289,7 +283,8 @@ enum Qwen4ExpAffineQMM: Sendable {
         let inputDim = xCompute.dim(-1)
         let tokens = xCompute.dim(-2)
         let outputDim = quantized.shape.0
-        if tokens < tokenFloor(bits: quantized.bits, environment: environment),
+        let tokenFloor = quantized.bits == 8 ? q8Floor(flags: flags) : minTokens
+        if tokens < tokenFloor,
             let y = Qwen4ExpAffineQMV.tryMatmul(
                 x: xCompute,
                 weight: packedWeight,
@@ -297,7 +292,7 @@ enum Qwen4ExpAffineQMM: Sendable {
                 biases: affineBiases,
                 bits: quantized.bits,
                 groupSize: quantized.groupSize,
-                environment: environment)
+                enabled: flags.affineQMV)
         {
             return y
         }
@@ -308,7 +303,7 @@ enum Qwen4ExpAffineQMM: Sendable {
         guard matchesGeometry(
             tokens: tokens, inputDim: inputDim, outputDim: outputDim,
             bits: quantized.bits, groupSize: quantized.groupSize,
-            environment: environment)
+            flags: flags)
         else {
             Qwen4ExpAffineQMMInvocation.recordMissGeometry()
             if tokens >= minTokens {
@@ -328,7 +323,7 @@ enum Qwen4ExpAffineQMM: Sendable {
             scales = packedScales
             kernelBiases = affineBiases
         } else {
-            guard let target = padTarget(for: outputDim, environment: environment),
+            guard let target = padTarget(for: outputDim, enabled: flags.affineInjectPad),
                 let bank = paddedInjectBank(quantized, compute: compute, targetRows: target)
             else {
                 Qwen4ExpAffineQMMInvocation.recordMissPacked()
@@ -360,7 +355,7 @@ enum Qwen4ExpAffineQMM: Sendable {
         let leading = Array(xCompute.shape.dropLast())
         let m = xCompute.size / inputDim
         let x2d = xCompute.ndim == 2 ? xCompute : xCompute.reshaped([m, inputDim])
-        let bm = tileM(bits: quantized.bits, environment: environment)
+        let bm = quantized.bits == 8 && flags.affineQ8WideTile ? wideBlockM : blockM
         let nTiles = kernelN / bn
         let mTiles = (m + bm - 1) / bm
         let outputs = kernel(

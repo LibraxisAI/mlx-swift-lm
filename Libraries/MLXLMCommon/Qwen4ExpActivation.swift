@@ -14,34 +14,47 @@ public enum Qwen4ExpActivation: Sendable {
     public static let envFlag = "DARKBLOOM_QWEN4_BF16_HIDDEN"
     public static let dtype: DType = .bfloat16
 
-    public static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
-        }
-        return true
+    public static func isEnabled() -> Bool {
+        Qwen4ExpEnvironment.flags.bf16Hidden
+    }
+
+    public static func isEnabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags.isEnabled(environment[envFlag])
     }
 
     /// No-op unless the value is float32 and the pin is on.
-    public static func keep(
-        _ x: MLXArray,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> MLXArray {
-        guard isEnabled(environment: environment), x.dtype == .float32 else { return x }
+    public static func keep(_ x: MLXArray) -> MLXArray {
+        keep(x, enabled: isEnabled())
+    }
+
+    public static func keep(_ x: MLXArray, environment: [String: String]) -> MLXArray {
+        keep(x, enabled: isEnabled(environment: environment))
+    }
+
+    private static func keep(_ x: MLXArray, enabled: Bool) -> MLXArray {
+        guard enabled, x.dtype == .float32 else { return x }
         return x.asType(dtype)
     }
 
     /// Native qmm output is `compute` (bf16). Default ON keeps it there so
     /// the residual does not round-trip back to float32. Kill restores the
     /// previous `asType(x.dtype)` contract.
+    public static func nativeOutput(_ y: MLXArray, matching x: MLXArray, compute: DType)
+        -> MLXArray
+    {
+        nativeOutput(y, matching: x, compute: compute, enabled: isEnabled())
+    }
+
     public static func nativeOutput(
-        _ y: MLXArray, matching x: MLXArray, compute: DType,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        _ y: MLXArray, matching x: MLXArray, compute: DType, environment: [String: String]
     ) -> MLXArray {
-        if isEnabled(environment: environment) {
+        nativeOutput(y, matching: x, compute: compute, enabled: isEnabled(environment: environment))
+    }
+
+    private static func nativeOutput(
+        _ y: MLXArray, matching x: MLXArray, compute: DType, enabled: Bool
+    ) -> MLXArray {
+        if enabled {
             return y.dtype == compute ? y : y.asType(compute)
         }
         return x.dtype == y.dtype ? y : y.asType(x.dtype)

@@ -453,17 +453,15 @@ public enum Qwen4ExpHyperConnectionCompile: Sendable {
         }
     }
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var compiledCalls = 0
-    nonisolated(unsafe) private static var canonicalCalls = 0
+    private static let compiledCalls = Qwen4ExpRelaxedCounter()
+    private static let canonicalCalls = Qwen4ExpRelaxedCounter()
 
-    public static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        guard MLXHardwareInfo.isCompiledDecodeSupported else { return false }
-        guard let raw = environment[envFlag]?.trimmingCharacters(in: .whitespaces).lowercased()
-        else { return true }
-        return !["0", "false", "off", "no"].contains(raw)
+    public static func isEnabled() -> Bool {
+        MLXHardwareInfo.isCompiledDecodeSupported && Qwen4ExpEnvironment.flags.hcCompile
+    }
+
+    public static func isEnabled(environment: [String: String]) -> Bool {
+        MLXHardwareInfo.isCompiledDecodeSupported && Qwen4ExpFlags.isEnabled(environment[envFlag], trimming: .whitespaces)
     }
 
     /// Widest `[1, T, hc·hidden]` shape that runs through the compiled trace.
@@ -479,22 +477,20 @@ public enum Qwen4ExpHyperConnectionCompile: Sendable {
     }
 
     static func recordCompiled() {
-        lock.withLock { compiledCalls += 1 }
+        compiledCalls.increment()
     }
 
     static func recordCanonical() {
-        lock.withLock { canonicalCalls += 1 }
+        canonicalCalls.increment()
     }
 
     public static func snapshot() -> Snapshot {
-        lock.withLock { Snapshot(compiled: compiledCalls, canonical: canonicalCalls) }
+        Snapshot(compiled: compiledCalls.load(), canonical: canonicalCalls.load())
     }
 
     public static func resetForTesting() {
-        lock.withLock {
-            compiledCalls = 0
-            canonicalCalls = 0
-        }
+        compiledCalls.reset()
+        canonicalCalls.reset()
     }
 }
 
