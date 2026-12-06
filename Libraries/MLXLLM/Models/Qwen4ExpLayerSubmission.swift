@@ -11,16 +11,23 @@ import os
 enum Qwen4ExpLayerSubmission {
     static let flag = "DARKBLOOM_QWEN4_LAYER_ASYNC"
 
-    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        environment[flag, default: "1"] == "1"
+    static let strideFlag = "DARKBLOOM_QWEN4_LAYER_ASYNC_STRIDE"
+
+    static func enabled() -> Bool {
+        Qwen4ExpEnvironment.flags.layerAsync
+    }
+
+    static func enabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags(environment: environment).layerAsync
     }
 
     static func plan(
         batchSize: Int, sequenceWidth: Int, hasEmbeddings: Bool, hasPositions: Bool,
         caches: [any CBv2AttendingLayerCache],
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]? = nil
     ) -> Plan? {
-        guard enabled(environment: environment),
+        let flags = Qwen4ExpEnvironment.flags(for: environment)
+        guard flags.layerAsync,
             (1 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(batchSize),
             (1 ... 6).contains(sequenceWidth),
             !hasEmbeddings, !hasPositions, !caches.isEmpty
@@ -29,18 +36,26 @@ enum Qwen4ExpLayerSubmission {
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        return Plan(batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native)
+        return Plan(
+            batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,
+            stride: flags.layerAsyncStride)
     }
 
     struct Plan {
         let batchSize: Int
         let sequenceWidth: Int
         let caches: [PagedLayerCache]
+        /// Submit after every `stride`-th layer (`DARKBLOOM_QWEN4_LAYER_ASYNC_STRIDE`).
+        var stride = 1
 
         /// Enqueue only the current valid layer. The engine continues to own
         /// final evaluation roots, recurrent commit, page fences and retirement.
+        /// With a `layerIndex`, layers off the stride are skipped untouched:
+        /// nothing is resolved, submitted or recorded for them. Without one,
+        /// every call submits.
         @discardableResult
-        func submit(_ hidden: MLXArray) -> Bool {
+        func submit(_ hidden: MLXArray, layerIndex: Int? = nil) -> Bool {
+            if let layerIndex, (layerIndex + 1) % max(1, stride) != 0 { return false }
             guard hidden.ndim == 3, hidden.dim(0) == batchSize, hidden.dim(1) == sequenceWidth,
                 caches.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
             else { return false }

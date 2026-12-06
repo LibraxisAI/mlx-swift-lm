@@ -129,6 +129,15 @@ final class Qwen4ExpMTPModule: Module {
         super.init()
     }
 
+    /// Compiled projections and norms of `fuseInputs`. The body reads only the
+    /// four modules named here; the trace is per shape and never retains the
+    /// module. `Module.invalidateCompiledTraces()` finds it on this module.
+    private let compiledFuse = CompiledTrace<Qwen4ExpMTPModule>(
+        state: { [$0.preFcNormEmbedding, $0.preFcNormHidden, $0.fcEmbedding, $0.fcHidden] }
+    ) { module, arguments in
+        [module.fuseProjection(tokenEmbeddings: arguments[0], hidden: arguments[1])]
+    }
+
     func fuseInputs(tokenEmbeddings: MLXArray, hiddenStates: MLXArray) -> MLXArray {
         let expectedWidth = hcCount * hiddenSize
         var hidden = hiddenStates
@@ -139,12 +148,45 @@ final class Qwen4ExpMTPModule: Module {
         precondition(
             hidden.ndim == 3 && hidden.dim(-1) == expectedWidth,
             "Qwen4 Lightning MTP expects hidden shape [batch, tokens, hc_count * hidden_size]")
+        if compilesFusion(tokenEmbeddings: tokenEmbeddings, hidden: hidden) {
+            return compiledFuse(self, [tokenEmbeddings, hidden])[0]
+        }
+        return fuseProjection(tokenEmbeddings: tokenEmbeddings, hidden: hidden)
+    }
+
+    /// The eager projections and norms, and the traced body. Shapes are
+    /// already checked; checkpoint and repair state never reach it.
+    func fuseProjection(tokenEmbeddings: MLXArray, hidden: MLXArray) -> MLXArray {
         let projectedEmbedding = fcEmbedding(preFcNormEmbedding(tokenEmbeddings))
         let streams = preFcNormHidden(hidden).reshaped(
             hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
         let projectedHidden = fcHidden(streams)
         return (projectedEmbedding.expandedDimensions(axis: -2) + projectedHidden)
             .reshaped(hidden.shape)
+    }
+
+    /// Same bypasses as the decoder feed-forward trace, decided before any
+    /// trace is looked up. Widths 1...6 at 1...`maximumCandidateRows` rows, bf16.
+    private func compilesFusion(tokenEmbeddings: MLXArray, hidden: MLXArray) -> Bool {
+        let flags = Qwen4ExpEnvironment.flags
+        guard flags.compiledFeedforward, flags.fineProfile == nil,
+            MLXHardwareInfo.isCompiledDecodeSupported, !training,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            !CBv2ForwardShapeObservation.isActive,
+            Device.defaultDevice().deviceType == .gpu,
+            hidden.dtype == .bfloat16, tokenEmbeddings.dtype == .bfloat16,
+            tokenEmbeddings.ndim == 3, tokenEmbeddings.dim(0) == hidden.dim(0),
+            tokenEmbeddings.dim(1) == hidden.dim(1), tokenEmbeddings.dim(2) == hiddenSize,
+            (1 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(hidden.dim(0)),
+            (1 ... Qwen4ExpCompiledFeedforwardCache.maximumWidth).contains(hidden.dim(1))
+        else { return false }
+        // A quantized projection with non-bf16 scales casts through a cached constant.
+        for linear in [fcEmbedding, fcHidden] {
+            if let quantized = linear as? QuantizedLinear, quantized.scales.dtype != .bfloat16 {
+                return false
+            }
+        }
+        return true
     }
 
     func callAsFunction(
