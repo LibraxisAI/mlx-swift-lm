@@ -531,6 +531,11 @@ final class Qwen4ExpGatedResidual: Module {
         return (projected.mixed, hyperInput, projected.injection)
     }
 
+    func callCanonical(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        let projected = projectCanonical(hyperInput)
+        return (projected.mixed, hyperInput, projected.injection)
+    }
+
     func mix(_ hyperInput: MLXArray) -> MLXArray {
         project(hyperInput).mixed
     }
@@ -1271,6 +1276,7 @@ final class Qwen4ExpAttention: Module {
 // MARK: - Decoder
 
 final class Qwen4ExpDecoderLayer: Module {
+    let compiledFeedforward = Qwen4ExpCompiledFeedforwardCache()
     let isLinear: Bool
     let hasPLE: Bool
 
@@ -1330,9 +1336,13 @@ final class Qwen4ExpDecoderLayer: Module {
         }
         hiddenStates = applyHyperInjection(
             branch: attnBranch, hyper: attnHyper, injection: attnInject)
-        let (mlpMixed, mlpHyper, mlpInject) = mlpHyperConnection(hiddenStates)
-        let mlpBranch = mlp(mlpMixed)
-        return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
+        return Qwen4ExpCompiledFeedforwardCache.shared.call(layer: self, input: hiddenStates)
+            ?? feedforward(hiddenStates)
+    }
+
+    func feedforward(_ h: MLXArray) -> MLXArray {
+        let (mixed, hyper, injection) = mlpHyperConnection.callCanonical(h)
+        return applyHyperInjection(branch: mlp(mixed), hyper: hyper, injection: injection)
     }
 
     func cbv2Forward(
@@ -1390,6 +1400,12 @@ final class Qwen4ExpDecoderLayer: Module {
             applyHyperInjection(branch: attnBranch, hyper: attnHyper, injection: attnInject)
         }
         P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
+        if let result = Qwen4ExpCompiledFeedforwardCache.shared.call(layer: self, input: hiddenStates) {
+            return result
+        }
+        guard P.fineMode() != nil || (P.dumpDirectory != nil && P.dumpStagesPosition != nil) else {
+            return feedforward(hiddenStates)
+        }
         let (mlpMixed, mlpHyper, mlpInject) = P.stage3("mlp_hc") {
             mlpHyperConnection(hiddenStates)
         }

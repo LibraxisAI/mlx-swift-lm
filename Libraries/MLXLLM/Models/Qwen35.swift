@@ -1920,6 +1920,26 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer, ParameterUpdateObserving {
 }
 
 extension Qwen35SparseMoeBlock {
+    func appendQwen4CompilationState(to state: inout Qwen4ExpFeedforwardCompilationState) -> Bool {
+        guard useQwen4AffineQMM, type(of: switchMLP) == SwitchGLU.self,
+            type(of: sharedExpert) == Qwen3NextMLP.self,
+            !(switchMLP.downProjection is Qwen35TensorParallelSwitchLinear)
+        else { return false }
+        state.modules += [self, switchMLP, sharedExpert]
+        for linear in [gate, sharedExpertGate, sharedExpert.gateProj, sharedExpert.upProj, sharedExpert.downProj] {
+            guard state.append(linear) else { return false }
+        }
+        // Module.items() caches these child slots and refreshes them on module replacement.
+        let children = switchMLP.items()
+        let keys = switchMLP.hasFusedGateUp ? ["gate_up_proj", "down_proj"] : ["gate_proj", "up_proj", "down_proj"]
+        for key in keys {
+            guard case .module(let child)? = children[unwrapping: key],
+                let bank = child as? SwitchLinear, state.append(bank)
+            else { return false }
+        }
+        return true
+    }
+
     /// Tensor parallel, a batched decode or verify rectangle `[B, S, H]`:
     /// each row's router, shared expert and selected experts compute exactly
     /// what that row's own call computes (`[1, S, H]`, routes unsorted below
