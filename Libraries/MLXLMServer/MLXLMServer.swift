@@ -17,4 +17,14 @@ public enum MLXLMServer {
         }
         return 65_536
     }
+
+    static func resolvedGenerationDeadline(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Duration {
+        guard let raw = environment["MLX_SERVER_MAX_GENERATION_SECONDS"],
+            let seconds = Double(raw), seconds.isFinite, seconds > 0,
+            seconds <= Double(Int64.max / 1_000_000_000)
+        else { return .seconds(180) }
+        return max(.nanoseconds(1), .seconds(seconds))
+    }
 }

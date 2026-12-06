@@ -1,6 +1,7 @@
 // 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 
 import Foundation
+import MLX
 import MLXGuidedGeneration
 import MLXLMCommon
 
@@ -70,8 +71,13 @@ actor MLXServerGuidedGeneration {
             }
         }
 
-        let template = try GrammarConstraint(
-            tokenizer: grammarTokenizer, jsonSchema: source, anyWhitespace: false)
+        let template: GrammarConstraint
+        do {
+            template = try GrammarConstraint(
+                tokenizer: grammarTokenizer, jsonSchema: source, anyWhitespace: false)
+        } catch GrammarError.invalidJSONSchema {
+            throw MLXOpenAIServiceError.invalidResponseFormatOutput("Invalid JSON schema")
+        }
         do {
             let matcher = try template.freshMatcher()
             if templates.count >= 32, let evicted = templates.keys.first {
@@ -125,35 +131,39 @@ actor MLXServerGuidedGeneration {
         input: consuming LMInput,
         parameters: GenerateParameters,
         constraint: RequestGrammar
-    ) -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
+    ) -> (AsyncThrowingStream<MLXServerGenerationEvent, Error>, Task<Void, Never>) {
         let input = SendableBox(input)
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    let info = try await model.perform { context in
-                        try Task.checkCancellation()
-                        return try runSerial(
-                            input: input.consume(), context: context, parameters: parameters,
-                            constraint: constraint
-                        ) { chunk in
-                            guard !Task.isCancelled else { return false }
-                            if case .terminated = continuation.yield(
-                                .parsed(.init(content: chunk, reasoningContent: nil)))
-                            {
-                                return false
-                            }
-                            return true
-                        }
-                    }
+        let (stream, continuation) = AsyncThrowingStream<MLXServerGenerationEvent, Error>
+            .makeStream()
+        let task = Task {
+            do {
+                let info = try await model.perform { context in
                     try Task.checkCancellation()
-                    continuation.yield(.info(info))
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+                    defer { Stream.defaultStream.synchronize() }
+                    return try runSerial(
+                        input: input.consume(), context: context, parameters: parameters,
+                        constraint: constraint
+                    ) { chunk in
+                        guard !Task.isCancelled else { return false }
+                        if case .terminated = continuation.yield(
+                            .parsed(.init(content: chunk, reasoningContent: nil)))
+                        {
+                            return false
+                        }
+                        return true
+                    }
                 }
+                try Task.checkCancellation()
+                continuation.yield(.info(info))
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
             }
-            continuation.onTermination = { _ in task.cancel() }
         }
+        continuation.onTermination = { termination in
+            if case .cancelled = termination { task.cancel() }
+        }
+        return (stream, task)
     }
 
     private static func runSerial(
@@ -181,6 +191,9 @@ actor MLXServerGuidedGeneration {
         } catch GuidedGenerationError.incompleteOutput {
             generated = maxTokens
             reason = "length"
+        } catch is GuidedGenerationError {
+            throw MLXOpenAIServiceError.invalidResponseFormatOutput(
+                "The generation stopped before satisfying the grammar")
         }
         let end = clock.now
         return .init(

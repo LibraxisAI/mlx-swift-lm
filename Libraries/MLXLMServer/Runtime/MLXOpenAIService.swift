@@ -1,9 +1,10 @@
 // Copyright © 2026 Eigen Labs Inc.
 
 import Foundation
+import Hummingbird
 import MLXLMCommon
 
-public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
+public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPResponseError {
     case responseNotFound(String)
     case embeddingsNotConfigured
     case transcriptionsNotConfigured
@@ -14,6 +15,48 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
     /// thinking. Not a malformed answer; fixed text that names no request
     /// content.
     case responseFormatCutOffByMaxTokens
+
+    public var status: HTTPResponse.Status { httpError.status }
+
+    public func response(from request: Request, context: some RequestContext) throws -> Response {
+        let error = httpError
+        var response = try context.responseEncoder.encode(
+            error.body, from: request, context: context)
+        response.status = error.status
+        return response
+    }
+
+    private var httpError: (status: HTTPResponse.Status, body: OpenAIErrorResponse) {
+        let status: HTTPResponse.Status
+        let code: String
+        let message: String
+        switch self {
+        case .responseNotFound:
+            (status, code, message) = (.notFound, "response_not_found", "Response was not found.")
+        case .responseFormatCutOffByMaxTokens:
+            (status, code, message) = (
+                .unprocessableContent, "response_format_cut_off_by_max_tokens",
+                "The structured response was cut off by the output token limit."
+            )
+        case .invalidResponseFormatOutput:
+            (status, code, message) = (
+                .unprocessableContent, "invalid_response_format_output",
+                "Generated output did not satisfy response_format."
+            )
+        case .multipleToolCallsNotAllowed:
+            (status, code, message) = (
+                .unprocessableContent, "multiple_tool_calls_not_allowed",
+                "Generated output contained multiple tool calls while parallel_tool_calls was false."
+            )
+        case .embeddingsNotConfigured:
+            (status, code, message) = (.notImplemented, "not_configured", "Embeddings are not configured.")
+        case .transcriptionsNotConfigured:
+            (status, code, message) = (
+                .notImplemented, "not_configured", "Transcriptions are not configured."
+            )
+        }
+        return (status, .init(message: message, type: "invalid_request_error", code: code))
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -52,6 +95,13 @@ public struct MLXOpenAIService: Sendable {
         var usage: OpenAIUsage?
         var reasoningTokens: Int?
         var finishReason = "stop"
+        var guardStoppedGeneration = false
+    }
+
+    private struct GuardedResponseTerminalEvent: Encodable {
+        let type = "response.incomplete"
+        let sequence_number: Int
+        let response: OpenAIResponse
     }
 
     private let engine: any MLXServerEngine
@@ -134,13 +184,15 @@ public struct MLXOpenAIService: Sendable {
         // Chat streams relay calls as OpenAI `tool_calls` fragments while they
         // are generated; the other surfaces still receive complete calls.
         generationRequest.streamToolCallDeltas = true
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let generation = try await MLXServerGenerationGuard.start(
+            engine: engine, request: generationRequest)
         let id = idProvider("chatcmpl")
         let created = Int(Date().timeIntervalSince1970)
         let includeUsage = request.streamOptions?.includeUsage == true
 
         return AsyncThrowingStream { continuation in
             let task = Task {
+                defer { generation.cancel() }
                 var usage: OpenAIUsage?
                 var finishReason = "stop"
                 var nextToolCallIndex = 0
@@ -229,7 +281,12 @@ public struct MLXOpenAIService: Sendable {
                             )
                         )
                     }
-                    for try await event in stream {
+                    for try await guardedEvent in generation.events {
+                        try Task.checkCancellation()
+                        guard case .output(let event) = guardedEvent else {
+                            finishReason = "length"
+                            continue
+                        }
                         switch event {
                         case .logprobs(let entries):
                             logprobs.append(entries)
@@ -294,6 +351,7 @@ public struct MLXOpenAIService: Sendable {
                         }
                     }
 
+                    try Task.checkCancellation()
                     for parsed in reasoningParser.finish() {
                         try emitParsed(parsed)
                     }
@@ -351,8 +409,11 @@ public struct MLXOpenAIService: Sendable {
                     }
                 }
             }
-            continuation.onTermination = { _ in
-                task.cancel()
+            continuation.onTermination = { termination in
+                if case .cancelled = termination {
+                    generation.cancel()
+                    task.cancel()
+                }
             }
         }
     }
@@ -365,18 +426,33 @@ public struct MLXOpenAIService: Sendable {
             request.chatCompletionRequest)
         let reasoningParser = responseReasoningParser(for: request)
         generationRequest.reasoningParser = reasoningParser
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let generation = try await MLXServerGenerationGuard.start(
+            engine: engine, request: generationRequest)
         return AsyncThrowingStream { continuation in
             let task = Task {
+                defer { generation.cancel() }
                 var responseRequest = request
                 responseRequest.model = responseModelName(for: request.model)
                 var writer = ResponsesStreamWriter(request: responseRequest, idProvider: idProvider)
                 var parser = StreamingReasoningParser(format: reasoningParser)
+                var lastInfo: ServerGenerationInfo?
+                var guardStoppedGeneration = false
+                var sentFrames = 0
+
+                func emit(_ frames: [String]) {
+                    sentFrames += frames.count
+                    for frame in frames { continuation.yield(frame) }
+                }
+
                 do {
                     try writer.start()
-                    for frame in writer.takeFrames() { continuation.yield(frame) }
-                    for try await event in stream {
+                    emit(writer.takeFrames())
+                    for try await guardedEvent in generation.events {
                         try Task.checkCancellation()
+                        guard case .output(let event) = guardedEvent else {
+                            guardStoppedGeneration = true
+                            continue
+                        }
                         switch event {
                         case .logprobs: break
                         case .content(let text):
@@ -393,16 +469,35 @@ public struct MLXOpenAIService: Sendable {
                                 try writer.append(call)
                             }
                         case .info(let info):
+                            lastInfo = info
                             writer.update(info)
                         }
-                        for frame in writer.takeFrames() { continuation.yield(frame) }
+                        emit(writer.takeFrames())
                     }
                     try Task.checkCancellation()
                     for parsed in parser.finish() { try writer.append(parsed) }
-                    let response = try writer.finish()
+                    if guardStoppedGeneration {
+                        var info = lastInfo ?? .init(
+                            promptTokens: 0, completionTokens: 0, promptTime: 0,
+                            generationTime: 0, stopReason: "length")
+                        info.stopReason = "length"
+                        writer.update(info)
+                    }
+                    var response = try writer.finish()
+                    var frames = writer.takeFrames()
+                    if guardStoppedGeneration {
+                        // Keep item framing and finalize the response as incomplete even after a tool call.
+                        response.status = .incomplete
+                        response.incompleteDetails = .init(reason: "max_output_tokens")
+                        if lastInfo == nil { response.usage = nil }
+                        let event = GuardedResponseTerminalEvent(
+                            sequence_number: sentFrames + frames.count - 1, response: response)
+                        frames[frames.count - 1] = "event: \(event.type)\n"
+                            + (try ServerSentEventEncoder.encode(event))
+                    }
                     if request.store != false { await responseStore.save(response) }
                     if let usage = response.usage { await metrics.recordUsage(usage.chatUsage) }
-                    for frame in writer.takeFrames() { continuation.yield(frame) }
+                    emit(frames)
                     continuation.yield(ServerSentEventEncoder.done)
                     continuation.finish()
                 } catch {
@@ -422,7 +517,12 @@ public struct MLXOpenAIService: Sendable {
                     }
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { termination in
+                if case .cancelled = termination {
+                    generation.cancel()
+                    task.cancel()
+                }
+            }
         }
     }
 
@@ -525,10 +625,18 @@ public struct MLXOpenAIService: Sendable {
         request: OpenAIChatCompletionRequest
     ) async throws -> CollectedChatOutput {
         let generationRequest = try OpenAIRequestValidation.preparedRequest(request)
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let generation = try await MLXServerGenerationGuard.start(
+            engine: engine, request: generationRequest)
+        defer { generation.cancel() }
         var output = CollectedChatOutput()
 
-        for try await event in stream {
+        for try await guardedEvent in generation.events {
+            try Task.checkCancellation()
+            guard case .output(let event) = guardedEvent else {
+                output.guardStoppedGeneration = true
+                output.finishReason = "length"
+                continue
+            }
             switch event {
             case .logprobs(let entries):
                 output.logprobs.append(entries)
@@ -573,6 +681,7 @@ public struct MLXOpenAIService: Sendable {
             }
         }
 
+        try Task.checkCancellation()
         return output
     }
 
@@ -588,7 +697,7 @@ public struct MLXOpenAIService: Sendable {
             : ReasoningParser(format: chatReasoningParser(for: request))
                 .parse(output.content)
         let content: String
-        if output.toolCalls.isEmpty {
+        if output.toolCalls.isEmpty, !output.guardStoppedGeneration {
             do {
                 content = try OpenAIResponseFormatSupport.normalizedContent(
                     parsed.content,
@@ -629,7 +738,8 @@ public struct MLXOpenAIService: Sendable {
     ) throws -> OpenAIResponse {
         let parsed = responseParsedOutput(for: request, output: output)
         let incomplete =
-            output.toolCalls.isEmpty && ["length", "content_filter"].contains(output.finishReason)
+            output.guardStoppedGeneration
+            || (output.toolCalls.isEmpty && ["length", "content_filter"].contains(output.finishReason))
         let content: String
         if output.toolCalls.isEmpty, !incomplete {
             content = try OpenAIResponseFormatSupport.normalizedContent(

@@ -265,14 +265,8 @@ public enum MLXServerApplication {
                         try await service.createEmbedding(request: embeddingRequest)
                     )
                 } catch MLXOpenAIServiceError.embeddingsNotConfigured {
-                    return try jsonResponse(
-                        OpenAIErrorResponse(
-                            message: MLXOpenAIServiceError.embeddingsNotConfigured.localizedDescription,
-                            type: "unsupported_endpoint",
-                            code: "embeddings_not_configured"
-                        ),
-                        status: .notImplemented
-                    )
+                    return try MLXOpenAIServiceError.embeddingsNotConfigured.response(
+                        from: request, context: context)
                 }
             }
         router.post("/v1/embeddings", use: handler)
@@ -286,7 +280,7 @@ public enum MLXServerApplication {
     ) {
         let handler:
             @Sendable (Request, BasicRequestContext) async throws -> Response =
-            { request, _ in
+            { request, context in
                 let boundary = try MultipartFormParser.boundary(
                     fromContentType: request.headers[.contentType])
                 let body = try await collectBody(request, upTo: MultipartFormParser.maxBytes)
@@ -305,15 +299,8 @@ public enum MLXServerApplication {
                         return try jsonResponse(transcription.verboseResponse())
                     }
                 } catch MLXOpenAIServiceError.transcriptionsNotConfigured {
-                    return try jsonResponse(
-                        OpenAIErrorResponse(
-                            message: MLXOpenAIServiceError.transcriptionsNotConfigured
-                                .localizedDescription,
-                            type: "unsupported_endpoint",
-                            code: "transcriptions_not_configured"
-                        ),
-                        status: .notImplemented
-                    )
+                    return try MLXOpenAIServiceError.transcriptionsNotConfigured.response(
+                        from: request, context: context)
                 }
             }
         router.post("/v1/audio/transcriptions", use: handler)

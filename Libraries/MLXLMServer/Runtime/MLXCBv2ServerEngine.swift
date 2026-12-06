@@ -419,7 +419,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             let format = context.configuration.toolCallFormat ?? .json
             if request.responseFormat?.requiresJSONOutput == true {
                 guard let primaryEOS = context.tokenizer.eosTokenId else {
-                    throw MLXCBv2ServerEngineError.missingEOSToken
+                    throw MLXOpenAIServiceError.invalidResponseFormatOutput(
+                        "Structured output requires a tokenizer with an end-of-sequence token")
                 }
                 let constraint = try await guided.tokenConstraint(
                     for: request.responseFormat,

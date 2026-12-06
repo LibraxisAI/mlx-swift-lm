@@ -224,32 +224,37 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 executionGate.release()
             }
         }
+        try Task.checkCancellation()
 
         if let constraint = guidedConstraint {
-            let guidedStream = MLXServerGuidedGeneration.serialStream(
+            let (guidedStream, generationTask) = MLXServerGuidedGeneration.serialStream(
                 model: model, input: input, parameters: parameters,
                 constraint: constraint)
             let gate = executionGate
             gateTransferred = true
             return AsyncThrowingStream { continuation in
                 let task = Task {
-                    defer {
-                        if carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
-                            MLX.Memory.clearCache()
-                        }
-                        gate.release()
-                    }
+                    var failure: (any Error)? = nil
                     do {
                         for try await event in guidedStream {
+                            try Task.checkCancellation()
                             continuation.yield(event)
                         }
-                        continuation.finish()
+                        try Task.checkCancellation()
                     } catch {
-                        continuation.finish(throwing: error)
+                        failure = error
                     }
+                    generationTask.cancel()
+                    await generationTask.value
+                    if carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                        MLX.Memory.clearCache()
+                    }
+                    gate.release()
+                    continuation.finish(throwing: failure)
                 }
                 continuation.onTermination = { _ in
                     task.cancel()
+                    generationTask.cancel()
                 }
             }
         }
@@ -287,6 +292,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 cachedPrefixLength: hitCount,
                 minCheckpointTokens: promptCache.minCheckpointTokens
             )
+            try Task.checkCancellation()
             let (cachedStream, cachedTask, extraPrefillTime) = try await generateWithPrefixCache(
                 input: input,
                 promptTokens: promptTokens,
