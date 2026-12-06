@@ -276,8 +276,8 @@ public enum MLXServerApplication {
                     return try jsonResponse(
                         OpenAIErrorResponse(
                             message: MLXOpenAIServiceError.embeddingsNotConfigured.localizedDescription,
-                            type: "unsupported_endpoint",
-                            code: "embeddings_not_configured"
+                            type: "invalid_request_error",
+                            code: "not_configured"
                         ),
                         status: .notImplemented
                     )
@@ -317,8 +317,8 @@ public enum MLXServerApplication {
                         OpenAIErrorResponse(
                             message: MLXOpenAIServiceError.transcriptionsNotConfigured
                                 .localizedDescription,
-                            type: "unsupported_endpoint",
-                            code: "transcriptions_not_configured"
+                            type: "invalid_request_error",
+                            code: "not_configured"
                         ),
                         status: .notImplemented
                     )
