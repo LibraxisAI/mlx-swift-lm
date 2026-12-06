@@ -658,6 +658,18 @@ public struct OpenAIReasoningConfig: Codable, Sendable, Equatable {
     }
 }
 
+public struct OpenAIChatTemplateKwargs: Codable, Sendable, Equatable {
+    public var enableThinking: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case enableThinking = "enable_thinking"
+    }
+
+    public init(enableThinking: Bool? = nil) {
+        self.enableThinking = enableThinking
+    }
+}
+
 public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     public var model: String
     public var messages: [OpenAIChatMessage]
@@ -667,6 +679,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     public var toolCallParser: String?
     public var reasoningParser: ReasoningParserFormat?
     public var reasoning: OpenAIReasoningConfig?
+    public var chatTemplateKwargs: OpenAIChatTemplateKwargs?
     public var responseFormat: OpenAIResponseFormat?
     public var stream: Bool?
     public var temperature: Float?
@@ -695,6 +708,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         case toolCallParser = "tool_call_parser"
         case reasoningParser = "reasoning_parser"
         case reasoning
+        case chatTemplateKwargs = "chat_template_kwargs"
         case responseFormat = "response_format"
         case stream
         case temperature
@@ -720,6 +734,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         toolCallParser: String? = nil,
         reasoningParser: ReasoningParserFormat? = nil,
         reasoning: OpenAIReasoningConfig? = nil,
+        chatTemplateKwargs: OpenAIChatTemplateKwargs? = nil,
         responseFormat: OpenAIResponseFormat? = nil,
         stream: Bool? = nil,
         temperature: Float? = nil,
@@ -743,6 +758,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         self.toolCallParser = toolCallParser
         self.reasoningParser = reasoningParser
         self.reasoning = reasoning
+        self.chatTemplateKwargs = chatTemplateKwargs
         self.responseFormat = responseFormat
         self.stream = stream
         self.temperature = temperature

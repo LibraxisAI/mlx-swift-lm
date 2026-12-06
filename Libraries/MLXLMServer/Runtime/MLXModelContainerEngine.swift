@@ -611,22 +611,22 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         _ = try reasoningEffort(for: request)
     }
 
-    /// Chat-template variables derived from the reasoning controls.
-    ///
-    /// Structured output (`json_object` / `json_schema`) is enforced by a grammar from
-    /// the first generated token, so a thinking channel opened by the template would
-    /// collide with it. Observed on Gemma-4-26B: with thinking enabled, a strict
-    /// `json_schema` request looped inside the first string until the token ceiling
-    /// (0/2 valid, 146 s); with thinking disabled it was 2/2 valid in under 2 s.
-    /// Guided requests therefore always render the template without thinking.
     static func chatTemplateContext(
         for request: OpenAIChatCompletionRequest
     ) throws -> [String: any Sendable]? {
-        let effort = try reasoningEffort(for: request)
-        if request.responseFormat?.requiresJSONOutput == true {
-            return ["enable_thinking": false, "reasoning_effort": "none"]
-        }
+        let effort = try effectiveReasoningEffort(for: request)
         return effort.map { ["enable_thinking": $0 != "none", "reasoning_effort": $0] }
+    }
+
+    static func effectiveReasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {
+        let effort = try reasoningEffort(for: request)
+        // Guided generation applies its grammar from the first output token.
+        if request.responseFormat?.requiresJSONOutput == true
+            || request.chatTemplateKwargs?.enableThinking == false
+        {
+            return "none"
+        }
+        return effort
     }
 
     static func reasoningEffort(for request: OpenAIChatCompletionRequest) throws -> String? {
