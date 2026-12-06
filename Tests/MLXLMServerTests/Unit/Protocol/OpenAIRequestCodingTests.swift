@@ -175,7 +175,7 @@ extension UnitTests {
         func generationParametersUseTheDefaults() {
             let defaults = OpenAIChatCompletionRequest(model: "m", messages: [])
                 .generationParameters
-            #expect(defaults.maxTokens == nil)
+            #expect(defaults.maxTokens == MLXLMServer.resolvedOutputTokenLimit(nil))
             #expect(defaults.temperature == 0.6)
             #expect(defaults.topP == 1.0)
             #expect(defaults.topK == 0)

@@ -64,6 +64,39 @@ struct ServerAntiWedgeAndPrefixCacheTests {
         }
     }
 
+    @Test("degenerate non-streaming repetition loop terminates cleanly with status incomplete")
+    func repetitionLoopTerminatesWithoutWedging() async throws {
+        let app = MLXServerApplication.buildApplication(
+            service: MLXOpenAIService(engine: LoopingStubEngine()),
+            host: "127.0.0.1",
+            port: 0
+        )
+        let body = #"""
+            {
+              "model": "stub",
+              "input": "describe gradient",
+              "stream": false
+            }
+            """#
+        try await app.test(.router) { client in
+            try await client.execute(
+                uri: "/v1/responses",
+                method: .post,
+                headers: [.contentType: "application/json"],
+                body: ByteBuffer(string: body)
+            ) { response in
+                #expect(response.status == .ok)
+                let payload = try #require(
+                    try JSONSerialization.jsonObject(with: Data(buffer: response.body))
+                        as? [String: Any]
+                )
+                #expect(payload["status"] as? String == "incomplete")
+                let details = payload["incomplete_details"] as? [String: Any]
+                #expect(details?["reason"] as? String == "max_output_tokens")
+            }
+        }
+    }
+
     @Test("omitted max_tokens resolves to finite cap and chat_template_kwargs.enable_thinking=false suppresses reasoning")
     func omittedMaxTokensAndChatTemplateKwargs() throws {
         let raw = #"""
@@ -140,66 +173,75 @@ struct ServerAntiWedgeAndPrefixCacheTests {
     }
 }
 
-private final class ImmediateStubEngine: MLXServerEngine, Sendable {
-    func loadedModels() async -> [String] { ["stub"] }
+private struct ImmediateStubEngine: MLXServerEngine {
+    func availableModels() async throws -> [MLXServerModel] { [.init(id: "stub")] }
     func streamChatCompletion(request: OpenAIChatCompletionRequest) async throws
-        -> AsyncThrowingStream<MLXServerChatStreamEvent, Error>
+        -> AsyncThrowingStream<MLXServerGenerationEvent, Error>
     {
         AsyncThrowingStream { continuation in
             continuation.yield(.content("{\"ok\":true}"))
             continuation.yield(
                 .info(
-                    MLXServerGenerationInfo(
-                        promptTokenCount: 4,
-                        generationTokenCount: 3,
-                        tokensPerSecond: 50,
-                        stopReason: .stop
+                    .init(
+                        promptTokens: 4,
+                        completionTokens: 3,
+                        promptTime: 0.01,
+                        generationTime: 0.01,
+                        stopReason: "stop"
                     )
                 )
             )
             continuation.finish()
         }
     }
-    func streamTextCompletion(request: OpenAICompletionRequest) async throws
-        -> AsyncThrowingStream<MLXServerChatStreamEvent, Error>
-    {
-        try await streamChatCompletion(
-            request: OpenAIChatCompletionRequest(
-                model: request.model,
-                messages: [OpenAIChatMessage(role: .user, content: .text(request.promptText))]
-            )
-        )
-    }
+    func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse { .init(tokens: [1]) }
+    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse { .init(text: "ok") }
+    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse { .init(tokens: [1]) }
 }
 
-private final class TruncatedJSONStubEngine: MLXServerEngine, Sendable {
-    func loadedModels() async -> [String] { ["stub"] }
+private struct TruncatedJSONStubEngine: MLXServerEngine {
+    func availableModels() async throws -> [MLXServerModel] { [.init(id: "stub")] }
     func streamChatCompletion(request: OpenAIChatCompletionRequest) async throws
-        -> AsyncThrowingStream<MLXServerChatStreamEvent, Error>
+        -> AsyncThrowingStream<MLXServerGenerationEvent, Error>
     {
         AsyncThrowingStream { continuation in
             continuation.yield(.content("{\"incomplete\":"))
             continuation.yield(
                 .info(
-                    MLXServerGenerationInfo(
-                        promptTokenCount: 4,
-                        generationTokenCount: 8,
-                        tokensPerSecond: 50,
-                        stopReason: .maxTokens
+                    .init(
+                        promptTokens: 4,
+                        completionTokens: 8,
+                        promptTime: 0.01,
+                        generationTime: 0.01,
+                        stopReason: "length"
                     )
                 )
             )
             continuation.finish()
         }
     }
-    func streamTextCompletion(request: OpenAICompletionRequest) async throws
-        -> AsyncThrowingStream<MLXServerChatStreamEvent, Error>
+    func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse { .init(tokens: [1]) }
+    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse { .init(text: "ok") }
+    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse { .init(tokens: [1]) }
+}
+
+private struct LoopingStubEngine: MLXServerEngine {
+    func availableModels() async throws -> [MLXServerModel] { [.init(id: "stub")] }
+    func streamChatCompletion(request: OpenAIChatCompletionRequest) async throws
+        -> AsyncThrowingStream<MLXServerGenerationEvent, Error>
     {
-        try await streamChatCompletion(
-            request: OpenAIChatCompletionRequest(
-                model: request.model,
-                messages: [OpenAIChatMessage(role: .user, content: .text(request.promptText))]
-            )
-        )
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                for _ in 0 ..< 500 {
+                    if Task.isCancelled { break }
+                    continuation.yield(.content("Repeated gradient analysis line.\n"))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
+    func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse { .init(tokens: [1]) }
+    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse { .init(text: "ok") }
+    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse { .init(tokens: [1]) }
 }
