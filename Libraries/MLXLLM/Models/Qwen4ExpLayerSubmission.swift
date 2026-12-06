@@ -11,16 +11,27 @@ import os
 enum Qwen4ExpLayerSubmission {
     static let flag = "DARKBLOOM_QWEN4_LAYER_ASYNC"
 
-    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        environment[flag, default: "1"] == "1"
+    static func enabled() -> Bool { Qwen4ExpEnvironment.flags.layerAsync }
+
+    static func enabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags(environment: environment).layerAsync
     }
 
     static func plan(
         batchSize: Int, sequenceWidth: Int, hasEmbeddings: Bool, hasPositions: Bool,
         caches: [any CBv2AttendingLayerCache],
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]
     ) -> Plan? {
-        guard enabled(environment: environment),
+        plan(
+            batchSize: batchSize, sequenceWidth: sequenceWidth, hasEmbeddings: hasEmbeddings,
+            hasPositions: hasPositions, caches: caches, flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    static func plan(
+        batchSize: Int, sequenceWidth: Int, hasEmbeddings: Bool, hasPositions: Bool,
+        caches: [any CBv2AttendingLayerCache], flags: Qwen4ExpFlags = Qwen4ExpEnvironment.flags
+    ) -> Plan? {
+        guard flags.layerAsync,
             (1 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(batchSize),
             (1 ... 6).contains(sequenceWidth),
             !hasEmbeddings, !hasPositions, !caches.isEmpty
@@ -29,19 +40,23 @@ enum Qwen4ExpLayerSubmission {
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        return Plan(batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native)
+        return Plan(
+            batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,
+            stride: flags.layerAsyncStride)
     }
 
     struct Plan {
         let batchSize: Int
         let sequenceWidth: Int
         let caches: [PagedLayerCache]
+        let stride: Int
 
         /// Enqueue only the current valid layer. The engine continues to own
         /// final evaluation roots, recurrent commit, page fences and retirement.
         @discardableResult
-        func submit(_ hidden: MLXArray) -> Bool {
-            guard hidden.ndim == 3, hidden.dim(0) == batchSize, hidden.dim(1) == sequenceWidth,
+        func submit(_ hidden: MLXArray, layerIndex: Int = 0) -> Bool {
+            guard (layerIndex + 1).isMultiple(of: stride),
+                hidden.ndim == 3, hidden.dim(0) == batchSize, hidden.dim(1) == sequenceWidth,
                 caches.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
             else { return false }
             // Chained decode can reference unfilled host-backed PLE inputs.
@@ -52,7 +67,8 @@ enum Qwen4ExpLayerSubmission {
                 return false
             }
             asyncEval(hidden)
-            Qwen4ExpLayerSubmissionInvocation.record(batchSize: batchSize, width: sequenceWidth)
+            Qwen4ExpLayerSubmissionInvocation.record(
+                batchSize: batchSize, width: sequenceWidth, layerIndex: layerIndex)
             return true
         }
     }
@@ -68,7 +84,7 @@ public enum Qwen4ExpLayerSubmissionInvocation: Sendable {
     private static let overflowLock = NSLock()
     nonisolated(unsafe) private static var overflow: [Int: Int] = [:]
 
-    static func record(batchSize: Int = 1, width: Int) {
+    static func record(batchSize: Int = 1, width: Int, layerIndex: Int = 0) {
         let total = calls.increment()
         let count: Int
         if (1 ... counts.count).contains(batchSize) {
@@ -81,7 +97,7 @@ public enum Qwen4ExpLayerSubmissionInvocation: Sendable {
         }
         if (total == 1 || count == 1) && Qwen4ExpEnvironment.flags.layerAsyncDiagnostics {
             logger.info(
-                "qwen4_layer_async first_submitted_layer=1 batch=\(batchSize, privacy: .public) width=\(width, privacy: .public)"
+                "qwen4_layer_async first_submitted_layer=\(layerIndex + 1, privacy: .public) batch=\(batchSize, privacy: .public) width=\(width, privacy: .public)"
             )
         }
     }

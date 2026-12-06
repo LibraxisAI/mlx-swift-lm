@@ -108,6 +108,12 @@ final class Qwen4ExpMTPModule: Module {
     @ModuleInfo(key: "layers") var layers: [Qwen4ExpDecoderLayer]
     @ModuleInfo(key: "hyper_connection_mixer") var hyperConnectionMixer: Qwen4ExpGatedResidual
 
+    private let compiledInputFusion = CompiledTrace<Qwen4ExpMTPModule>(
+        state: { [$0.preFcNormEmbedding, $0.preFcNormHidden, $0.fcEmbedding, $0.fcHidden] }
+    ) { module, inputs in
+        [module.projectInputs(tokenEmbeddings: inputs[0], hidden: inputs[1])]
+    }
+
     init(_ args: Qwen4ExpTextConfiguration) throws {
         self.hiddenSize = args.hiddenSize
         self.hcCount = args.hcCount
@@ -139,6 +145,21 @@ final class Qwen4ExpMTPModule: Module {
         precondition(
             hidden.ndim == 3 && hidden.dim(-1) == expectedWidth,
             "Qwen4 Lightning MTP expects hidden shape [batch, tokens, hc_count * hidden_size]")
+        if Qwen4ExpEnvironment.flags.compiledFeedforward,
+            MLXHardwareInfo.isCompiledDecodeSupported, Device.defaultDevice().deviceType == .gpu,
+            !training, Qwen4ExpDecodeProfile.fineMode() == nil,
+            !CBv2ForwardShapeObservation.isActive, !Qwen35BatchDecodeProjection.applies(hidden),
+            hidden.dtype == .bfloat16, tokenEmbeddings.dtype == .bfloat16,
+            tokenEmbeddings.ndim == 3, tokenEmbeddings.dim(2) == hiddenSize,
+            tokenEmbeddings.dim(0) == hidden.dim(0), tokenEmbeddings.dim(1) == hidden.dim(1),
+            Qwen4ExpCompiledFeedforwardCache.admitsShape(rows: hidden.dim(0), width: hidden.dim(1))
+        {
+            return compiledInputFusion(self, [tokenEmbeddings, hidden])[0]
+        }
+        return projectInputs(tokenEmbeddings: tokenEmbeddings, hidden: hidden)
+    }
+
+    private func projectInputs(tokenEmbeddings: MLXArray, hidden: MLXArray) -> MLXArray {
         let projectedEmbedding = fcEmbedding(preFcNormEmbedding(tokenEmbeddings))
         let streams = preFcNormHidden(hidden).reshaped(
             hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
@@ -371,6 +392,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
+        assistant.mtp.train(false)
         eval(assistant.mtp)
         return assistant
     }
