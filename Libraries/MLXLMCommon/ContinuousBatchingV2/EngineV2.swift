@@ -32,6 +32,7 @@ final class CBv2EngineGauges: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: CBv2CapacitySnapshot
     private var pendingSubmits = 0
+    private var stepTelemetry = CBv2StepTelemetrySnapshot()
 
     init(
         kvBytesCapacity: Int, kvBytesBackendCapacity: Int = 0, kvBytesReserved: Int = 0,
@@ -52,6 +53,16 @@ final class CBv2EngineGauges: @unchecked Sendable {
         lock.lock()
         snapshot = newValue
         lock.unlock()
+    }
+
+    func updateStepTelemetry(_ newValue: CBv2StepTelemetrySnapshot) {
+        lock.lock()
+        stepTelemetry = newValue
+        lock.unlock()
+    }
+
+    func readStepTelemetry() -> CBv2StepTelemetrySnapshot {
+        lock.withLock { stepTelemetry }
     }
 
     func read() -> CBv2CapacitySnapshot {
@@ -222,6 +233,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         get { loop.onStepWedge }
         set { loop.onStepWedge = newValue }
     }
+    /// Rolling step timings, throughput and TTFT, published by the engine
+    /// thread after every step. Lock read only; no device work.
+    public func stepTelemetry() -> CBv2StepTelemetrySnapshot { gauges.readStepTelemetry() }
     /// Telemetry/test hooks.
     public var stepCount: Int { loop.stepCount }
     public var chainedStepCount: Int { loop.chainedStepCount }

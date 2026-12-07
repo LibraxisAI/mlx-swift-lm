@@ -1723,3 +1723,208 @@ package protocol MiMoV26BlockBatchAllocatingModel: AnyObject {
     var cbv2MiMoBlockBatchLayerCount: Int? { get }
     func cbv2TryInstallBlockBatchBudget(_ budget: MiMoV26BlockBatchBudget) -> Bool
 }
+
+// MARK: - Step telemetry (mlx.telemetry.v1)
+
+/// Rolling host-clock step telemetry. Built from three monotonic host reads
+/// per step (launch, post-`asyncEval` submit, readback done); never a device sync.
+///
+/// With chained decode, `gpuEvalWaitMs` of step N also covers the host build
+/// of step N+1, because both overlap one GPU stream.
+public struct CBv2StepTelemetrySnapshot: Sendable, Equatable {
+    /// EWMA (alpha 0.2) of launch → post-submit host time.
+    public var graphBuildMs: Double
+    /// EWMA (alpha 0.2) of post-submit → readback-done time.
+    public var gpuEvalWaitMs: Double
+    /// EWMA (alpha 0.2) of launch → readback-done time.
+    public var stepWallMs: Double
+    /// Decode tokens over non-overlapping busy time of the last 128 steps.
+    public var decodeTokPerS: Double
+    /// Prompt tokens over non-overlapping busy time of the last 128 steps.
+    public var prefillTokPerS: Double
+    /// Enqueue → first confirmed token, last request and over the last 128.
+    public var ttftMsLast: Double
+    public var ttftMsP50: Double
+    public var ttftMsP95: Double
+    public var stepsExecuted: Int
+    public var chainedDecodeSteps: Int
+    /// `DispatchTime` uptime of the last launch or finalize. 0 before any step.
+    public var lastStepProgressUptimeNanos: UInt64
+
+    public init(
+        graphBuildMs: Double = 0, gpuEvalWaitMs: Double = 0, stepWallMs: Double = 0,
+        decodeTokPerS: Double = 0, prefillTokPerS: Double = 0,
+        ttftMsLast: Double = 0, ttftMsP50: Double = 0, ttftMsP95: Double = 0,
+        stepsExecuted: Int = 0, chainedDecodeSteps: Int = 0,
+        lastStepProgressUptimeNanos: UInt64 = 0
+    ) {
+        self.graphBuildMs = graphBuildMs
+        self.gpuEvalWaitMs = gpuEvalWaitMs
+        self.stepWallMs = stepWallMs
+        self.decodeTokPerS = decodeTokPerS
+        self.prefillTokPerS = prefillTokPerS
+        self.ttftMsLast = ttftMsLast
+        self.ttftMsP50 = ttftMsP50
+        self.ttftMsP95 = ttftMsP95
+        self.stepsExecuted = stepsExecuted
+        self.chainedDecodeSteps = chainedDecodeSteps
+        self.lastStepProgressUptimeNanos = lastStepProgressUptimeNanos
+    }
+}
+
+/// Single-writer (engine queue) step window behind `CBv2StepTelemetrySnapshot`.
+/// Every update is O(1); percentiles are recomputed only when a TTFT arrives.
+struct CBv2StepTelemetryWindow {
+    static let capacity = 128
+    static let alpha = 0.2
+
+    private struct Sample {
+        var busyNanos: UInt64
+        var decodeTokens: Int
+        var prefillTokens: Int
+    }
+
+    private var samples: [Sample] = []
+    private var nextSample = 0
+    private var decodeTokens = 0
+    private var decodeBusyNanos: UInt64 = 0
+    private var prefillTokens = 0
+    private var prefillBusyNanos: UInt64 = 0
+    private var lastReadbackNanos: UInt64 = 0
+    private var ewmaBuildMs: Double?
+    private var ewmaEvalWaitMs: Double?
+    private var ewmaWallMs: Double?
+    private var ttfts: [Double] = []
+    private var nextTTFT = 0
+    private var ttftLast = 0.0
+    private var ttftP50 = 0.0
+    private var ttftP95 = 0.0
+    private(set) var lastProgressNanos: UInt64 = 0
+
+    init() {
+        samples.reserveCapacity(Self.capacity)
+        ttfts.reserveCapacity(Self.capacity)
+    }
+
+    mutating func noteProgress(_ nanos: UInt64) {
+        lastProgressNanos = max(lastProgressNanos, nanos)
+    }
+
+    /// `launch` ≤ `submitted` ≤ `readback`. A missing submit stamp counts as
+    /// zero build time.
+    mutating func recordStep(
+        launch: UInt64, submitted: UInt64, readback: UInt64,
+        decodeTokens stepDecode: Int, prefillTokens stepPrefill: Int
+    ) {
+        guard readback >= launch else { return }
+        let submit = (launch ... readback).contains(submitted) ? submitted : launch
+        Self.blend(&ewmaBuildMs, Double(submit - launch) / 1e6)
+        Self.blend(&ewmaEvalWaitMs, Double(readback - submit) / 1e6)
+        Self.blend(&ewmaWallMs, Double(readback - launch) / 1e6)
+
+        // Chained steps overlap their predecessor; count each wall nanosecond once.
+        let busyStart = max(launch, lastReadbackNanos)
+        let busy = readback > busyStart ? readback - busyStart : 0
+        lastReadbackNanos = max(lastReadbackNanos, readback)
+        noteProgress(readback)
+
+        let sample = Sample(
+            busyNanos: busy, decodeTokens: max(0, stepDecode), prefillTokens: max(0, stepPrefill))
+        if samples.count < Self.capacity {
+            samples.append(sample)
+        } else {
+            let evicted = samples[nextSample]
+            remove(evicted)
+            samples[nextSample] = sample
+        }
+        nextSample = (nextSample + 1) % Self.capacity
+        add(sample)
+    }
+
+    mutating func recordTTFT(nanos: UInt64) {
+        guard nanos > 0 else { return }
+        let ms = Double(nanos) / 1e6
+        ttftLast = ms
+        if ttfts.count < Self.capacity {
+            ttfts.append(ms)
+        } else {
+            ttfts[nextTTFT] = ms
+        }
+        nextTTFT = (nextTTFT + 1) % Self.capacity
+        let sorted = ttfts.sorted()
+        ttftP50 = Self.percentile(sorted, 0.50)
+        ttftP95 = Self.percentile(sorted, 0.95)
+    }
+
+    func snapshot(stepsExecuted: Int, chainedDecodeSteps: Int) -> CBv2StepTelemetrySnapshot {
+        CBv2StepTelemetrySnapshot(
+            graphBuildMs: ewmaBuildMs ?? 0,
+            gpuEvalWaitMs: ewmaEvalWaitMs ?? 0,
+            stepWallMs: ewmaWallMs ?? 0,
+            decodeTokPerS: Self.rate(decodeTokens, decodeBusyNanos),
+            prefillTokPerS: Self.rate(prefillTokens, prefillBusyNanos),
+            ttftMsLast: ttftLast, ttftMsP50: ttftP50, ttftMsP95: ttftP95,
+            stepsExecuted: stepsExecuted, chainedDecodeSteps: chainedDecodeSteps,
+            lastStepProgressUptimeNanos: lastProgressNanos)
+    }
+
+    private mutating func add(_ sample: Sample) {
+        if sample.decodeTokens > 0 {
+            decodeTokens += sample.decodeTokens
+            decodeBusyNanos &+= sample.busyNanos
+        }
+        if sample.prefillTokens > 0 {
+            prefillTokens += sample.prefillTokens
+            prefillBusyNanos &+= sample.busyNanos
+        }
+    }
+
+    private mutating func remove(_ sample: Sample) {
+        if sample.decodeTokens > 0 {
+            decodeTokens -= sample.decodeTokens
+            decodeBusyNanos &-= sample.busyNanos
+        }
+        if sample.prefillTokens > 0 {
+            prefillTokens -= sample.prefillTokens
+            prefillBusyNanos &-= sample.busyNanos
+        }
+    }
+
+    private static func blend(_ value: inout Double?, _ sample: Double) {
+        guard sample.isFinite else { return }
+        value = value.map { $0 + alpha * (sample - $0) } ?? sample
+    }
+
+    private static func rate(_ tokens: Int, _ nanos: UInt64) -> Double {
+        guard tokens > 0, nanos > 0 else { return 0 }
+        return Double(tokens) * 1e9 / Double(nanos)
+    }
+
+    /// Nearest-rank percentile over an ascending array.
+    static func percentile(_ sorted: [Double], _ p: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let rank = Int((p * Double(sorted.count)).rounded(.up))
+        return sorted[min(sorted.count - 1, max(0, rank - 1))]
+    }
+}
+
+/// Byte residency of the engine's prefix caches. Hit and miss counters stay on
+/// `CBv2RuntimeTelemetrySnapshot`.
+public struct CBv2PrefixCacheResidency: Sendable, Equatable {
+    public var residentBytes: Int
+    public var budgetBytes: Int
+    public var entries: Int
+    public var checkpoints: Int
+    public var evictions: Int
+
+    public init(
+        residentBytes: Int = 0, budgetBytes: Int = 0, entries: Int = 0, checkpoints: Int = 0,
+        evictions: Int = 0
+    ) {
+        self.residentBytes = residentBytes
+        self.budgetBytes = budgetBytes
+        self.entries = entries
+        self.checkpoints = checkpoints
+        self.evictions = evictions
+    }
+}

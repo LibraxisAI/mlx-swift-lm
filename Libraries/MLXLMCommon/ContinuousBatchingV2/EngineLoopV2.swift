@@ -563,6 +563,8 @@ final class CBv2InFlightStep {
     /// The ONE unconditional timing read in `finalize`, taken right after
     /// the host readback; every per-row stamp of that finalize reuses it.
     var readbackDoneNanos: UInt64 = 0
+    /// Last `asyncEval` submit of this step's launch (telemetry only).
+    var submittedNanos: UInt64 = 0
     /// Launched on the chained-decode fast path (per-request
     /// `chainedDecodeSteps` telemetry).
     var chained = false
@@ -1188,6 +1190,12 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// MTP accept walk in EngineLoopV2+MTPFinalize.swift counts here too.)
     public private(set) var stepWallNanosTotal: UInt64 = 0
     public internal(set) var decodeRowsTotal: UInt64 = 0
+    /// Engine-thread step telemetry window, published by `publishGauges`.
+    var stepTelemetryWindow = CBv2StepTelemetryWindow()
+    /// Host instant of the latest native submit; copied onto the step it launched.
+    var lastNativeSubmitNanos: UInt64 = 0
+    /// MTP accepted drafts already counted as decode tokens by the window.
+    var telemetryMTPAcceptedSeen = 0
     /// Timing-read reuse windows (engine thread only). `launchClockNanos`
     /// is the in-progress launch's `wallStartedNanos` (so `ensureKVState`
     /// stamps KV allocation without its own read); `finalizeClockNanos` is
@@ -1538,6 +1546,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
     func requireNativeWork() throws { try nativeShutdownState?.requireWork() }
     func nativeWorkSubmitted() throws {
+        lastNativeSubmitNanos = DispatchTime.now().uptimeNanoseconds
         try nativeShutdownState?.didSubmit()
         if nativeShutdownState != nil { try nativeSubmittedWorkFailureForTesting?() }
     }
@@ -3251,6 +3260,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                         previous.mtpMeasurement = previousMeasurement
                     }
                     inFlight = next
+                    stampSubmitted(next)
                     chainedStepCount += 1
                     stepCount += 1
                     releaseNativeCommit()
@@ -3402,6 +3412,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             guard acquireNativeCommit() else { return }
             inFlight = launched
+            if let launched { stampSubmitted(launched) }
         } catch let refusal as CBv2StepScratchRefusal {
             if !deferStepAfterScratchRefusal(
                 refusal, plan: plan, plannedEnds: plannedEnds,
@@ -5451,6 +5462,13 @@ public final class EngineLoopV2: @unchecked Sendable {
         step.cancelledPrefillCompletions.removeAll()
         stepWallNanosTotal = Self.saturatingAdd(
             stepWallNanosTotal, readbackDoneNanos &- step.wallStartedNanos)
+        let telemetryDecodeRowsBefore = decodeRowsTotal
+        let telemetryPrefillTokens = stepPrefillTokens(step)
+        defer {
+            recordStepTelemetry(
+                step, decodeRowsBefore: telemetryDecodeRowsBefore,
+                prefillTokens: telemetryPrefillTokens)
+        }
         finalizeClockNanos = readbackDoneNanos
         defer { finalizeClockNanos = 0 }
         let tokenProducingRows = step.tokenProducingRows
@@ -5594,6 +5612,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             rec.stampTokenConfirmation(readbackDoneNanos: readbackDoneNanos)
             if firstToken {
                 rec.stampFirstToken(readbackDoneNanos: readbackDoneNanos)
+                stepTelemetryWindow.recordTTFT(nanos: rec.timing.firstTokenNanos)
                 publishPrefillCompletion(rec)
             } else {
                 rec.timing.decodeSteps &+= 1
@@ -7194,6 +7213,47 @@ public final class EngineLoopV2: @unchecked Sendable {
                 pagedStorage: (backend as? PagedKVBackend)?.pool.segmentStorageSnapshot,
                 hasUnmeasuredAssistantResidency: mtp?.hasUnmeasuredAssistantResidency(
                     detachedStates: detachedAssistantStates) ?? false))
+        gauges.updateStepTelemetry(
+            stepTelemetryWindow.snapshot(
+                stepsExecuted: stepCount, chainedDecodeSteps: chainedStepCount))
+    }
+
+    // MARK: Step telemetry (host clock reads only)
+
+    /// Copies the launch's submit instant onto the step now in flight.
+    private func stampSubmitted(_ step: CBv2InFlightStep) {
+        let submitted =
+            lastNativeSubmitNanos >= step.wallStartedNanos
+            ? lastNativeSubmitNanos : DispatchTime.now().uptimeNanoseconds
+        step.submittedNanos = submitted
+        stepTelemetryWindow.noteProgress(submitted)
+    }
+
+    /// Prompt tokens this step computed. Read before rows retire.
+    private func stepPrefillTokens(_ step: CBv2InFlightStep) -> Int {
+        var tokens = 0
+        for (id, range) in step.computedRanges {
+            guard let rec = scheduler.record(for: id) else { continue }
+            let promptEnd = min(range.upperBound, rec.request.promptTokens.count)
+            if promptEnd > range.lowerBound { tokens += promptEnd - range.lowerBound }
+        }
+        return tokens
+    }
+
+    /// Decode tokens are decode rows plus accepted MTP drafts (one metrics read per MTP round).
+    private func recordStepTelemetry(
+        _ step: CBv2InFlightStep, decodeRowsBefore: UInt64, prefillTokens: Int
+    ) {
+        guard step.readbackDoneNanos != 0 else { return }
+        var decodeTokens = Int(clamping: decodeRowsTotal &- decodeRowsBefore)
+        if step.mtpRound != nil, let accepted = mtp?.metricsSnapshot().acceptedTokens {
+            decodeTokens += max(0, accepted - telemetryMTPAcceptedSeen)
+            telemetryMTPAcceptedSeen = accepted
+        }
+        stepTelemetryWindow.recordStep(
+            launch: step.wallStartedNanos, submitted: step.submittedNanos,
+            readback: step.readbackDoneNanos, decodeTokens: decodeTokens,
+            prefillTokens: prefillTokens)
     }
 
     static func saturatingAdd(_ lhs: Int, _ rhs: Int) -> Int {
