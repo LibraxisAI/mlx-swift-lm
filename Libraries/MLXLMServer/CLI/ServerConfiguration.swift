@@ -212,8 +212,12 @@ public enum MLXServerCLI {
                 qwen4BatchedQSA = "true"
             case "--api-key":
                 apiKey = try value(after: option, arguments: arguments, index: &index)
+            case let flag where flag.hasPrefix("--api-key="):
+                apiKey = String(flag.dropFirst("--api-key=".count))
             case "--model-aliases":
                 modelAliases = try value(after: option, arguments: arguments, index: &index)
+            case let flag where flag.hasPrefix("--model-aliases="):
+                modelAliases = String(flag.dropFirst("--model-aliases=".count))
             default:
                 if option.hasPrefix("-") {
                     throw MLXServerCLIError.unknownOption(option)

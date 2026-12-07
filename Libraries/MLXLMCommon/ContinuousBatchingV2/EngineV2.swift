@@ -36,7 +36,8 @@ final class CBv2EngineGauges: @unchecked Sendable {
 
     init(
         kvBytesCapacity: Int, kvBytesBackendCapacity: Int = 0, kvBytesReserved: Int = 0,
-        pagedStorage: PagedKVStorageSnapshot? = nil
+        pagedStorage: PagedKVStorageSnapshot? = nil,
+        freePages: Int = 0, usedPages: Int = 0
     ) {
         // Seed backend truth at construction: heartbeats read `capacity()`
         // on IDLE engines (zero steps published), and a paged slot must
@@ -46,7 +47,8 @@ final class CBv2EngineGauges: @unchecked Sendable {
             activeRequests: 0, waitingRequests: 0, kvBytesInUse: 0,
             kvBytesCapacity: kvBytesCapacity,
             kvBytesBackendCapacity: kvBytesBackendCapacity,
-            kvBytesReserved: kvBytesReserved, activeTokens: 0, pagedStorage: pagedStorage)
+            kvBytesReserved: kvBytesReserved, activeTokens: 0, pagedStorage: pagedStorage,
+            freePages: freePages, usedPages: usedPages)
     }
 
     func update(_ newValue: CBv2CapacitySnapshot) {
@@ -242,10 +244,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     public func purgePrefixCaches(reason: String) -> Int {
         var released = hybridPrefixCache?.purgeResident(reason: reason) ?? 0
         if let prefixCache {
-            let attention = prefixCache as? PrefixCacheV2
-            let before = attention?.bytesInUse ?? 0
+            let before = prefixCache.bytesInUse
             prefixCache.evict(toFit: 0)
-            released += max(0, before - (attention?.bytesInUse ?? 0))
+            released += max(0, before - prefixCache.bytesInUse)
         }
         log.notice(
             "prefix caches purged reason=\(reason, privacy: .public) releasedBytes=\(released)")
@@ -936,11 +937,25 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                     "step-owned paging envelope/cache bank or MTP/prefix composition is unqualified"
             }
         }
+        let initialPagedCounts: (free: Int, used: Int) = {
+            guard let pool = (backend as? PagedKVBackend)?.pool else { return (0, 0) }
+            var free = 0
+            var used = 0
+            for group in pool.groups.values {
+                let groupUsed = max(0, group.pagesInUse)
+                let groupUsable = max(0, group.usablePageCount)
+                used += groupUsed
+                free += max(0, groupUsable - groupUsed)
+            }
+            return (free, used)
+        }()
         let gauges = CBv2EngineGauges(
             kvBytesCapacity: backend.bytesCapacity,
             kvBytesBackendCapacity: backend.bytesCapacity,
             kvBytesReserved: segmentedPool?.segmentGrant != nil ? admission.bytesReserved : 0,
-            pagedStorage: (backend as? PagedKVBackend)?.pool.segmentStorageSnapshot)
+            pagedStorage: (backend as? PagedKVBackend)?.pool.segmentStorageSnapshot,
+            freePages: initialPagedCounts.free,
+            usedPages: initialPagedCounts.used)
         self.gauges = gauges
         let mtpInactiveReason: String?
         if mtpDriver != nil {

@@ -1218,12 +1218,17 @@ public struct CBv2CapacitySnapshot: Sendable {
     public var decodeRowsTotal: UInt64 = 0
     /// Queue-captured segmented-pool ownership; nil for other backends.
     public var pagedStorage: PagedKVStorageSnapshot?
+    /// Free and used KV pages across all paged groups (0 for non-paged backends).
+    public var freePages: Int = 0
+    public var usedPages: Int = 0
     public init(
         activeRequests: Int, waitingRequests: Int, kvBytesInUse: Int, kvBytesCapacity: Int,
         kvBytesBackendCapacity: Int = 0, kvBytesReserved: Int = 0, activeTokens: Int,
         stepsExecuted: Int = 0, stepWallNanosTotal: UInt64 = 0, decodeRowsTotal: UInt64 = 0,
         pagedStorage: PagedKVStorageSnapshot? = nil,
-        hasUnmeasuredAssistantResidency: Bool = false
+        hasUnmeasuredAssistantResidency: Bool = false,
+        freePages: Int = 0,
+        usedPages: Int = 0
     ) {
         self.activeRequests = activeRequests
         self.waitingRequests = waitingRequests
@@ -1237,6 +1242,8 @@ public struct CBv2CapacitySnapshot: Sendable {
         self.stepWallNanosTotal = stepWallNanosTotal
         self.decodeRowsTotal = decodeRowsTotal
         self.pagedStorage = pagedStorage
+        self.freePages = freePages
+        self.usedPages = usedPages
     }
 }
 

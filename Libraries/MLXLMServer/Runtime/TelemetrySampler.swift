@@ -61,12 +61,15 @@ public final class MLXServerTelemetrySampler: Sendable {
         self.kernelSample = kernelSample
     }
 
-    /// `MLX_SERVER_STALL_WATCHDOG_SECONDS`; 0 disables, invalid values keep the default.
+    /// `MLX_SERVER_STALL_WATCHDOG_SECONDS` (or `MLX_SERVER_STEP_WATCHDOG_SECONDS`);
+    /// 0 disables, invalid values keep the default.
     public static func stallThresholdSeconds(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Double {
-        guard let raw = environment["MLX_SERVER_STALL_WATCHDOG_SECONDS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
+        let rawValue =
+            environment["MLX_SERVER_STALL_WATCHDOG_SECONDS"]
+            ?? environment["MLX_SERVER_STEP_WATCHDOG_SECONDS"]
+        guard let raw = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
             let value = Double(raw), value.isFinite, value >= 0
         else { return defaultStallThresholdSeconds }
         return value

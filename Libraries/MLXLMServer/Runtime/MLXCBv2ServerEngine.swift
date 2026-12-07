@@ -1233,7 +1233,9 @@ extension MLXCBv2ServerEngine: MLXServerTelemetryProviding {
                 kvBytesReserved: capacity.kvBytesReserved,
                 kvBytesCapacity: capacity.kvBytesCapacity,
                 kvUtilization: capacity.kvBytesCapacity > 0
-                    ? Double(capacity.kvBytesInUse) / Double(capacity.kvBytesCapacity) : 0),
+                    ? Double(capacity.kvBytesInUse) / Double(capacity.kvBytesCapacity) : 0,
+                freePages: capacity.freePages,
+                usedPages: capacity.usedPages),
             prefixCache: .init(
                 residentBytes: residency.residentBytes,
                 budgetBytes: residency.budgetBytes,

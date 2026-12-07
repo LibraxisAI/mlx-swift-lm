@@ -5731,6 +5731,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 nativeRetirementBoundaryForTesting?("beforeMTPFinalization", step)
             }
             CBv2StepProfiler.time("v2.mtp.finalize") { finalizeMTPRound(step) }
+            step.readbackDoneNanos = max(
+                step.readbackDoneNanos, DispatchTime.now().uptimeNanoseconds)
             if let tracking = nativeShutdownState {
                 guard tracking.beginCommit() else { return }
                 nativeCommitHeld = true
@@ -7199,6 +7201,18 @@ public final class EngineLoopV2: @unchecked Sendable {
         } else {
             reservedBytes = Self.saturatingAdd(backend.bytesReserved, recurrentBytes)
         }
+        let pagedCounts: (free: Int, used: Int) = {
+            guard let pool = (backend as? PagedKVBackend)?.pool else { return (0, 0) }
+            var free = 0
+            var used = 0
+            for group in pool.groups.values {
+                let groupUsed = max(0, group.pagesInUse)
+                let groupUsable = max(0, group.usablePageCount)
+                used += groupUsed
+                free += max(0, groupUsable - groupUsed)
+            }
+            return (free, used)
+        }()
         gauges.update(
             CBv2CapacitySnapshot(
                 activeRequests: scheduler.runningCount,
@@ -7214,7 +7228,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                 decodeRowsTotal: decodeRowsTotal,
                 pagedStorage: (backend as? PagedKVBackend)?.pool.segmentStorageSnapshot,
                 hasUnmeasuredAssistantResidency: mtp?.hasUnmeasuredAssistantResidency(
-                    detachedStates: detachedAssistantStates) ?? false))
+                    detachedStates: detachedAssistantStates) ?? false,
+                freePages: pagedCounts.free,
+                usedPages: pagedCounts.used))
         publishStepTelemetry()
     }
 
