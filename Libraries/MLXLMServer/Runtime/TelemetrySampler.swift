@@ -45,8 +45,9 @@ public final class MLXServerTelemetrySampler: Sendable {
         mlxMemory: @escaping @Sendable () -> (active: Int, cache: Int, peak: Int) = {
             (MLX.Memory.activeMemory, MLX.Memory.cacheMemory, MLX.Memory.peakMemory)
         },
-        kernelSample: @escaping @Sendable () -> MLXServerMemoryGuard.Snapshot =
-            MLXServerMemoryGuard.sampleKernelSnapshot
+        kernelSample: @escaping @Sendable () -> MLXServerMemoryGuard.Snapshot = {
+            MLXServerMemoryGuard.sampleKernelSnapshot()
+        }
     ) {
         self.servedModel = servedModel
         self.modelAliases = modelAliases

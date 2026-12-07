@@ -172,8 +172,9 @@ public struct MLXServerEngineHealthProbe: Sendable, Equatable {
     /// `DispatchTime` uptime of the last step launch or finalize; 0 if none yet.
     public var lastStepProgressUptimeNanos: UInt64
 
-    public init(isHealthy: Bool = true, activeRequests: Int = 0, lastStepProgressUptimeNanos: UInt64 = 0)
-    {
+    public init(
+        isHealthy: Bool = true, activeRequests: Int = 0, lastStepProgressUptimeNanos: UInt64 = 0
+    ) {
         self.isHealthy = isHealthy
         self.activeRequests = activeRequests
         self.lastStepProgressUptimeNanos = lastStepProgressUptimeNanos
@@ -189,8 +190,10 @@ public struct MLXServerEngineTelemetry: Sendable, Equatable {
     public var qwen4Witness: Qwen4WitnessWire
 
     public init(
-        stepTimings: MLXTelemetryV1.StepTimings = .init(), mtp: MLXTelemetryV1.MTP = .init(),
-        kvCache: MLXTelemetryV1.KVCache = .init(), prefixCache: MLXTelemetryV1.PrefixCache = .init(),
+        stepTimings: MLXTelemetryV1.StepTimings = .init(),
+        mtp: MLXTelemetryV1.MTP = .init(),
+        kvCache: MLXTelemetryV1.KVCache = .init(),
+        prefixCache: MLXTelemetryV1.PrefixCache = .init(),
         qwen4Witness: Qwen4WitnessWire = .init()
     ) {
         self.stepTimings = stepTimings
