@@ -21,8 +21,8 @@ public enum MLXServer {
             modelType: configuration.modelType,
             preferCBv2Text: configuration.batchV2
         )
-        let loopbackPrefixCache =
-            configuration.host == "127.0.0.1" || configuration.host == "::1"
+        let loopbackPrefixCache = prefixCacheAllowed(
+            host: configuration.host, apiKeyConfigured: false)
         let containerPrefixCacheBytes =
             configuration.kvCacheMB.map { max(1, $0) * (1 << 20) / 2 }
             ?? MLXModelContainerEngine.defaultPromptCacheMaxBytes
@@ -98,6 +98,11 @@ public enum MLXServer {
                     "mlx-server: memory_guard WARN (\(reason)) — clearing prefix & Metal buffer cache.\n"
                 FileHandle.standardError.write(Data(msg.utf8))
                 containerEngine.clearPromptCache()
+                if let released = batchEngine?.clearPromptCache(reason: "memory_guard_warn") {
+                    let purged =
+                        "mlx-server: memory_guard purged CBv2 prefix caches releasedMB=\(released / (1 << 20)).\n"
+                    FileHandle.standardError.write(Data(purged.utf8))
+                }
                 MLX.Memory.clearCache()
             }
         )
@@ -140,6 +145,23 @@ public enum MLXServer {
         if let wiredMemoryTicket {
             _ = await wiredMemoryTicket.end()
         }
+    }
+
+    /// Prefix caches share KV across requests, so they stay off on hosts other
+    /// callers can reach: allowed on loopback, the Tailscale tailnet
+    /// (100.64.0.0/10, fd7a:115c:a1e0::/48), or behind `--api-key`.
+    static func prefixCacheAllowed(host: String, apiKeyConfigured: Bool) -> Bool {
+        if apiKeyConfigured { return true }
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        if ["127.0.0.1", "::1", "localhost"].contains(normalized) { return true }
+        let parts = normalized.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4 {
+            let octets = parts.compactMap { UInt8($0) }
+            return octets.count == 4 && octets[0] == 100 && (64 ... 127).contains(octets[1])
+        }
+        return normalized.hasPrefix("fd7a:115c:a1e0:")
     }
 
     static func modelConfiguration(for idOrPath: String, revision: String = "main") -> ModelConfiguration {

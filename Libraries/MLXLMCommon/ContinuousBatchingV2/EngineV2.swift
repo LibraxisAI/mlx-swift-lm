@@ -236,6 +236,21 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// Rolling step timings, throughput and TTFT, published by the engine
     /// thread after every step. Lock read only; no device work.
     public func stepTelemetry() -> CBv2StepTelemetrySnapshot { gauges.readStepTelemetry() }
+    /// Drops unpinned prefix-cache entries for memory pressure. Pinned adoptions
+    /// stay; both caches stay open. Safe off the engine queue (cache locks only).
+    @discardableResult
+    public func purgePrefixCaches(reason: String) -> Int {
+        var released = hybridPrefixCache?.purgeResident(reason: reason) ?? 0
+        if let prefixCache {
+            let attention = prefixCache as? PrefixCacheV2
+            let before = attention?.bytesInUse ?? 0
+            prefixCache.evict(toFit: 0)
+            released += max(0, before - (attention?.bytesInUse ?? 0))
+        }
+        log.notice(
+            "prefix caches purged reason=\(reason, privacy: .public) releasedBytes=\(released)")
+        return released
+    }
     /// Prefix-cache byte residency across the hybrid and attention banks. Lock reads only.
     public func prefixCacheResidency() -> CBv2PrefixCacheResidency {
         var residency = CBv2PrefixCacheResidency()

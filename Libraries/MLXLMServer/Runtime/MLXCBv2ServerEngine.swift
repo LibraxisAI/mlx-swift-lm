@@ -393,6 +393,13 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         await engine?.shutdown()
     }
 
+    /// Memory-pressure purge of the CBv2 prefix caches and the fallback container cache.
+    @discardableResult
+    public func clearPromptCache(reason: String = "memory_guard_warn") -> Int {
+        fallback.clearPromptCache()
+        return engine?.purgePrefixCaches(reason: reason) ?? 0
+    }
+
     public func streamChatCompletion(
         request: OpenAIChatCompletionRequest
     ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {

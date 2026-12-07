@@ -8,10 +8,17 @@ import MLXLMCommon
 public struct ServerHealthResponse: Codable, Sendable, Equatable {
     public var status: String
     public var server: String
+    /// Fixed failure code (`engine_step_timeout`, `memory_critical`,
+    /// `step_progress_stalled`, `memory_warn`); omitted when ok.
+    public var reason: String?
 
-    public init(status: String = "ok", server: String = MLXLMServer.defaultServerName) {
+    public init(
+        status: String = "ok", server: String = MLXLMServer.defaultServerName,
+        reason: String? = nil
+    ) {
         self.status = status
         self.server = server
+        self.reason = reason
     }
 }
 
@@ -96,12 +103,14 @@ public enum MLXServerApplication {
             ?? MLXServerTelemetrySampler(
                 servedModel: "", provider: service.telemetryProvider, memoryGuard: nil)
 
-        router.get("/health") { _, _ async throws -> Response in
-            try jsonResponse(ServerHealthResponse())
+        let health: @Sendable (Request, BasicRequestContext) async throws -> Response = { _, _ in
+            let report = sampler.health()
+            return try jsonResponse(
+                ServerHealthResponse(status: report.status.rawValue, reason: report.reason),
+                status: report.status == .unhealthy ? .serviceUnavailable : .ok)
         }
-        router.get("/v1/health") { _, _ async throws -> Response in
-            try jsonResponse(ServerHealthResponse())
-        }
+        router.get("/health", use: health)
+        router.get("/v1/health", use: health)
         router.get("/props") { _, _ async throws -> Response in
             let caps: ServerEngineCapabilities?
             if let engineCapabilities {

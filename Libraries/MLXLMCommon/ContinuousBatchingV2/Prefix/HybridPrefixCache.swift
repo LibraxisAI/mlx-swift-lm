@@ -529,6 +529,20 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         return true
     }
 
+    /// Memory-pressure purge: evicts every unpinned resident entry and keeps the
+    /// cache open with its byte limit. `reason` is for the caller's log only.
+    /// Returns the retained bytes released.
+    @discardableResult
+    public func purgeResident(reason: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let before = retainedBytesLocked
+        while let victim = evictionCandidateLocked() {
+            removeLocked(victim)
+        }
+        return max(0, before - retainedBytesLocked)
+    }
+
     public func close() {
         lock.lock()
         closed = true
