@@ -80,6 +80,35 @@ public enum Qwen4ExpWeightSanitizer: Sendable {
             }
         }
     }
+
+    /// Trunk RMSNorm suffixes that MTPLX `format="mlx"` checkpoints store
+    /// pre-shifted by `+1.0` (`y * w` convention, matching
+    /// `mtplx/models/qwen4_exp.py:_HF_NORM_SHIFT_SUFFIXES`).
+    ///
+    /// `Qwen4ExpRMSNorm` computes `y * (1 + weight)` for zero-centered
+    /// HF/Fusion checkpoints; reversing the `+1.0` shift during sanitize keeps
+    /// `Qwen4ExpRMSNorm` bit-identical to `mtplx` without altering HF/Fusion
+    /// checkpoints. `linear_attn.norm.weight` (already 1-centered) and MTP
+    /// `pre_fc_norm_{embedding,hidden}.weight` (shipped raw zero-centered even
+    /// in MTPLX `mtp.safetensors`) are intentionally excluded.
+    public static let mtplxPreShiftedNormSuffixes: [String] = [
+        ".q_norm.weight",
+        ".k_norm.weight",
+        ".q_layernorm.weight",
+        ".k_layernorm.weight",
+        ".hc_norm.weight",
+        ".norm_key.weight",
+        ".norm_query.weight",
+        ".norm_conv.weight",
+    ]
+
+    public static func isMTPLXPreShiftedNormKey(_ key: String) -> Bool {
+        mtplxPreShiftedNormSuffixes.contains { key.hasSuffix($0) }
+    }
+
+    public static func unshiftMTPLXNormWeight(_ weight: MLXArray) -> MLXArray {
+        (weight.asType(.float32) - 1.0).asType(weight.dtype)
+    }
 }
 
 /// The pre-materialization twin of `Qwen4ExpWeightSanitizer`.
@@ -117,6 +146,13 @@ public enum Qwen4ExpTextPositions {
             let first = positionIds[0]
             let plane = first.ndim == 2 ? first[0, 0...] : first
             let row = plane.reshaped([1, length])
+            // Fast path: certified canonical text decode or zero-stride broadcast
+            // along axis 0 avoids GPU->CPU `.item(Bool.self)` host sync.
+            if CBv2Qwen4PositionCertificate.current == .canonicalText
+                || positionIds.strides.first == 0
+            {
+                return row
+            }
             let same1 = all(equal(positionIds[1].reshaped([1, length]), row)).item(Bool.self)
             let same2 = all(equal(positionIds[2].reshaped([1, length]), row)).item(Bool.self)
             return same1 && same2 ? row : nil
@@ -934,11 +970,23 @@ enum Qwen4ExpGatheredQSA {
         return output.transposed(0, 2, 1, 3)
     }
 
+    static let staticUnionEnvFlag = "DARKBLOOM_QWEN4_QSA_STATIC_UNION"
+
+    static func staticUnionEnabled(
+        environment: [String: String]? = nil
+    ) -> Bool {
+        Qwen4ExpEnvironment.flags(for: environment).qsaStaticUnion
+    }
+
     /// mlx-serve union + `[S, R]` visibility from a `[1, S, kb]` block
     /// selection (`Int32.max` unused). Token ids are strictly ascending.
+    /// When `DARKBLOOM_QWEN4_QSA_STATIC_UNION` is enabled (default), uses
+    /// static `[geom.unionSlots]` GPU selection with an explicit `validTok`
+    /// mask so no `eval(unionB)` / `.item(Int32.self)` host readback occurs.
     static func verifyUnionTokensAndMask(
         selectedBlocks: MLXArray, geometry geom: VerifyGeometry,
-        queryTokens: Int, keyTokens: Int, compressRatio ratio: Int
+        queryTokens: Int, keyTokens: Int, compressRatio ratio: Int,
+        environment: [String: String]? = nil
     ) -> (MLXArray, MLXArray) {
         let maxBlocks = keyTokens / ratio
         let selWidth = maxBlocks + 2
@@ -951,7 +999,34 @@ enum Qwen4ExpGatheredQSA {
             values: MLXArray(true), axis: -1)
 
         let tok: MLXArray
-        if geom.unionSlots > 0 {
+        let validTok: MLXArray?
+        if geom.unionSlots > 0, staticUnionEnabled(environment: environment) {
+            let selLo = sel[0..., 0 ..< geom.blocksBelowTail]
+            let unionB = any(selLo, axis: 0)
+            let loIdx = int32Range(geom.blocksBelowTail)
+            let key = MLX.where(unionB, loIdx, loIdx + Int32(geom.blocksBelowTail))
+            let order = argSort(key, axis: -1).asType(.int32)
+            let topOrder = order[0 ..< geom.unionSlots]
+            let ids = sorted(topOrder, axis: -1).asType(.int32)
+            let validBlocks = take(unionB, ids, axis: 0)
+            let tokBlocks = (
+                ids.reshaped([geom.unionSlots, 1]) * Int32(ratio)
+                    + int32Range(ratio).reshaped([1, ratio])
+            ).reshaped([geom.unionSlots * ratio])
+            let validBlockToks = broadcast(
+                validBlocks.reshaped([geom.unionSlots, 1]),
+                to: [geom.unionSlots, ratio]
+            ).reshaped([geom.unionSlots * ratio])
+            if geom.tailLength > 0 {
+                tok = concatenated(
+                    [tokBlocks, int32Range(geom.tailStart, keyTokens)], axis: 0)
+                validTok = concatenated(
+                    [validBlockToks, MLXArray.ones([geom.tailLength], dtype: .bool)], axis: 0)
+            } else {
+                tok = tokBlocks
+                validTok = validBlockToks
+            }
+        } else if geom.unionSlots > 0 {
             let selLo = sel[0..., 0 ..< geom.blocksBelowTail]
             let unionB = any(selLo, axis: 0)
             CBv2DeferredHostFill.resolveBeforeEvaluation()
@@ -984,8 +1059,10 @@ enum Qwen4ExpGatheredQSA {
             } else {
                 preconditionFailure("gathered QSA verify produced an empty row set")
             }
+            validTok = nil
         } else if geom.tailLength > 0 {
             tok = int32Range(geom.tailStart, keyTokens)
+            validTok = nil
         } else {
             preconditionFailure("gathered QSA verify produced an empty row set")
         }
@@ -1000,7 +1077,9 @@ enum Qwen4ExpGatheredQSA {
         let tokRow = tokInt.reshaped([1, gatheredRows])
         let tailvis = tokRow .>= rowTailStart
         let causal = tokRow .<= pos
-        let vis = (member .|| tailvis) .&& causal
+        let gatedMember =
+            validTok.map { member .&& $0.reshaped([1, gatheredRows]) } ?? member
+        let vis = (gatedMember .|| tailvis) .&& causal
         return (tokInt, vis)
     }
 }
@@ -1121,14 +1200,22 @@ enum Qwen4ExpPooledIndex: Sendable {
             let positions = Qwen4ExpIndexCapacity.logicalPositions(
                 cache.qwen4IndexPositionIds, length: logicalTokens)
         else { return nil }
+        var stored = cache.qwen4PooledIndexKeys
+        let storedBlocks = cache.qwen4PooledIndexBlocks
+        if Qwen4ExpEnvironment.flags.bufferDonation {
+            // Release the cache property reference before slice-assign so MLX
+            // can donate the pooled buffer in-place.
+            cache.qwen4PooledIndexKeys = nil
+        }
         let (keys, blocks) = extend(
-            stored: cache.qwen4PooledIndexKeys,
-            storedBlocks: cache.qwen4PooledIndexBlocks,
+            stored: stored,
+            storedBlocks: storedBlocks,
             indexKeys: indexKeys,
             indexPositionIds: positions,
             compressRatio: compressRatio,
             indexKeyNorm: indexKeyNorm,
             applyIndexRope: applyIndexRope)
+        stored = nil
         cache.qwen4PooledIndexKeys = keys
         cache.qwen4PooledIndexBlocks = blocks
         if let keys {
@@ -1333,23 +1420,26 @@ enum Qwen4ExpIndexCapacity: Sendable {
         return nil
     }
 
-    static func appendTokens(buffer: MLXArray?, offset: Int, rows: MLXArray) -> MLXArray {
+    static func appendTokens(buffer: consuming MLXArray?, offset: Int, rows: MLXArray) -> MLXArray {
         precondition(rows.ndim == 3 && offset >= 0)
         let length = rows.dim(1)
         let end = offset + length
+        var owned = consume buffer
         var bank: MLXArray
-        if let buffer, buffer.dim(1) >= end {
-            bank = buffer
+        if let existing = owned, existing.dim(1) >= end {
+            owned = nil
+            bank = existing
         } else {
             let grown = growthCapacity(
-                current: buffer?.dim(1) ?? 0, needed: end,
+                current: owned?.dim(1) ?? 0, needed: end,
                 step: Qwen4ExpPooledIndex.tokenStep)
             Qwen4ExpQSAIndexGrowthMetrics.record(needed: end, capacity: grown)
             bank = MLXArray.zeros(
                 [rows.dim(0), grown, rows.dim(-1)], dtype: rows.dtype)
-            if let buffer, offset > 0 {
-                bank[0..., 0 ..< offset, 0...] = buffer[0..., 0 ..< offset, 0...]
+            if let existing = owned, offset > 0 {
+                bank[0..., 0 ..< offset, 0...] = existing[0..., 0 ..< offset, 0...]
             }
+            owned = nil
         }
         bank[0..., offset ..< end, 0...] = rows
         return bank
@@ -1381,30 +1471,33 @@ enum Qwen4ExpIndexCapacity: Sendable {
         return (stored, rows)
     }
 
-    static func appendPositions(buffer: MLXArray?, offset: Int, rows: MLXArray) -> MLXArray {
+    static func appendPositions(buffer: consuming MLXArray?, offset: Int, rows: MLXArray) -> MLXArray {
         precondition(offset >= 0)
         let length = rows.dim(-1)
         let end = offset + length
+        var owned = consume buffer
         var bank: MLXArray
-        if let buffer, buffer.dim(-1) >= end {
-            bank = buffer
+        if let existing = owned, existing.dim(-1) >= end {
+            owned = nil
+            bank = existing
         } else {
             let grown = growthCapacity(
-                current: buffer?.dim(-1) ?? 0, needed: end,
+                current: owned?.dim(-1) ?? 0, needed: end,
                 step: Qwen4ExpPooledIndex.tokenStep)
             if rows.ndim == 2 {
                 bank = MLXArray.zeros([rows.dim(0), grown], dtype: rows.dtype)
-                if let buffer, offset > 0 {
-                    bank[0..., 0 ..< offset] = buffer[0..., 0 ..< offset]
+                if let existing = owned, offset > 0 {
+                    bank[0..., 0 ..< offset] = existing[0..., 0 ..< offset]
                 }
             } else {
                 precondition(rows.ndim == 3)
                 bank = MLXArray.zeros(
                     [rows.dim(0), rows.dim(1), grown], dtype: rows.dtype)
-                if let buffer, offset > 0 {
-                    bank[0..., 0..., 0 ..< offset] = buffer[0..., 0..., 0 ..< offset]
+                if let existing = owned, offset > 0 {
+                    bank[0..., 0..., 0 ..< offset] = existing[0..., 0..., 0 ..< offset]
                 }
             }
+            owned = nil
         }
         if rows.ndim == 2 {
             bank[0..., offset ..< end] = rows

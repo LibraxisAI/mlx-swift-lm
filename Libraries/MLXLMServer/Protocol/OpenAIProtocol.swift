@@ -8,6 +8,19 @@ public enum OpenAIRole: String, Codable, Sendable {
     case user
     case assistant
     case tool
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let role = try container.decode(String.self)
+        if role == "developer" {
+            self = .system
+        } else if let knownRole = Self(rawValue: role) {
+            self = knownRole
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container, debugDescription: "Unsupported chat message role")
+        }
+    }
 }
 
 /// Inline encoded input only. Decoding/admission belongs to the actual loaded
@@ -25,6 +38,7 @@ public struct OpenAIInputAudio: Codable, Sendable, Equatable {
 public enum OpenAIContentPart: Codable, Sendable, Equatable {
     case text(String)
     case imageURL(String)
+    case imageURLDetail(String, detail: String)
     case videoURL(String)
     case inputAudio(OpenAIInputAudio)
     case unsupported(type: String)
@@ -37,6 +51,7 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
         case videoURL = "video_url"
         case inputAudio = "input_audio"
         case url
+        case detail
     }
 
     private enum PartType: String, Codable {
@@ -56,7 +71,10 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
             self = .text(try container.decode(String.self, forKey: .text))
         case PartType.imageURL.rawValue:
             let image = try container.nestedContainer(keyedBy: CodingKeys.self, forKey: .imageURL)
-            self = .imageURL(try image.decode(String.self, forKey: .url))
+            let url = try image.decode(String.self, forKey: .url)
+            self = Self.decodedImagePart(
+                url: url,
+                detail: try image.decodeIfPresent(String.self, forKey: .detail))
         case PartType.inputImage.rawValue:
             // Responses uses a direct URL string; Chat uses {"url": ...}.
             // Preserve the media in the canonical Chat translation instead of
@@ -66,7 +84,10 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
                     forKey: .fileID, in: container,
                     debugDescription: "Uploaded image file IDs are unsupported; supply image_url")
             }
-            self = .imageURL(try container.decode(String.self, forKey: .imageURL))
+            let url = try container.decode(String.self, forKey: .imageURL)
+            self = Self.decodedImagePart(
+                url: url,
+                detail: try container.decodeIfPresent(String.self, forKey: .detail))
         case PartType.videoURL.rawValue:
             let video = try container.nestedContainer(keyedBy: CodingKeys.self, forKey: .videoURL)
             self = .videoURL(try video.decode(String.self, forKey: .url))
@@ -87,6 +108,11 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
             try container.encode(PartType.imageURL.rawValue, forKey: .type)
             var image = container.nestedContainer(keyedBy: CodingKeys.self, forKey: .imageURL)
             try image.encode(url, forKey: .url)
+        case .imageURLDetail(let url, let detail):
+            try container.encode(PartType.imageURL.rawValue, forKey: .type)
+            var image = container.nestedContainer(keyedBy: CodingKeys.self, forKey: .imageURL)
+            try image.encode(url, forKey: .url)
+            try image.encode(detail, forKey: .detail)
         case .videoURL(let url):
             try container.encode(PartType.videoURL.rawValue, forKey: .type)
             var video = container.nestedContainer(keyedBy: CodingKeys.self, forKey: .videoURL)
@@ -97,6 +123,18 @@ public enum OpenAIContentPart: Codable, Sendable, Equatable {
         case .unsupported(let type):
             try container.encode(type, forKey: .type)
         }
+    }
+    private static func decodedImagePart(url: String, detail: String?) -> Self {
+        guard
+            let normalized = detail?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+            !normalized.isEmpty,
+            normalized != "auto"
+        else {
+            return .imageURL(url)
+        }
+        return .imageURLDetail(url, detail: normalized)
     }
 }
 
@@ -163,7 +201,7 @@ public enum OpenAIMessageContent: Codable, Sendable, Equatable {
         if case .parts(let parts) = self {
             return parts.contains { part in
                 switch part {
-                case .imageURL, .videoURL, .inputAudio: return true
+                case .imageURL, .imageURLDetail, .videoURL, .inputAudio: return true
                 case .text, .unsupported: return false
                 }
             }
@@ -241,6 +279,51 @@ public struct OpenAIChatMessage: Codable, Sendable, Equatable {
     }
 }
 
+extension Array where Element == OpenAIChatMessage {
+    func hoistingSystemMessages() -> Self {
+        var history: Self = []
+        var leadingSystem: OpenAIChatMessage?
+        var systemParts: [OpenAIContentPart] = []
+        var seenText: Set<String> = []
+        var hasNonTextParts = false
+
+        for message in self {
+            guard message.role == .system else {
+                history.append(message)
+                continue
+            }
+
+            let text = message.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keepText = !text.isEmpty && seenText.insert(text).inserted
+            let parts: [OpenAIContentPart]
+            if case .parts(let original) = message.content,
+                message.content.hasMedia || message.content.unsupportedPartType != nil
+            {
+                // Preserve media and unsupported parts for the usual validation.
+                hasNonTextParts = true
+                parts = original.filter {
+                    if case .text = $0 { return keepText }
+                    return true
+                }
+            } else {
+                guard keepText else { continue }
+                parts = [.text(text)]
+            }
+
+            if keepText, seenText.count > 1 { systemParts.append(.text("\n\n")) }
+            systemParts.append(contentsOf: parts)
+            if leadingSystem == nil { leadingSystem = message }
+        }
+
+        if var leadingSystem {
+            let content = OpenAIMessageContent.parts(systemParts)
+            leadingSystem.content = hasNonTextParts ? content : .text(content.text)
+            history.insert(leadingSystem, at: 0)
+        }
+        return history
+    }
+}
+
 public struct OpenAIFunctionDefinition: Codable, Sendable, Equatable {
     public var name: String
     public var description: String?
@@ -311,7 +394,8 @@ public struct OpenAITool: Codable, Sendable, Equatable {
             functionObject["description"] = description
         }
         if let parameters = function.parameters {
-            functionObject["parameters"] = parameters.sendableValue
+            functionObject["parameters"] =
+                parameters.sanitizedToolSchema(isRoot: true).sendableValue
         }
         if let strict = function.strict {
             functionObject["strict"] = strict
@@ -324,6 +408,91 @@ public struct OpenAITool: Codable, Sendable, Equatable {
 }
 
 extension JSONValue {
+    /// Normalize JSON Schema nodes so strict chat templates (such as Gemma-4's
+    /// `format_parameters` macro, which evaluates `value['type'] | upper` on
+    /// every property and recurses on `object` entries lacking `properties`)
+    /// never fail with a template runtime error on valid MCP/OpenAI tool specs.
+    func sanitizedToolSchema(isRoot: Bool = false) -> JSONValue {
+        guard case .object(var dict) = self else { return self }
+
+        if case .array(let types) = dict["type"] {
+            let stringTypes = types.compactMap { entry -> String? in
+                if case .string(let s) = entry { return s }
+                return nil
+            }
+            let nonNull = stringTypes.filter { $0.lowercased() != "null" }
+            dict["type"] = .string(nonNull.first ?? "string")
+            if stringTypes.contains(where: { $0.lowercased() == "null" }) {
+                dict["nullable"] = .bool(true)
+            }
+        } else if case .string(let existingType) = dict["type"], !existingType.isEmpty {
+            // Keep explicit non-empty string type verbatim.
+        } else {
+            var resolvedBranch: [String: JSONValue]? = nil
+            var hasNullBranch = false
+            for unionKey in ["anyOf", "oneOf"] {
+                if case .array(let branches) = dict[unionKey] {
+                    for branch in branches {
+                        guard case .object(let branchObj) = branch else { continue }
+                        if case .string(let btype) = branchObj["type"] {
+                            if btype.lowercased() == "null" {
+                                hasNullBranch = true
+                            } else if resolvedBranch == nil && !btype.isEmpty {
+                                resolvedBranch = branchObj
+                            }
+                        }
+                    }
+                }
+            }
+            if let branch = resolvedBranch, let branchType = branch["type"] {
+                dict["type"] = branchType
+                for key in ["properties", "required", "items", "enum"] {
+                    if dict[key] == nil, let inherited = branch[key] {
+                        dict[key] = inherited
+                    }
+                }
+                if hasNullBranch {
+                    dict["nullable"] = .bool(true)
+                }
+            } else if isRoot || dict["properties"] != nil {
+                dict["type"] = .string("object")
+            } else if dict["items"] != nil {
+                dict["type"] = .string("array")
+            } else if dict["enum"] != nil {
+                dict["type"] = .string("string")
+            } else {
+                dict["type"] = .string("object")
+            }
+        }
+
+        if case .string(let normType) = dict["type"] {
+            switch normType.lowercased() {
+            case "object":
+                if case .object(let props) = dict["properties"] {
+                    var sanitizedProps: [String: JSONValue] = [:]
+                    for (key, value) in props {
+                        if case .object = value {
+                            sanitizedProps[key] = value.sanitizedToolSchema(isRoot: false)
+                        } else {
+                            sanitizedProps[key] = .object(["type": .string("string")])
+                        }
+                    }
+                    dict["properties"] = .object(sanitizedProps)
+                } else {
+                    dict["properties"] = .object([:])
+                }
+            case "array":
+                if case .object = dict["items"] {
+                    dict["items"] = dict["items"]?.sanitizedToolSchema(isRoot: false)
+                }
+            default:
+                break
+            }
+        }
+
+        return .object(dict)
+    }
+
     fileprivate var sendableValue: any Sendable {
         switch self {
         case .null:
@@ -489,6 +658,20 @@ public struct OpenAIReasoningConfig: Codable, Sendable, Equatable {
     }
 }
 
+/// The `chat_template_kwargs` subset the server honors. Other keys are ignored
+/// so a request cannot inject arbitrary template variables.
+public struct OpenAIChatTemplateKwargs: Codable, Sendable, Equatable {
+    public var enableThinking: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case enableThinking = "enable_thinking"
+    }
+
+    public init(enableThinking: Bool? = nil) {
+        self.enableThinking = enableThinking
+    }
+}
+
 public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     public var model: String
     public var messages: [OpenAIChatMessage]
@@ -498,6 +681,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     public var toolCallParser: String?
     public var reasoningParser: ReasoningParserFormat?
     public var reasoning: OpenAIReasoningConfig?
+    public var chatTemplateKwargs: OpenAIChatTemplateKwargs?
     public var responseFormat: OpenAIResponseFormat?
     public var stream: Bool?
     public var temperature: Float?
@@ -526,6 +710,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         case toolCallParser = "tool_call_parser"
         case reasoningParser = "reasoning_parser"
         case reasoning
+        case chatTemplateKwargs = "chat_template_kwargs"
         case responseFormat = "response_format"
         case stream
         case temperature
@@ -564,7 +749,8 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         stop: [String]? = nil,
         seed: UInt64? = nil,
         logitBias: [String: Float]? = nil,
-        streamOptions: OpenAIStreamOptions? = nil
+        streamOptions: OpenAIStreamOptions? = nil,
+        chatTemplateKwargs: OpenAIChatTemplateKwargs? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -588,6 +774,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         self.seed = seed
         self.logitBias = logitBias
         self.streamOptions = streamOptions
+        self.chatTemplateKwargs = chatTemplateKwargs
     }
 
     /// The first unsupported content part type across the messages
@@ -597,14 +784,23 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     }
 
     public var generationParameters: GenerateParameters {
+        generationParameters(defaults: nil)
+    }
+
+    func generationParameters(
+        defaults: GenerationConfigFile.SamplingDefaults?,
+        modelLimits: MLXModelCardLimits? = nil,
+        promptTokenCount: Int = 0
+    ) -> GenerateParameters {
         GenerateParameters(
-            maxTokens: maxTokens,
-            temperature: temperature ?? 0.6,
-            topP: topP ?? 1.0,
-            topK: topK ?? 0,
+            maxTokens: MLXLMServer.resolvedOutputTokenLimit(
+                maxTokens, modelLimits: modelLimits, promptTokenCount: promptTokenCount),
+            temperature: temperature ?? defaults?.temperature ?? 0.6,
+            topP: topP ?? defaults?.topP ?? 1.0,
+            topK: topK ?? defaults?.topK ?? 0,
             minP: minP ?? 0,
-            repetitionPenalty: repetitionPenalty,
-            presencePenalty: presencePenalty,
+            repetitionPenalty: repetitionPenalty ?? defaults?.repetitionPenalty,
+            presencePenalty: presencePenalty ?? defaults?.presencePenalty,
             frequencyPenalty: frequencyPenalty
         )
     }

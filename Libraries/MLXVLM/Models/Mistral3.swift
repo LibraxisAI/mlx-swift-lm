@@ -531,6 +531,7 @@ private enum Language {
                 ?? Array(repeating: "full_attention", count: config.numHiddenLayers)
             return layerTypes.map { _ in config.numKeyValueHeads }
         }
+        var kvCacheStart: KVCacheStart { .deferred }
 
         /// Access to embed_tokens
         var embedTokens: Embedding {
@@ -581,7 +582,7 @@ private enum Language {
                 try makeHybridAttentionKVCache(
                     parameters: parameters,
                     slidingWindow: config.slidingWindow,
-                    usesSlidingWindow: layerType == "sliding_attention")
+                    usesSlidingWindow: layerType == "sliding_attention", start: .deferred)
             }
         }
     }
@@ -601,6 +602,7 @@ public class Mistral3VLM: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabSize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public init(_ config: Mistral3VLMConfiguration) {
         self.config = config

@@ -227,6 +227,33 @@ public final class ModelContainer: Sendable {
         }
     }
 
+    /// Generate tokens from prepared input, returning both the `AsyncStream` and
+    /// the underlying generation `Task` so callers can await GPU/iterator drain
+    /// before releasing exclusive access to the model.
+    public func generateTask(
+        input: consuming sending LMInput,
+        parameters: GenerateParameters,
+        wiredMemoryTicket: WiredMemoryTicket? = nil,
+        tools: [[String: any Sendable]]? = nil
+    ) async throws -> (AsyncStream<Generation>, Task<Void, Never>) {
+        let needed = ModelComponent.needed(by: input)
+        let input = SendableBox(input)
+        let components = await context.read { context in
+            pendingOnDemandComponents(of: context.model, among: needed)
+        }
+        try await loadOnDemandComponents(components)
+
+        return try await context.read { context in
+            try MLXLMCommon.generateTask(
+                input: input.consume(),
+                parameters: parameters,
+                context: context,
+                wiredMemoryTicket: wiredMemoryTicket,
+                tools: tools
+            )
+        }
+    }
+
     /// Decode token IDs to a string.
     ///
     /// - Parameter tokenIds: Array of token IDs

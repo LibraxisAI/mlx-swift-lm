@@ -26,9 +26,12 @@ extension EngineLoopV2 {
     }
 
     /// Mask each committed position with the ordinary sampler. `nextState`
-    /// may intern states, so discarded drafts must never advance it. Returned
-    /// tokens have already been confirmed and must commit even before an error.
-    /// nil: a native engine faulted mid-walk, so nothing more may commit.
+    /// may intern states, so discarded drafts must never advance it. When the
+    /// sampler and constraints support pure CPU prefix simulation, masks and
+    /// samples all `1+k` columns in 1 GPU evaluation and confirms only the
+    /// accepted prefix; otherwise falls back cleanly to serial column sampling.
+    /// Returned tokens have already been confirmed and must commit even before
+    /// an error. nil: a native engine faulted mid-walk, so nothing more may commit.
     func mtpSampleAndConfirmConstrainedPrefixes(
         logits: MLXArray, rows: [CBv2MTPGrammarRow], draftPacket: [Int32], depth: Int,
         commonLimit: Int, independentWidths: Bool, step: CBv2InFlightStep,
@@ -38,7 +41,102 @@ extension EngineLoopV2 {
         var rows = rows
         var prefixes = rows.map { _ in CBv2MTPGrammarPrefix() }
         let limit = independentWidths ? depth + 1 : commonLimit
-        for column in 0 ..< limit {
+        var startColumn = 0
+
+        if limit > 1, !rows.isEmpty, mtpGrammarColumnSubmittedForTesting == nil,
+            let defaultSampler = sampler as? CBv2DefaultSampler
+        {
+            let rowLogits = concatenated(
+                rows.map { row in
+                    let batch = row.batchIndex
+                    return logits[batch ..< batch + 1, 0 ..< limit, 0...]
+                }, axis: 0)
+            let draftsPerRow = rows.map { row in
+                (0 ..< depth).map { Int(draftPacket[row.batchIndex * depth + $0]) }
+            }
+            if let batched = defaultSampler.mtpVerifyConstrainedWindow(
+                logits: rowLogits, rows: rows.map(\.context),
+                drafts: draftsPerRow, width: limit)
+            {
+                let flatTokens: [Int]
+                if nativeShutdownState != nil {
+                    guard
+                        let values = mtpNativeGrammarColumn(
+                            batched.tokens.reshaped([-1]), column: 0, step: step,
+                            commitHeld: &nativeCommitHeld)
+                    else { return nil }
+                    flatTokens = values
+                } else {
+                    flatTokens = batched.tokens.reshaped([-1]).asArray(Int32.self).map(Int.init)
+                }
+                CBv2CoreInstrumentation.recordHostSync()
+
+                var fallbackColumn: Int?
+                for column in 0 ..< limit {
+                    var active: [Int] = []
+                    var failedAtColumn = false
+                    var needsSerialFallback = false
+                    for index in rows.indices where !prefixes[index].finished {
+                        if rows[index].nonFinite[column] {
+                            prefixes[index].nonFinite = true
+                            prefixes[index].finished = true
+                            failedAtColumn = true
+                        } else if column >= batched.simulatedColumns[index] {
+                            needsSerialFallback = true
+                        } else {
+                            active.append(index)
+                        }
+                    }
+                    if failedAtColumn && column > 0 && !independentWidths { break }
+                    if needsSerialFallback {
+                        fallbackColumn = column
+                        break
+                    }
+                    guard !active.isEmpty else { break }
+
+                    var confirmedTokens: [Int] = []
+                    var confirmedIDs: [CBv2RequestID] = []
+                    confirmedTokens.reserveCapacity(active.count)
+                    confirmedIDs.reserveCapacity(active.count)
+                    for index in active {
+                        let id = rows[index].context.id
+                        if let colFailure = batched.failures[index][column] {
+                            defaultSampler.latchTokenConstraintFailure(colFailure, for: id)
+                        }
+                        confirmedTokens.append(flatTokens[index * limit + column])
+                        confirmedIDs.append(id)
+                    }
+                    sampler.confirmSampledTokens(confirmedTokens, requestIDs: confirmedIDs)
+
+                    var commonFinished = false
+                    for (index, token) in zip(active, confirmedTokens) {
+                        let row = rows[index]
+                        prefixes[index].tokens.append(token)
+                        rows[index].context.outputTokens.append(token)
+                        let failure = sampler.tokenConstraintFailure(for: row.context.id)
+                        prefixes[index].failure = failure
+                        let matches =
+                            column < depth
+                            && token == Int(draftPacket[row.batchIndex * depth + column])
+                        if matches && failure == nil { prefixes[index].accepted += 1 }
+                        let finished =
+                            !matches || failure != nil || row.stopTokens.contains(token)
+                            || rows[index].context.outputTokens.count >= row.context.maxTokens
+                        prefixes[index].finished = finished
+                        commonFinished = commonFinished || finished
+                    }
+                    if !independentWidths && commonFinished { break }
+                }
+
+                if let fallback = fallbackColumn {
+                    startColumn = fallback
+                } else {
+                    return Dictionary(uniqueKeysWithValues: zip(rows.map(\.context.id), prefixes))
+                }
+            }
+        }
+
+        for column in startColumn ..< limit {
             var active: [Int] = []
             var failedAtColumn = false
             for index in rows.indices where !prefixes[index].finished {

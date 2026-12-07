@@ -155,9 +155,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// Gets or creates a cached GrammarTokenizer for the given model.
     static func makeGrammarTokenizer(
         modelID: String,
-        tokenizer: any Tokenizer
+        tokenizer: any Tokenizer,
+        configuration: ModelConfiguration
     ) async throws -> GrammarTokenizer {
-        try await cache.makeGrammarTokenizer(modelID: modelID, tokenizer: tokenizer)
+        try await cache.makeGrammarTokenizer(
+            modelID: modelID, tokenizer: tokenizer, configuration: configuration)
     }
 
     /// Gets the cached per-model tokenizer-derived logit biases (closing +
@@ -169,7 +171,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         await cache.makeTokenizerBias(modelID: modelID, tokenizer: tokenizer)
     }
 
-    /// Gets a constraint by cloning a cached compiled template (or compiling one first).
+    /// Gets a constraint over a cached compiled grammar (compiling it on first use).
     static func makeConstraint(
         modelID: String,
         kind: ConstraintKind,
@@ -193,6 +195,17 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// `warmUp()` pre-created the tokenizer.
     static func hasCachedGrammarTokenizer(modelID: String) async -> Bool {
         await cache.hasCachedGrammarTokenizer(modelID: modelID)
+    }
+
+    /// Number of compiled grammars the shared cache holds for the model.
+    /// Internal test seam for `ConstraintTemplateCacheTests`.
+    static func cachedConstraintTemplateCount(modelID: String) async -> Int {
+        await cache.cachedConstraintTemplateCount(modelID: modelID)
+    }
+
+    /// Number of grammars the shared cache has compiled. Internal test seam.
+    static func constraintCompilationCount() async -> Int {
+        await cache.constraintCompilationCount
     }
 
     /// Evicts every cached model, tokenizer, constraint template, and per-model
@@ -377,12 +390,13 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         // single contiguous, serialized block.
         //
         // We deliberately do NOT pre-build a constraint template here:
-        // makeConstraint is keyed on modelID:kind:source, where `source` is the
+        // makeConstraint is keyed on modelID:kind:fastForward:source, where `source` is the
         // per-request schema/tool grammar that prewarm doesn't possess — a
         // pre-built constraint would land under a key no real respond() reads.
         let tokenizer = await container.tokenizer
+        let containerConfiguration = await container.configuration
         _ = try await Self.makeGrammarTokenizer(
-            modelID: modelID, tokenizer: tokenizer)
+            modelID: modelID, tokenizer: tokenizer, configuration: containerConfiguration)
 
         // Force Metal shader JIT with a minimal 1-token generate, run inside
         // `perform` so the forward pass + synchronize serialize against any
@@ -943,8 +957,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     ["incompleteOutput": true], entryID: entryID, into: channel)
                             } else if !result.toolCalls.isEmpty {
                                 for call in result.toolCalls {
-                                    let argumentsData = try JSONEncoder().encode(
-                                        call.function.arguments)
+                                    let argumentsData = try call.function.encodedArguments()
                                     let arguments = String(
                                         decoding: argumentsData, as: UTF8.self)
                                     await Self.emitToolCall(
@@ -1007,7 +1020,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
 
                         let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
                             modelID: modelID,
-                            tokenizer: context.tokenizer
+                            tokenizer: context.tokenizer,
+                            configuration: context.configuration
                         )
                         let constraint = try await MLXLanguageModel.makeConstraint(
                             modelID: modelID,
@@ -1396,7 +1410,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         ) async throws {
             let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
                 modelID: modelID,
-                tokenizer: context.tokenizer)
+                tokenizer: context.tokenizer,
+                configuration: context.configuration)
             let constraint = try await MLXLanguageModel.makeConstraint(
                 modelID: modelID,
                 kind: .json,

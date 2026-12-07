@@ -74,6 +74,12 @@ public protocol KVCache: Evaluatable, Updatable {
     /// Rebuild a cache from the `state` and `metaState` it saved.
     static func restore(state: [MLXArray], metaState: [String]) throws -> any KVCache
 
+    /// Approximate number of bytes held by this cache's allocated buffers.
+    ///
+    /// The basis is the *allocated* (step-rounded) buffers returned by
+    /// `innerState()`, not the offset-sliced ``state``.
+    var nbytes: Int { get }
+
     /// whether this cache can be trimmed
     var isTrimmable: Bool { get }
 
@@ -144,6 +150,11 @@ extension KVCache {
     public func prepare(lengths: MLXArray?) {}
 
     public func finalize() {}
+
+    /// Sum of the allocated buffers from `innerState()`.
+    public var nbytes: Int {
+        innerState().reduce(0) { $0 + $1.nbytes }
+    }
 }
 
 public func withPreparedCache<Result>(
@@ -276,6 +287,11 @@ open class BaseKVCache: KVCache {
                 fatalError("This cache has no meta_state but a meta_state was set.")
             }
         }
+    }
+
+    /// Sum of the allocated buffers from `innerState()`.
+    open var nbytes: Int {
+        innerState().reduce(0) { $0 + $1.nbytes }
     }
 
     open var isTrimmable: Bool { false }
@@ -1128,6 +1144,24 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         "\(String(describing: Self.self)) offset: \(offset), maxSize: \(maxCacheSize.description), keep: \(keep), idx: \(idx), wrapped: \(wrapped)"
+    }
+
+    /// Compact oversized prefill buffers down to ``storageCapacity`` while
+    /// preserving ``keep``, ``offset``, and exact continuation semantics for
+    /// subsequent prefill or decode steps.
+    ///
+    /// A single-pass multi-token prefill into an empty rotating cache retains
+    /// the full prompt tensor until the first single-token decode step trims it.
+    /// Calling this before snapshotting a prefix cache avoids pinning O(prompt)
+    /// memory for sliding-window layers whose attention window is fixed.
+    public func compactToWindow() {
+        guard let keys = self.keys, let values = self.values else { return }
+        let trimSize = keys.dim(2) - storageCapacity
+        guard trimSize > 0 else { return }
+        self.keys = trim(trimSize: trimSize, keys)
+        self.values = trim(trimSize: trimSize, values)
+        self.idx = storageCapacity
+        self.wrappedFlag = false
     }
 
     public override func copy() -> any KVCache {
@@ -2682,7 +2716,7 @@ public func makePromptCacheWithLayerCount(
 ) throws -> [KVCache] {
     let parameters = maxKVSize.map { GenerateParameters(maxKVSize: $0) }
     return try (0 ..< numLayers).map { _ in
-        try makeAttentionKVCache(parameters: parameters)
+        try makeAttentionKVCache(parameters: parameters, start: .deferred)
     }
 }
 
@@ -2904,7 +2938,10 @@ public func quantizedScaledDotProductAttention(
         // head axis. The reshape stays outside the compiled core so the core
         // never bakes in a head-count constant. The fused, numerically-stable
         // softmax then folds the sink into the denominator.
-        let sinkLogits = sinks.reshaped([1, nQHeads, 1, 1])
+        precondition(
+            sinks.ndim == 1 && sinks.dim(0) == nQHeads,
+            "sinks must have one value per query head")
+        let sinkLogits = sinks.asType(scores.dtype).reshaped([1, nQHeads, 1, 1])
         attentionWeights4D = compiledQuantizedAttentionSoftmaxWithSink(scores, sinkLogits)
     } else {
         // Fused, stable no-sink softmax. Unlike the generic softmax, this keeps

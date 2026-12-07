@@ -742,6 +742,15 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
     public func canEverFit(
         promptTokens: Int, maxTokens: Int, additionalBackendBytes: Int = 0
     ) -> Bool {
+        canEverFit(
+            promptTokens: promptTokens, maxTokens: maxTokens,
+            additionalBackendBytes: additionalBackendBytes, concurrentRequests: 1)
+    }
+
+    package func canEverFit(
+        promptTokens: Int, maxTokens: Int, additionalBackendBytes: Int,
+        concurrentRequests: Int
+    ) -> Bool {
         let (tokens, overflow) = promptTokens.addingReportingOverflow(max(maxTokens, 0))
         guard !overflow, additionalBackendBytes >= 0,
             let allocated = allocatedBytesChecked(forTokens: tokens),
@@ -760,7 +769,7 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
             minimum = sized
         }
         guard let bytes = Self.add(backend, minimum) else { return false }
-        return bytes <= admissibleBytesCapacity
+        return bytes <= admissibleBytesCapacity / max(1, concurrentRequests)
     }
 
     /// Non-mutating replay of the exact reserve/unreserve/release timeline a

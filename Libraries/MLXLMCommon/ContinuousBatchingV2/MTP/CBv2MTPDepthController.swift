@@ -19,6 +19,9 @@ struct CBv2MTPDepthDecision: Equatable {
 struct CBv2MTPControllerSnapshot {
     let selectedDepth: Int
     let decodeRowBucket: Int
+    let rounds: Int
+    let draftedTokens: Int
+    let acceptedTokens: Int
     let conditionalAcceptance: [Double]
     let costInputs: [CBv2MTPCostInput]
 }
@@ -50,10 +53,37 @@ final class CBv2MTPDepthController {
     private static let costClampFraction = 0.25
     private static let acceptanceAlpha = 0.1
     private static let acceptanceMinSamples = 10
+    private static let rampAcceptanceMinSamples = 4
+    private static let marginalRampAcceptanceThreshold = 0.65
     private static let hysteresisFraction = 0.05
     private static let baseProbeInterval = 8
     private static let maxProbeInterval = 256
     private static let committedBaselineMinSamples = 3
+
+    private static func decayHysteresisFraction(for decodeRowBucket: Int, currentDepth: Int) -> Double {
+        switch decodeRowBucket {
+        case ...1:
+            return currentDepth > 1 ? 0.06 : hysteresisFraction
+        case 2:
+            return 0.08
+        default:
+            return 0.12
+        }
+    }
+
+    private static func decayConfirmationRounds(
+        for decodeRowBucket: Int, currentDepth: Int, targetDepth: Int
+    ) -> Int {
+        guard currentDepth > targetDepth else { return 1 }
+        switch decodeRowBucket {
+        case ...1:
+            return (currentDepth > 1 && targetDepth > 0) ? 2 : 1
+        case 2:
+            return 2
+        default:
+            return 3
+        }
+    }
 
     private struct CostState {
         var samples = 0
@@ -103,17 +133,29 @@ final class CBv2MTPDepthController {
             }
         }
 
+        func seenCount(at position: Int) -> Int {
+            position > 0 && position < seen.count ? seen[position] : 0
+        }
+
+        func measuredRate(at position: Int) -> Double? {
+            position > 0 && position < seen.count && seen[position] > 0 ? rates[position] : nil
+        }
+
         func rate(at position: Int) -> Double {
-            if position > 0, position < seen.count,
-                seen[position] >= CBv2MTPDepthController.acceptanceMinSamples
-            {
+            let required =
+                position <= 1
+                ? CBv2MTPDepthController.acceptanceMinSamples
+                : CBv2MTPDepthController.rampAcceptanceMinSamples
+            if position > 0, position < seen.count, seen[position] >= required {
                 return rates[position]
             }
             guard position > 1 else { return 1 }
             for prior in stride(from: position - 1, through: 1, by: -1) {
-                if prior < seen.count,
-                    seen[prior] >= CBv2MTPDepthController.acceptanceMinSamples
-                {
+                let priorRequired =
+                    prior == 1
+                    ? CBv2MTPDepthController.acceptanceMinSamples
+                    : CBv2MTPDepthController.rampAcceptanceMinSamples
+                if prior < seen.count, seen[prior] >= priorRequired {
                     return rates[prior]
                 }
             }
@@ -163,6 +205,7 @@ final class CBv2MTPDepthController {
         var committedWindow: CBv2MTPCommittedWindow?
         var acceptance = AcceptanceState()
         var activeDepth = 0
+        var pendingDecayCount = 0
         var probeInterval = CBv2MTPDepthController.baseProbeInterval
         var roundsSinceProbe = 0
     }
@@ -172,6 +215,7 @@ final class CBv2MTPDepthController {
     /// Fixed depth by planned decode rows (`CBv2MTPConfig.fixedDraftTokensByDecodeRows`).
     let fixedDepthByDecodeRows: [Int]?
     let usesCommittedDecodeBaseline: Bool
+    private let telemetry: CBv2RuntimeTelemetryCounters
     private var buckets: [Int: BucketState] = [:]
     private struct VerificationShape: Hashable {
         let rowCount: Int
@@ -185,7 +229,8 @@ final class CBv2MTPDepthController {
 
     init(
         maxDepth: Int, fixedDepth: Int?, fixedDepthByDecodeRows: [Int]? = nil,
-        useCommittedDecodeBaseline: Bool = false
+        useCommittedDecodeBaseline: Bool = false,
+        telemetry: CBv2RuntimeTelemetryCounters = CBv2RuntimeTelemetryCounters()
     ) {
         let resolvedMax = min(max(maxDepth, 0), CBv2MTPConfig.testedMaxDraftTokens)
         self.maxDepth = resolvedMax
@@ -196,6 +241,7 @@ final class CBv2MTPDepthController {
             ? nil : fixedDepthByDecodeRows
         self.fixedDepthByDecodeRows = table.map { $0.map { min(max($0, 0), resolvedMax) } }
         self.usesCommittedDecodeBaseline = useCommittedDecodeBaseline && fixedDepth == nil
+        self.telemetry = telemetry
     }
 
     static func decodeRowBucket(_ rows: Int) -> Int {
@@ -310,9 +356,15 @@ final class CBv2MTPDepthController {
 
     func observeAcceptance(decodeRowBucket: Int, drafted: Int, accepted: Int) {
         guard decodeRowBucket > 0, drafted > 0 else { return }
+        let clampedAccepted = min(max(accepted, 0), drafted)
         var state = buckets[decodeRowBucket] ?? BucketState()
-        state.acceptance.observe(drafted: drafted, accepted: accepted)
+        state.acceptance.observe(drafted: drafted, accepted: clampedAccepted)
         buckets[decodeRowBucket] = state
+        telemetry.recordMTPRound(drafted: drafted, accepted: clampedAccepted)
+    }
+
+    func telemetrySnapshot() -> CBv2RuntimeTelemetrySnapshot {
+        telemetry.snapshot()
     }
 
     func observeCost(decodeRowBucket: Int, depth: Int, wallTimeNanos: UInt64) {
@@ -420,11 +472,37 @@ final class CBv2MTPDepthController {
             }
         }
         let state = buckets[lastDecision.decodeRowBucket]
+        let counters = telemetry.snapshot()
         return CBv2MTPControllerSnapshot(
             selectedDepth: lastDecision.depth,
             decodeRowBucket: lastDecision.decodeRowBucket,
+            rounds: counters.mtpRounds,
+            draftedTokens: counters.mtpDraftedTokens,
+            acceptedTokens: counters.mtpAcceptedTokens,
             conditionalAcceptance: state?.acceptance.trustedRates ?? [],
             costInputs: inputs)
+    }
+
+    private func effectiveDepthLimit(for state: BucketState) -> Int {
+        guard maxDepth > 0 else { return 0 }
+        var supported = 0
+        let baselineGoodput = goodput(depth: 0, state: state)
+        for position in 1 ... maxDepth {
+            let hasTrusted = state.acceptance.seenCount(at: position) >= Self.acceptanceMinSamples
+            let hasRampEvidence =
+                state.acceptance.seenCount(at: position) >= Self.rampAcceptanceMinSamples
+                && (state.activeDepth >= position
+                    || (state.costs[position] != nil
+                        && baselineGoodput > 0
+                        && goodput(depth: position, state: state) > baselineGoodput))
+            guard hasTrusted || hasRampEvidence else { break }
+            guard let measured = state.acceptance.measuredRate(at: position),
+                measured >= Self.marginalRampAcceptanceThreshold
+            else { break }
+            supported = position
+        }
+        let trustedFloor = min(maxDepth, state.acceptance.frontier + 1)
+        return max(trustedFloor, min(min(maxDepth, 5), max(1, supported + 1)))
     }
 
     private func decide(
@@ -458,8 +536,9 @@ final class CBv2MTPDepthController {
                 mutate: mutate)
         }
 
-        let state = buckets[bucket] ?? BucketState()
-        let limit = min(maxDepth, state.acceptance.frontier + 1)
+        var state = buckets[bucket] ?? BucketState()
+        let explorationLimit = effectiveDepthLimit(for: state)
+        let evaluationLimit = min(maxDepth, max(explorationLimit, state.activeDepth))
         let decision: CBv2MTPDepthDecision
 
         if state.costs[0] == nil {
@@ -476,19 +555,19 @@ final class CBv2MTPDepthController {
                 isExploration: false)
         } else if let window = state.committedWindow {
             decision = CBv2MTPDepthDecision(
-                depth: min(window.decision.depth, limit), decodeRowBucket: bucket,
+                depth: min(window.decision.depth, evaluationLimit), decodeRowBucket: bucket,
                 reason: window.decision.isExploration ? "explore_window" : "goodput_window",
                 isExploration: window.decision.isExploration)
-        } else if let unsampled = (0 ... limit).first(where: { state.costs[$0] == nil }) {
+        } else if let unsampled = (0 ... explorationLimit).first(where: { state.costs[$0] == nil }) {
             decision = CBv2MTPDepthDecision(
                 depth: unsampled, decodeRowBucket: bucket, reason: "explore_cost",
                 isExploration: true)
         } else {
-            let current = min(state.activeDepth, limit)
+            let current = min(state.activeDepth, evaluationLimit)
             let currentGoodput = goodput(depth: current, state: state)
             var best = current
             var bestGoodput = currentGoodput
-            for depth in 0 ... limit {
+            for depth in 0 ... evaluationLimit {
                 let candidate = goodput(depth: depth, state: state)
                 if candidate > bestGoodput {
                     best = depth
@@ -498,22 +577,55 @@ final class CBv2MTPDepthController {
 
             var selected = current
             var reason = current == 0 ? "unprofitable" : "goodput"
-            if best != current {
-                if (usesCommittedDecodeBaseline && best == 0)
-                    || currentGoodput <= 0
+            if best > current {
+                state.pendingDecayCount = 0
+                if currentGoodput <= 0
                     || bestGoodput >= currentGoodput * (1 + Self.hysteresisFraction)
                 {
                     selected = best
-                    reason = best == 0 ? "unprofitable" : "goodput"
+                    reason = "goodput"
                 } else {
                     reason = "hysteresis"
+                }
+            } else if best < current {
+                if (usesCommittedDecodeBaseline && best == 0) || currentGoodput <= 0 {
+                    selected = best
+                    reason = best == 0 ? "unprofitable" : "goodput"
+                    state.pendingDecayCount = 0
+                } else {
+                    let decayMargin = Self.decayHysteresisFraction(
+                        for: bucket, currentDepth: current)
+                    if bestGoodput >= currentGoodput * (1 + decayMargin) {
+                        let nextStreak = state.pendingDecayCount + 1
+                        let required = Self.decayConfirmationRounds(
+                            for: bucket, currentDepth: current, targetDepth: best)
+                        if nextStreak >= required {
+                            selected = best == 0 ? 0 : max(best, current - 1)
+                            reason = selected == 0 ? "unprofitable" : "goodput"
+                            state.pendingDecayCount = 0
+                        } else {
+                            reason = "hysteresis"
+                            state.pendingDecayCount = nextStreak
+                        }
+                    } else {
+                        reason = "hysteresis"
+                        state.pendingDecayCount = 0
+                    }
+                }
+            } else {
+                state.pendingDecayCount = 0
+            }
+
+            if mutate, buckets[bucket] != nil || state.pendingDecayCount > 0 {
+                if buckets[bucket]?.pendingDecayCount != state.pendingDecayCount {
+                    buckets[bucket] = state
                 }
             }
 
             var explore = false
             let nextRounds = state.roundsSinceProbe + 1
             if nextRounds >= state.probeInterval {
-                let probe = min(selected + 1, limit)
+                let probe = min(selected + 1, explorationLimit)
                 if probe > selected {
                     selected = probe
                     reason = "explore_deeper"
@@ -542,6 +654,7 @@ final class CBv2MTPDepthController {
         }
         if decision.depth != state.activeDepth {
             state.activeDepth = decision.depth
+            state.pendingDecayCount = 0
             state.probeInterval = Self.baseProbeInterval
             state.roundsSinceProbe = 0
         } else {
@@ -574,7 +687,11 @@ final class CBv2MTPDepthController {
     private func finish(
         _ decision: CBv2MTPDepthDecision, mutate: Bool
     ) -> CBv2MTPDepthDecision {
-        if mutate { lastDecision = decision }
+        if mutate {
+            lastDecision = decision
+            telemetry.recordMTPDecision(
+                depth: decision.depth, decodeRowBucket: decision.decodeRowBucket)
+        }
         return decision
     }
 }

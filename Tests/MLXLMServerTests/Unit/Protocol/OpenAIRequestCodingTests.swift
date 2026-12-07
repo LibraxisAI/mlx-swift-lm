@@ -84,6 +84,50 @@ extension UnitTests {
         }
 
         @Test
+        func toolSpecSanitizesSchemalessAndUnionParametersForStrictJinjaTemplates() throws {
+            let tool = OpenAITool(
+                function: .init(
+                    name: "call_mcp_tool",
+                    description: "Invoke an MCP tool",
+                    parameters: .object([
+                        "type": .string("object"),
+                        "properties": .object([
+                            "arguments": .object(["description": .string("Arbitrary JSON args")]),
+                            "label": .object(["type": .array([.string("string"), .string("null")])]),
+                            "count": .object([
+                                "anyOf": .array([
+                                    .object(["type": .string("integer")]),
+                                    .object(["type": .string("null")]),
+                                ])
+                            ]),
+                            "extra": .object([
+                                "type": .string("object"),
+                                "additionalProperties": .bool(true),
+                            ]),
+                        ]),
+                    ])))
+            let function = try #require(tool.toolSpec()["function"] as? [String: any Sendable])
+            let parameters = try #require(function["parameters"] as? [String: any Sendable])
+            let props = try #require(parameters["properties"] as? [String: any Sendable])
+
+            let arguments = try #require(props["arguments"] as? [String: any Sendable])
+            #expect(arguments["type"] as? String == "object")
+            #expect(arguments["properties"] as? [String: any Sendable] != nil)
+
+            let label = try #require(props["label"] as? [String: any Sendable])
+            #expect(label["type"] as? String == "string")
+            #expect(label["nullable"] as? Bool == true)
+
+            let count = try #require(props["count"] as? [String: any Sendable])
+            #expect(count["type"] as? String == "integer")
+            #expect(count["nullable"] as? Bool == true)
+
+            let extra = try #require(props["extra"] as? [String: any Sendable])
+            #expect(extra["type"] as? String == "object")
+            #expect(extra["properties"] as? [String: any Sendable] != nil)
+        }
+
+        @Test
         func toolChoiceDecodesModesAndNames() throws {
             #expect(try decode(OpenAIToolChoice.self, #""auto""#) == .mode(.auto))
             #expect(try decode(OpenAIToolChoice.self, #""none""#) == .mode(.none))
@@ -131,7 +175,7 @@ extension UnitTests {
         func generationParametersUseTheDefaults() {
             let defaults = OpenAIChatCompletionRequest(model: "m", messages: [])
                 .generationParameters
-            #expect(defaults.maxTokens == nil)
+            #expect(defaults.maxTokens == MLXLMServer.resolvedOutputTokenLimit(nil))
             #expect(defaults.temperature == 0.6)
             #expect(defaults.topP == 1.0)
             #expect(defaults.topK == 0)

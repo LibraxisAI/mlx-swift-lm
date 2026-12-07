@@ -11,12 +11,12 @@
 // is still on the GPU; only the fill itself — one token readback plus a few
 // row copies — sits between step N finishing and step N+1 being submitted.
 //
-// Scope discipline: a scope is opened ONLY by steps whose input tokens are
-// still lazy (the chained decode); every other forward (prefill, mixed step,
-// MTP rounds, teacher forcing, TokenIterator) sees no scope and models take
-// their ordinary eager path. Dropping a scope that still holds fills is a
-// programming error and traps — a graph submitted against an unfilled
-// placeholder would otherwise decode from stale rows silently.
+// Scope discipline: a scope is opened by steps whose input tokens are still
+// lazy (chained decode and MTP target verification); every other forward
+// (prefill, mixed step, teacher forcing, TokenIterator) sees no scope and
+// models take their ordinary eager path. Dropping a scope that still holds
+// fills is a programming error and traps — a graph submitted against an
+// unfilled placeholder would otherwise decode from stale rows silently.
 //
 // Thread confinement: the scope is published through the current thread's
 // dictionary; `open` / `register` / `close` must happen on the thread that
@@ -32,6 +32,9 @@ public final class CBv2DeferredHostFill {
     public static var current: CBv2DeferredHostFill? {
         Thread.current.threadDictionary[threadKey] as? CBv2DeferredHostFill
     }
+
+    /// Whether a deferred host-fill scope is currently open on this thread.
+    public static var hasOpenScope: Bool { current != nil }
 
     private enum State { case open, closed, ran }
     private var state: State = .open

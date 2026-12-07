@@ -79,17 +79,20 @@ final class Qwen4LayerSubmissionTests: XCTestCase {
         }
         let output = slot + Float(2)
         let before = Qwen4ExpLayerSubmissionInvocation.snapshot()
-        XCTAssertTrue(plan.submit(output))
-        XCTAssertEqual(fills, 1)
+        let beforeSuppressed = Qwen4ExpLayerSubmissionInvocation.suppressedByDeferredScope()
+        // F-1: never drain or submit mid-graph while a deferred host-fill scope is open.
+        XCTAssertFalse(plan.submit(output))
+        XCTAssertEqual(fills, 0)
         XCTAssertTrue(CBv2DeferredHostFill.current === scope)
-        eval(output)
-        XCTAssertEqual(output.asArray(Float.self), [9, 9, 9, 9])
         scope.register { fills += 1 }
-        XCTAssertTrue(plan.submit(output + Float(1)))
-        XCTAssertEqual(fills, 2)
-        XCTAssertEqual(Qwen4ExpLayerSubmissionInvocation.snapshot() - before, 2)
+        XCTAssertFalse(plan.submit(output + Float(1)))
+        XCTAssertEqual(fills, 0)
+        XCTAssertEqual(Qwen4ExpLayerSubmissionInvocation.snapshot(), before)
+        XCTAssertEqual(Qwen4ExpLayerSubmissionInvocation.suppressedByDeferredScope() - beforeSuppressed, 2)
         scope.close(); scope.run()
         XCTAssertEqual(fills, 2)
+        eval(output)
+        XCTAssertEqual(output.asArray(Float.self), [9, 9, 9, 9])
     }
 
     func testExistingAndDeferredLateFaultsPreventSubmission() throws {
@@ -113,13 +116,18 @@ final class Qwen4LayerSubmissionTests: XCTestCase {
                 keys: native, values: wrong, expected: .bfloat16, layerIndex: 1))
         }
         let before = Qwen4ExpLayerSubmissionInvocation.snapshot()
-        XCTAssertFalse(plan.submit(hidden), "A deferred callback may reveal a late fault")
+        let beforeSuppressed = Qwen4ExpLayerSubmissionInvocation.suppressedByDeferredScope()
+        XCTAssertFalse(plan.submit(hidden), "Open deferred scope suppresses early layer submission")
+        XCTAssertEqual(Qwen4ExpLayerSubmissionInvocation.snapshot(), before)
+        XCTAssertEqual(Qwen4ExpLayerSubmissionInvocation.suppressedByDeferredScope() - beforeSuppressed, 1)
+        XCTAssertTrue(CBv2DeferredHostFill.current === scope)
+        // Once the scope closes and runs, the late fault poisons the bank and prevents submission.
+        scope.close(); scope.run()
         XCTAssertFalse(plan.submit(hidden), "An already faulted bank stays closed")
         XCTAssertEqual(Qwen4ExpLayerSubmissionInvocation.snapshot(), before)
         XCTAssertNil(Qwen4ExpLayerSubmission.plan(batchSize: 1, sequenceWidth: 1,
             hasEmbeddings: false, hasPositions: false, caches: caches,
             environment: [:]))
-        XCTAssertTrue(CBv2DeferredHostFill.current === scope)
     }
 
     func testPartiallySubmittedLayerFaultRetiresAndSameIDRecovers() async throws {

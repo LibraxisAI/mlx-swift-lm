@@ -633,6 +633,7 @@ public func loadParoQuantModel<T: LanguageModel>(
         directory: directory, stopStrings: genConfig?.stopStrings,
         toolCallFormat: toolCallFormat)
     config.eosTokenIds = eosTokenIds
+    config.generationSampling = genConfig?.sampling
 
     // Chat conventions. Same precedence as the model factories: an explicit
     // value from the caller wins; then a registered resolver, which sees the

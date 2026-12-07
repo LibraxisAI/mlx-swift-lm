@@ -165,6 +165,7 @@ public struct Gemma4VisionConfiguration: Codable, Sendable {
 }
 
 package struct Gemma4AudioConfiguration: Codable, Sendable {
+    package let modelType: String
     package let hiddenSize: Int
     package let hiddenLayers: Int
     package let attentionHeads: Int
@@ -176,11 +177,13 @@ package struct Gemma4AudioConfiguration: Codable, Sendable {
     package let attentionContextLeft: Int
     package let attentionContextRight: Int
     package let attentionLogitCap: Float
+    package let attentionInvalidLogitsValue: Float
     package let residualWeight: Float
     package let gradientClipping: Float
     package let useClippedLinears: Bool
 
     enum CodingKeys: String, CodingKey {
+        case modelType = "model_type"
         case hiddenSize = "hidden_size"
         case hiddenLayers = "num_hidden_layers"
         case attentionHeads = "num_attention_heads"
@@ -192,6 +195,7 @@ package struct Gemma4AudioConfiguration: Codable, Sendable {
         case attentionContextLeft = "attention_context_left"
         case attentionContextRight = "attention_context_right"
         case attentionLogitCap = "attention_logit_cap"
+        case attentionInvalidLogitsValue = "attention_invalid_logits_value"
         case residualWeight = "residual_weight"
         case gradientClipping = "gradient_clipping"
         case useClippedLinears = "use_clipped_linears"
@@ -199,6 +203,7 @@ package struct Gemma4AudioConfiguration: Codable, Sendable {
 
     package init(from decoder: any Swift.Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "gemma4_audio"
         hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 1024
         hiddenLayers = try c.decodeIfPresent(Int.self, forKey: .hiddenLayers) ?? 12
         attentionHeads = try c.decodeIfPresent(Int.self, forKey: .attentionHeads) ?? 8
@@ -215,6 +220,8 @@ package struct Gemma4AudioConfiguration: Codable, Sendable {
             try c.decodeIfPresent(Int.self, forKey: .attentionContextRight) ?? 0
         attentionLogitCap =
             try c.decodeIfPresent(Float.self, forKey: .attentionLogitCap) ?? 50
+        attentionInvalidLogitsValue =
+            try c.decodeIfPresent(Float.self, forKey: .attentionInvalidLogitsValue) ?? -1e9
         residualWeight = try c.decodeIfPresent(Float.self, forKey: .residualWeight) ?? 0.5
         gradientClipping =
             try c.decodeIfPresent(Float.self, forKey: .gradientClipping) ?? 1e10
@@ -226,7 +233,8 @@ package struct Gemma4AudioConfiguration: Codable, Sendable {
             subsamplingConvChannels[0] % 4 == 0, convKernelSize > 0,
             attentionChunkSize > 0, attentionContextLeft > 0, attentionContextRight >= 0,
             rmsNormEps.isFinite, rmsNormEps > 0, attentionLogitCap.isFinite, attentionLogitCap > 0,
-            gradientClipping.isFinite, gradientClipping > 0, residualWeight.isFinite
+            gradientClipping.isFinite, gradientClipping > 0, residualWeight.isFinite,
+            attentionInvalidLogitsValue.isFinite
         else {
             throw DecodingError.dataCorruptedError(
                 forKey: .hiddenSize, in: c,
@@ -265,7 +273,7 @@ package final class Gemma4RMSNormZeroShift: Module, UnaryLayer {
 
 // MARK: - Vision
 
-final class Gemma4ClippableLinear: Module, UnaryLayer {
+package final class Gemma4ClippableLinear: Module, UnaryLayer {
     let useClipping: Bool
 
     @ModuleInfo(key: "linear") var linear: Linear
@@ -274,7 +282,7 @@ final class Gemma4ClippableLinear: Module, UnaryLayer {
     @ModuleInfo(key: "output_min") var outputMin: MLXArray?
     @ModuleInfo(key: "output_max") var outputMax: MLXArray?
 
-    init(inFeatures: Int, outFeatures: Int, bias: Bool = false, useClipping: Bool) {
+    package init(inFeatures: Int, outFeatures: Int, bias: Bool = false, useClipping: Bool) {
         self.useClipping = useClipping
         self._linear.wrappedValue = Linear(inFeatures, outFeatures, bias: bias)
         if useClipping {
@@ -286,7 +294,7 @@ final class Gemma4ClippableLinear: Module, UnaryLayer {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    package func callAsFunction(_ x: MLXArray) -> MLXArray {
         let clippedInput =
             if let inputMin, let inputMax {
                 clip(x, min: inputMin, max: inputMax)
@@ -731,14 +739,34 @@ package final class Gemma4AudioModel: Module {
             inputFeatures.ndim == 2
             ? inputFeatures.expandedDimensions(axis: 0)
             : inputFeatures
-        var hidden = subsampleConvProjection(frames)
+        return encode(subsampleConvProjection(frames))
+    }
+
+    /// Encodes padded log-mel frames and returns the subsampled validity mask.
+    package func callAsFunction(encodings: MLXArray, mask: MLXArray) -> (
+        encodings: MLXArray, mask: MLXArray
+    ) {
+        let frames = encodings.ndim == 2 ? encodings.expandedDimensions(axis: 0) : encodings
+        let validFrames = (mask.ndim == 1 ? mask.expandedDimensions(axis: 0) : mask).asType(.bool)
+        let (hidden, subsampledMask) = subsampleConvProjection(frames, mask: validFrames)
+        return (encode(hidden, validFrames: subsampledMask), subsampledMask)
+    }
+
+    private func encode(_ input: MLXArray, validFrames: MLXArray? = nil) -> MLXArray {
+        var hidden = input
         // The reference keeps the sinusoids in the activation dtype.
         let positions = Self.relativePositionalEmbeddings(config).asType(hidden.dtype)
-        let mask = Gemma4AudioAttention.visibleKeys(length: hidden.dim(1), config: config)
+        let mask = Gemma4AudioAttention.visibleKeys(
+            length: hidden.dim(1), config: config, validFrames: validFrames)
+        let validity = validFrames?.expandedDimensions(axis: -1)
         for layer in layers {
-            hidden = layer(hidden, positions: positions, mask: mask)
+            hidden = layer(hidden, positions: positions, mask: mask, validity: validity)
         }
-        return outputProjection(hidden)
+        let projected = outputProjection(hidden)
+        if let validity {
+            return MLX.where(validity, projected, MLXArray(0, dtype: projected.dtype))
+        }
+        return projected
     }
 
     /// `[sin | cos]` rows for the relative distances `contextSize / 2` down
@@ -787,6 +815,13 @@ final class Gemma4AudioSubsampleConvProjection: Module {
         let hidden = layer1(layer0(frames.expandedDimensions(axis: -1)))
         return inputProjection(hidden.reshaped(hidden.dim(0), hidden.dim(1), -1))
     }
+
+    func callAsFunction(_ frames: MLXArray, mask: MLXArray) -> (MLXArray, MLXArray) {
+        let (first, halfMask) = layer0(frames.expandedDimensions(axis: -1), mask: mask)
+        let (hidden, quarterMask) = layer1(first, mask: halfMask)
+        let projected = inputProjection(hidden.reshaped(hidden.dim(0), hidden.dim(1), -1))
+        return (projected, quarterMask)
+    }
 }
 
 /// One stride-2 `3x3` convolution with a channel norm and ReLU.
@@ -810,6 +845,13 @@ final class Gemma4AudioSubsampleConvLayer: Module {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         relu(norm(convolution(x.asType(convolution.weight.dtype))))
+    }
+
+    func callAsFunction(_ x: MLXArray, mask: MLXArray) -> (MLXArray, MLXArray) {
+        let valid = mask.expandedDimensions(axis: -1).expandedDimensions(axis: -1)
+        let hidden = callAsFunction(MLX.where(valid, x, MLXArray(0, dtype: x.dtype)))
+        let sampleIndices = MLXArray(stride(from: 0, to: mask.dim(1), by: 2).map(Int32.init))
+        return (hidden, mask.take(sampleIndices, axis: 1))
     }
 }
 
@@ -854,6 +896,7 @@ final class Gemma4AudioAttention: Module {
     private let queryScale: Float
     private let keyScale: Float
     private let softCap: Float
+    private let invalidLogit: Float
 
     init(_ config: Gemma4AudioConfiguration) {
         self.heads = config.attentionHeads
@@ -866,6 +909,7 @@ final class Gemma4AudioAttention: Module {
         self.queryScale = pow(Float(headDim), -0.5) / log(2)
         self.keyScale = log(1 + exp(Float(1))) / log(2)
         self.softCap = config.attentionLogitCap
+        self.invalidLogit = config.attentionInvalidLogitsValue
         self._queryProjection.wrappedValue = Gemma4ClippableLinear(
             inFeatures: config.hiddenSize, outFeatures: config.hiddenSize,
             useClipping: config.useClippedLinears)
@@ -886,19 +930,28 @@ final class Gemma4AudioAttention: Module {
 
     /// Keys each query can see, `[blocks, chunk, context]`: the reference's
     /// sliding window, without the padding outside the sequence.
-    static func visibleKeys(length: Int, config: Gemma4AudioConfiguration) -> MLXArray {
+    static func visibleKeys(
+        length: Int, config: Gemma4AudioConfiguration, validFrames: MLXArray? = nil
+    ) -> MLXArray {
         let chunk = config.attentionChunkSize
         let past = config.attentionContextLeft - 1
         let future = config.attentionContextRight
         let blocks = (length + chunk - 1) / chunk
         let row = MLXArray(0 ..< chunk).reshaped(1, chunk, 1)
-        let column = MLXArray(0 ..< chunk + past + future).reshaped(1, 1, -1)
+        let context = chunk + past + future
+        let column = MLXArray(0 ..< context).reshaped(1, 1, -1)
         let key = MLXArray(0 ..< blocks).reshaped(blocks, 1, 1) * chunk - past + column
         let distance = row + past - column
         let window =
             ((distance .>= 0) .&& (distance .< past))
             .|| ((distance .< 0) .&& (distance .> -future))
-        return window .&& (key .>= 0) .&& (key .< length)
+        let localMask = window .&& (key .>= 0) .&& (key .< length)
+        guard let validFrames else { return localMask }
+        let paddedMask = MLX.padded(validFrames, widths: [0, .init((past, future + chunk - 1))])
+        let indices = (key + past).flattened().asType(.int32)
+        let validKeys = paddedMask.take(indices, axis: 1)
+            .reshaped(validFrames.dim(0), 1, blocks, 1, context)
+        return localMask .&& validKeys
     }
 
     func callAsFunction(_ x: MLXArray, positions: MLXArray, mask: MLXArray) -> MLXArray {
@@ -927,7 +980,7 @@ final class Gemma4AudioAttention: Module {
                 matmul(queries.reshaped(batch, heads, -1, headDim), relativeKeys)
                     .reshaped(batch, heads, blockCount, chunkSize, -1))
         scores = tanh(scores / MLXArray(softCap)) * MLXArray(softCap)
-        scores = MLX.where(mask, scores, MLXArray(Self.hiddenLogit))
+        scores = MLX.where(mask, scores, MLXArray(invalidLogit))
 
         let weighted = softmax(scores, axis: -1)
         let attended = matmul(weighted, values)
@@ -971,9 +1024,6 @@ final class Gemma4AudioAttention: Module {
     private func softplus(_ x: MLXArray) -> MLXArray {
         MLX.where(x .> 20, x, log(1 + exp(x)))
     }
-
-    /// The reference's `attention_invalid_logits_value`.
-    private static let hiddenLogit: Float = -1e9
 }
 
 /// A gated feed-forward block whose output joins the residual at half weight.
@@ -1085,13 +1135,18 @@ final class Gemma4AudioEncoderLayer: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray, positions: MLXArray, mask: MLXArray) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray, positions: MLXArray, mask: MLXArray, validity: MLXArray?
+    ) -> MLXArray {
         var hidden = feedForward1(x)
         let residual = hidden
         hidden = clip(hidden, min: -clippingLimit, max: clippingLimit)
         hidden = selfAttention(preAttentionNorm(hidden), positions: positions, mask: mask)
         hidden = clip(hidden, min: -clippingLimit, max: clippingLimit)
         hidden = postAttentionNorm(hidden) + residual
+        if let validity {
+            hidden = MLX.where(validity, hidden, MLXArray(0, dtype: hidden.dtype))
+        }
         hidden = lightConvolution(hidden)
         hidden = feedForward2(hidden)
         return outputNorm(clip(hidden, min: -clippingLimit, max: clippingLimit))

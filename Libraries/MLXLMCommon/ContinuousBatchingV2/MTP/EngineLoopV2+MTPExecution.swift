@@ -838,6 +838,7 @@ extension EngineLoopV2 {
                 [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
             retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
             try requireNativeWork()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
             asyncEval(evalTargets)
             try nativeWorkSubmitted()
             mtp.recordEarlyDraftSubmission()
@@ -872,26 +873,28 @@ extension EngineLoopV2 {
                     stepEvalTargets.append(
                         contentsOf: stateful.evaluationTargets(for: requestState))
                 }
-                // Publish the first mutable head-cache generation before
-                // constructing a deeper generation, and every generation for a
-                // drafter that opts in, so its steps run while the target graph
-                // is built. This is nonblocking and joins the round's sole
-                // finalize fence.
+                // Commit updated draft step refs before `asyncEval` so previous
+                // step buffers have no extra dispatcher reference blocking MLX
+                // buffer donation; stepEvalTargets includes every pending lazy
+                // cache write so lazy updates are scheduled every round.
+                let stepTokens = concatenated(nextRows, axis: 0)
+                draftSteps.append(stepTokens)
+                currentTokens = nextRows.map { $0.reshaped([1, 1]) }
+                currentHidden = nextHiddens
+                nextRows.removeAll(keepingCapacity: false)
+                nextHiddens.removeAll(keepingCapacity: false)
                 if draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
                         owners: rowMetadata.compactMap { $0.assistantState.map { $0 as AnyObject } }
                     )
                     try requireNativeWork()
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
                     asyncEval(stepEvalTargets)
                     try nativeWorkSubmitted()
                     mtp.recordEarlyDraftSubmission()
                 }
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
-                let stepTokens = concatenated(nextRows, axis: 0)
-                draftSteps.append(stepTokens)
-                currentTokens = nextRows.map { $0.reshaped([1, 1]) }
-                currentHidden = nextHiddens
             }
         } else {
             let prepared = mtp.drafter.prepare(rows: captures)
@@ -907,6 +910,7 @@ extension EngineLoopV2 {
                 if draftIndex == 0 && mtp.drafter.supportsEarlyDraftSubmission {
                     retainNativeWork([next, nextHidden])
                     try requireNativeWork()
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
                     asyncEval(next)
                     try nativeWorkSubmitted()
                     mtp.recordEarlyDraftSubmission()

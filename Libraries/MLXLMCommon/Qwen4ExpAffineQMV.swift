@@ -15,33 +15,24 @@ import MLXFast
 import MLXNN
 
 public enum Qwen4ExpAffineQMVInvocation: Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var native = 0
-    nonisolated(unsafe) private static var gatherNative = 0
+    private static let native = Qwen4ExpRelaxedCounter()
+    private static let gatherNative = Qwen4ExpRelaxedCounter()
 
     public static func reset() {
-        lock.lock()
-        native = 0
-        gatherNative = 0
-        lock.unlock()
+        native.reset()
+        gatherNative.reset()
     }
 
     static func recordNative() {
-        lock.lock()
-        native += 1
-        lock.unlock()
+        native.increment()
     }
 
     static func recordGatherNative() {
-        lock.lock()
-        gatherNative += 1
-        lock.unlock()
+        gatherNative.increment()
     }
 
     public static func snapshot() -> (native: Int, gatherNative: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (native, gatherNative)
+        return (native.load(), gatherNative.load())
     }
 }
 
@@ -60,15 +51,12 @@ public enum Qwen4ExpAffineQMV: Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var disabled = false
 
-    public static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
-        }
-        return true
+    public static func isEnabled() -> Bool {
+        Qwen4ExpEnvironment.flags.affineQMV
+    }
+
+    public static func isEnabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags(environment: environment).affineQMV
     }
 
     static func disable() {
@@ -80,7 +68,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// `DARKBLOOM_QWEN4_QMV_LOG_SHAPES=1`: print each distinct dispatch
     /// geometry once (diagnostic; off by default).
     #if DEBUG
-        public static let logShapes = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_LOG_SHAPES"] == "1"
+        public static var logShapes: Bool { Qwen4ExpEnvironment.flags.logShapes }
     #else
         public static let logShapes = false
     #endif
@@ -118,7 +106,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // DIAGNOSTIC ONLY (non-exact): DARKBLOOM_QWEN4_QMV_FORCE_FAST=1 keeps
         // the two-pack layout on every shape to measure the non-fast cost.
         #if DEBUG
-            let force = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_FORCE_FAST"]
+            let force = Qwen4ExpEnvironment.flags.qmvForceFast
         #else
             let force: String? = nil
         #endif
@@ -142,7 +130,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // (Flash-Next has N=1 shared_expert_gate and N=4 block_inject banks
         // that must take this exact path at verify width too).
         #if DEBUG
-            if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_ANY_N"] == "0",
+            if !Qwen4ExpEnvironment.flags.qmvAnyN,
                 outputDim % blockN != 0
             {
                 return false
@@ -160,10 +148,24 @@ public enum Qwen4ExpAffineQMV: Sendable {
         biases: MLXArray,
         bits: Int,
         groupSize: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]
+    ) -> MLXArray? {
+        tryMatmul(
+            x: x, weight: weight, scales: scales, biases: biases, bits: bits, groupSize: groupSize,
+            flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    public static func tryMatmul(
+        x: MLXArray,
+        weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray,
+        bits: Int,
+        groupSize: Int,
+        flags: Qwen4ExpFlags = Qwen4ExpEnvironment.flags
     ) -> MLXArray? {
         lock.lock()
-        let dead = disabled || !isEnabled(environment: environment)
+        let dead = disabled || !flags.affineQMV
         lock.unlock()
         if dead { return nil }
         guard let kernel = qmvKernel else { return nil }
@@ -230,10 +232,25 @@ public enum Qwen4ExpAffineQMV: Sendable {
         biases: MLXArray,
         bits: Int,
         groupSize: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]
+    ) -> MLXArray? {
+        tryGather(
+            x: x, indices: indices, weight: weight, scales: scales, biases: biases, bits: bits, groupSize: groupSize,
+            flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    public static func tryGather(
+        x: MLXArray,
+        indices: MLXArray,
+        weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray,
+        bits: Int,
+        groupSize: Int,
+        flags: Qwen4ExpFlags = Qwen4ExpEnvironment.flags
     ) -> MLXArray? {
         lock.lock()
-        let dead = disabled || !isEnabled(environment: environment)
+        let dead = disabled || !flags.affineQMV
         lock.unlock()
         if dead { return nil }
         guard let kernel = gatherQmvKernel else { return nil }

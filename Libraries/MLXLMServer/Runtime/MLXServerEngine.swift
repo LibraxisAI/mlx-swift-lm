@@ -12,6 +12,8 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
     /// keep the historical `{id,object,owned_by}` shape. Encoded as both
     /// `context_length` and `max_model_len` (vLLM-style) when set.
     public var contextLength: Int?
+    /// The model an alias entry serves (vLLM `root`). Omitted when unset.
+    public var root: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -20,6 +22,7 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
         case ownedBy = "owned_by"
         case contextLength = "context_length"
         case maxModelLen = "max_model_len"
+        case root
     }
 
     public init(
@@ -27,13 +30,15 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
         object: String = "model",
         created: Int? = nil,
         ownedBy: String = "local",
-        contextLength: Int? = nil
+        contextLength: Int? = nil,
+        root: String? = nil
     ) {
         self.id = id
         self.object = object
         self.created = created
         self.ownedBy = ownedBy
         self.contextLength = contextLength
+        self.root = root
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -44,6 +49,7 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
         try container.encode(ownedBy, forKey: .ownedBy)
         try container.encodeIfPresent(contextLength, forKey: .contextLength)
         try container.encodeIfPresent(contextLength, forKey: .maxModelLen)
+        try container.encodeIfPresent(root, forKey: .root)
     }
 
     public init(from decoder: Decoder) throws {
@@ -55,6 +61,7 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
         contextLength =
             try container.decodeIfPresent(Int.self, forKey: .contextLength)
             ?? container.decodeIfPresent(Int.self, forKey: .maxModelLen)
+        root = try container.decodeIfPresent(String.self, forKey: .root)
     }
 }
 
@@ -66,6 +73,8 @@ public struct ServerGenerationInfo: Sendable, Equatable {
     public var stopReason: String
     /// Request-owned engine accounting; nil means the engine did not report it.
     public var cachedPromptTokens: Int?
+    /// Request-owned reasoning token accounting; nil means the engine did not report it.
+    public var reasoningTokens: Int?
 
     public init(
         promptTokens: Int,
@@ -73,7 +82,8 @@ public struct ServerGenerationInfo: Sendable, Equatable {
         promptTime: TimeInterval,
         generationTime: TimeInterval,
         stopReason: String,
-        cachedPromptTokens: Int? = nil
+        cachedPromptTokens: Int? = nil,
+        reasoningTokens: Int? = nil
     ) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
@@ -81,6 +91,7 @@ public struct ServerGenerationInfo: Sendable, Equatable {
         self.generationTime = generationTime
         self.stopReason = stopReason
         self.cachedPromptTokens = cachedPromptTokens.map { min(max(0, $0), max(0, promptTokens)) }
+        self.reasoningTokens = reasoningTokens.map { min(max(0, $0), max(0, completionTokens)) }
     }
 
     public init(_ info: GenerateCompletionInfo) {
@@ -89,7 +100,9 @@ public struct ServerGenerationInfo: Sendable, Equatable {
             completionTokens: info.generationTokenCount,
             promptTime: info.promptTime,
             generationTime: info.generateTime,
-            stopReason: info.stopReason.openAIFinishReason
+            stopReason: info.stopReason.openAIFinishReason,
+            cachedPromptTokens: info.cachedPromptTokenCount > 0 ? info.cachedPromptTokenCount : nil,
+            reasoningTokens: info.reasoningTokenCount
         )
     }
 }
@@ -149,4 +162,51 @@ extension GenerateStopReason {
             return "stop"
         }
     }
+}
+
+/// Cheap engine liveness for `/health`: lock reads only, no MLX calls.
+public struct MLXServerEngineHealthProbe: Sendable, Equatable {
+    /// False while a step exceeds the engine's own step timeout.
+    public var isHealthy: Bool
+    public var activeRequests: Int
+    /// `DispatchTime` uptime of the last step launch or finalize; 0 if none yet.
+    public var lastStepProgressUptimeNanos: UInt64
+
+    public init(
+        isHealthy: Bool = true, activeRequests: Int = 0, lastStepProgressUptimeNanos: UInt64 = 0
+    ) {
+        self.isHealthy = isHealthy
+        self.activeRequests = activeRequests
+        self.lastStepProgressUptimeNanos = lastStepProgressUptimeNanos
+    }
+}
+
+/// Engine sections of `mlx.telemetry.v1`.
+public struct MLXServerEngineTelemetry: Sendable, Equatable {
+    public var stepTimings: MLXTelemetryV1.StepTimings
+    public var mtp: MLXTelemetryV1.MTP
+    public var kvCache: MLXTelemetryV1.KVCache
+    public var prefixCache: MLXTelemetryV1.PrefixCache
+    public var qwen4Witness: Qwen4WitnessWire
+
+    public init(
+        stepTimings: MLXTelemetryV1.StepTimings = .init(),
+        mtp: MLXTelemetryV1.MTP = .init(),
+        kvCache: MLXTelemetryV1.KVCache = .init(),
+        prefixCache: MLXTelemetryV1.PrefixCache = .init(),
+        qwen4Witness: Qwen4WitnessWire = .init()
+    ) {
+        self.stepTimings = stepTimings
+        self.mtp = mtp
+        self.kvCache = kvCache
+        self.prefixCache = prefixCache
+        self.qwen4Witness = qwen4Witness
+    }
+}
+
+/// Engines that publish live telemetry. Implementations must not evaluate
+/// MLX arrays or synchronize a stream.
+public protocol MLXServerTelemetryProviding: Sendable {
+    func telemetryHealthProbe() -> MLXServerEngineHealthProbe
+    func engineTelemetry() -> MLXServerEngineTelemetry
 }

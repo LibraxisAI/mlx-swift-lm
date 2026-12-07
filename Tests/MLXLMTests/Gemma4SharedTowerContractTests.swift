@@ -378,7 +378,9 @@ struct Gemma4SharedTowerContractTests {
 
     // MARK: F4 — nested quantization round trip
 
-    private func vlmJSON(textQuantization: String?, rootQuantization: String?) -> String {
+    private func vlmJSON(
+        textQuantization: String?, rootQuantization: String?, visionClipping: Bool = false
+    ) -> String {
         let textQ = textQuantization.map { ", \"quantization\": \($0)" } ?? ""
         let rootQ = rootQuantization.map { ", \"quantization\": \($0)" } ?? ""
         return """
@@ -402,12 +404,61 @@ struct Gemma4SharedTowerContractTests {
                     "num_hidden_layers": 1,
                     "num_attention_heads": 2,
                     "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "use_clipped_linears": \(visionClipping),
                     "image_size": 8,
                     "patch_size": 4
                 }
                 \(rootQ)
             }
             """
+    }
+
+    @Test(
+        "Vision projections load and apply checkpoint bounds when enabled",
+        arguments: [true, false])
+    func visionProjectionClipping(enabled: Bool) throws {
+        let json = vlmJSON(
+            textQuantization: nil, rootQuantization: nil, visionClipping: enabled)
+        let config = try JSONDecoder().decode(
+            MLXVLM.Gemma4Configuration.self, from: Data(json.utf8))
+        let model = MLXVLM.Gemma4(config)
+        let layer = "vision_tower.encoder.layers.0"
+        let shapes = [
+            "self_attn.q_proj": [16, 16], "self_attn.k_proj": [16, 16],
+            "self_attn.v_proj": [16, 16], "self_attn.o_proj": [16, 16],
+            "mlp.gate_proj": [32, 16], "mlp.up_proj": [32, 16], "mlp.down_proj": [16, 32],
+        ]
+        let bounds: [String: Float] = [
+            "input_min": -1, "input_max": 2, "output_min": -3, "output_max": 3,
+        ]
+        var checkpoint: [String: MLXArray] = [:]
+        for (projection, shape) in shapes {
+            let key = "model.\(layer).\(projection)"
+            checkpoint["\(key).linear.weight"] = MLXArray.ones(shape, dtype: .bfloat16)
+            for (bound, value) in bounds {
+                checkpoint["\(key).\(bound)"] = MLXArray(value, dtype: .bfloat16)
+            }
+        }
+
+        let weights = model.sanitize(weights: checkpoint)
+        #expect(weights.count == shapes.count * (enabled ? 5 : 1))
+        try model.update(
+            parameters: ModuleParameters.unflattened(weights),
+            verify: [.noUnusedKeys, .shapeMismatch])
+
+        let query = try #require(
+            model.namedModules().first { $0.0 == "\(layer).self_attn.q_proj" }?.1 as? any UnaryLayer
+        )
+        let input = MLXArray(
+            [[-8, 0, 0, 0], [8, 0, 0, 0], [-8, -8, -8, -8], [8, 8, 0, 0]].flatMap {
+                $0.map(Float.init) + Array(repeating: Float(0), count: 12)
+            }, [4, 16]
+        ).asType(.bfloat16)
+        let result = query(input)
+        #expect(result.dtype == .bfloat16)
+        #expect(
+            result[0..., 0].asArray(Float.self) == (enabled ? [-1, 2, -3, 3] : [-8, 8, -32, 16]))
     }
 
     @Test("nested text_config quantization survives decode-encode-decode")

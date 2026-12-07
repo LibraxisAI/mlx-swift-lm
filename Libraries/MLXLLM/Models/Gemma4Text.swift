@@ -2100,6 +2100,7 @@ func gemma4TextSymmetrizeMask(
 public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     fileprivate let config: Gemma4TextConfiguration
     /// The text backbone, exposed at `@_spi(GemmaEncoder)` scope for client taps.
@@ -2180,6 +2181,9 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         ) { range in
             _ = self(y[.newAxis, range], cache: cache.isEmpty ? nil : cache, state: nil)
             eval(cache)
+            if Memory.cacheMemory > Memory.cacheLimit {
+                Memory.clearCache()
+            }
         }
         return .tokens(y[processed...])
     }

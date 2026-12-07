@@ -61,13 +61,18 @@ struct ResponsesStreamWriter {
     mutating func update(_ info: ServerGenerationInfo) {
         response.usage = .init(
             inputTokens: info.promptTokens, outputTokens: info.completionTokens,
-            cachedInputTokens: info.cachedPromptTokens)
+            cachedInputTokens: info.cachedPromptTokens,
+            reasoningTokens: info.reasoningTokens)
         finishReason = info.stopReason
     }
 
     mutating func finish() throws -> OpenAIResponse {
-        try closeItem()
         let incomplete = toolCallCount == 0 && ["length", "content_filter"].contains(finishReason)
+        if !incomplete, toolCallCount == 0 {
+            try OpenAIResponseFormatSupport.validateStreamingContent(
+                response.outputText, for: request.text?.asResponseFormat())
+        }
+        try closeItem()
         response.status = incomplete ? .incomplete : .completed
         if incomplete {
             response.incompleteDetails = .init(
@@ -151,7 +156,12 @@ struct ResponsesStreamWriter {
         if item.type == "function_call" {
             try emit(
                 "response.function_call_arguments.done",
-                itemFields(item, ["arguments": .string(item.arguments ?? "")]))
+                itemFields(
+                    item,
+                    [
+                        "name": .string(item.name ?? ""),
+                        "arguments": .string(item.arguments ?? ""),
+                    ]))
         } else {
             let reasoning = item.type == "reasoning"
             let part = reasoning ? item.summary![0] : item.content![0]

@@ -7,16 +7,12 @@ public enum OpenAIResponseFormatSupport {
     public static func preparedRequest(_ request: OpenAIChatCompletionRequest) throws
         -> OpenAIChatCompletionRequest
     {
-        guard let responseFormat = request.responseFormat,
-            responseFormat.requiresJSONOutput
-        else {
-            return request
-        }
-
         var prepared = request
-        prepared.messages = request.messages.insertingResponseFormatInstruction(
-            try instruction(for: responseFormat)
-        )
+        if let responseFormat = request.responseFormat, responseFormat.requiresJSONOutput {
+            prepared.messages.append(
+                .init(role: .system, content: .text(try instruction(for: responseFormat))))
+        }
+        prepared.messages = prepared.messages.hoistingSystemMessages()
         return prepared
     }
 
@@ -32,25 +28,42 @@ public enum OpenAIResponseFormatSupport {
 
         let decoded = try decodeJSONCandidate(
             from: content, rootMustBeObject: responseFormat.type == .jsonObject)
+        try validate(decoded.value, format: responseFormat)
+        return decoded.text
+    }
+
+    /// Streaming output has already been sent to the client, so it cannot use
+    /// the recovery that extracts fenced or embedded JSON from a larger string.
+    static func validateStreamingContent(
+        _ content: String,
+        for responseFormat: OpenAIResponseFormat?
+    ) throws {
+        guard let responseFormat, responseFormat.requiresJSONOutput else { return }
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) else {
+            throw MLXOpenAIServiceError.invalidResponseFormatOutput("model output was not valid JSON")
+        }
+        try validate(value, format: responseFormat)
+    }
+
+    private static func validate(_ value: JSONValue, format responseFormat: OpenAIResponseFormat)
+        throws
+    {
         switch responseFormat.type {
         case .text:
-            return content
+            return
         case .jsonObject:
-            guard case .object = decoded.value else {
+            guard case .object = value else {
                 throw MLXOpenAIServiceError.invalidResponseFormatOutput(
-                    "response_format json_object requires a JSON object"
-                )
+                    "response_format json_object requires a JSON object")
             }
         case .jsonSchema:
             guard let schema = responseFormat.jsonSchema else {
                 throw MLXOpenAIServiceError.invalidResponseFormatOutput(
-                    "response_format json_schema requires a json_schema payload"
-                )
+                    "response_format json_schema requires a json_schema payload")
             }
-            try JSONSchemaSubsetValidator.validate(decoded.value, schema: schema.schema)
+            try JSONSchemaSubsetValidator.validate(value, schema: schema.schema)
         }
-
-        return decoded.text
     }
 
     private static func instruction(for responseFormat: OpenAIResponseFormat) throws -> String {
@@ -286,21 +299,6 @@ extension JSONValue {
     fileprivate func encodedJSONString() throws -> String {
         let data = try JSONEncoder.openAIServer.encode(self)
         return String(decoding: data, as: UTF8.self)
-    }
-}
-
-extension Array where Element == OpenAIChatMessage {
-    fileprivate func insertingResponseFormatInstruction(_ instruction: String)
-        -> [OpenAIChatMessage]
-    {
-        let message = OpenAIChatMessage(
-            role: .system,
-            content: .text(instruction)
-        )
-        let insertionIndex = firstIndex { $0.role != .system } ?? endIndex
-        var messages = self
-        messages.insert(message, at: insertionIndex)
-        return messages
     }
 }
 

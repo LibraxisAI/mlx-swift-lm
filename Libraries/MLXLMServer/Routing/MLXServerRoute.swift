@@ -18,6 +18,8 @@ public struct MLXServerRoute: Codable, Sendable, Hashable {
         .init(.get, "/health"),
         .init(.get, "/v1/health"),
         .init(.get, "/metrics"),
+        .init(.get, "/metrics/json"),
+        .init(.get, "/v1/internal/telemetry"),
         .init(.get, "/props"),
         .init(.get, "/v1/models"),
         .init(.get, "/models"),
@@ -37,5 +39,7 @@ public struct MLXServerRoute: Codable, Sendable, Hashable {
         .init(.post, "/tokenize"),
         .init(.post, "/detokenize"),
         .init(.post, "/apply-template"),
+        .init(.post, "/v1/audio/transcriptions"),
+        .init(.post, "/audio/transcriptions"),
     ]
 }

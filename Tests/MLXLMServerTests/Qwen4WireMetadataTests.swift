@@ -33,6 +33,6 @@ struct Qwen4WireMetadataTests {
             #expect(response.inputTokensDetails?.cachedTokens == expected)
             #expect(response.chatUsage == chat)
         }
-        #expect(OpenAIResponseUsage(chatUsage: unknown).inputTokensDetails == nil)
+        #expect(OpenAIResponseUsage(chatUsage: unknown).inputTokensDetails?.cachedTokens == 0)
     }
 }

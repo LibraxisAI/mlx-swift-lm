@@ -30,9 +30,8 @@ import MLXLMCommon
 import MLXNN
 
 public enum Qwen4ExpHCHybridInvocation: Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var native = 0
-    nonisolated(unsafe) private static var fallback = 0
+    private static let native = Qwen4ExpRelaxedCounter()
+    private static let fallback = Qwen4ExpRelaxedCounter()
 
     public struct Snapshot: Sendable, Equatable {
         public var native: Int
@@ -46,18 +45,16 @@ public enum Qwen4ExpHCHybridInvocation: Sendable {
         public var line: String { "hcHybrid native=\(native) fallback=\(fallback)" }
     }
 
-    static func recordNative() { lock.withLock { native += 1 } }
-    static func recordFallback() { lock.withLock { fallback += 1 } }
+    static func recordNative() { native.increment() }
+    static func recordFallback() { fallback.increment() }
 
     public static func snapshot() -> Snapshot {
-        lock.withLock { Snapshot(native: native, fallback: fallback) }
+        Snapshot(native: native.load(), fallback: fallback.load())
     }
 
     public static func resetForTesting() {
-        lock.withLock {
-            native = 0
-            fallback = 0
-        }
+        native.reset()
+        fallback.reset()
     }
 }
 
@@ -73,12 +70,10 @@ public enum Qwen4ExpHCHybrid: Sendable {
     public static let groupSize = 64
     public static let supportedBits: Set<Int> = [4, 5, 6, 8]
 
-    public static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        guard let raw = environment[envFlag]?.trimmingCharacters(in: .whitespaces).lowercased()
-        else { return true }
-        return !["0", "false", "off", "no"].contains(raw)
+    public static func isEnabled() -> Bool { Qwen4ExpEnvironment.flags.hcHybrid }
+
+    public static func isEnabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags(environment: environment).hcHybrid
     }
 
     /// Fusion `compatible_projections`: both banks are plain affine
@@ -120,9 +115,19 @@ public enum Qwen4ExpHCHybrid: Sendable {
     /// of a window equals the T=1 launch on row t bit for bit.
     static func apply(
         _ x: MLXArray, down: Linear, injection: Linear,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]
     ) -> MLXArray? {
-        guard isEnabled(environment: environment), eligible(x),
+        apply(x, down: down, injection: injection, enabled: isEnabled(environment: environment))
+    }
+
+    static func apply(_ x: MLXArray, down: Linear, injection: Linear) -> MLXArray? {
+        apply(x, down: down, injection: injection, enabled: isEnabled())
+    }
+
+    private static func apply(
+        _ x: MLXArray, down: Linear, injection: Linear, enabled: Bool
+    ) -> MLXArray? {
+        guard enabled, eligible(x),
             let (d, i) = compatible(down: down, injection: injection),
             let dBiases = d.biases, let iBiases = i.biases
         else {

@@ -12,12 +12,11 @@ import MLX
 import MLXFast
 
 public enum Qwen4ExpGatherQMMInvocation: Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var native = 0
-    nonisolated(unsafe) private static var fallback = 0
-    nonisolated(unsafe) private static var missGeometry = 0
-    nonisolated(unsafe) private static var missDtype = 0
-    nonisolated(unsafe) private static var missSorted = 0
+    private static let native = Qwen4ExpRelaxedCounter()
+    private static let fallback = Qwen4ExpRelaxedCounter()
+    private static let missGeometry = Qwen4ExpRelaxedCounter()
+    private static let missDtype = Qwen4ExpRelaxedCounter()
+    private static let missSorted = Qwen4ExpRelaxedCounter()
 
     public struct Snapshot: Sendable, Equatable {
         public var native: Int
@@ -40,51 +39,37 @@ public enum Qwen4ExpGatherQMMInvocation: Sendable {
     }
 
     public static func reset() {
-        lock.lock()
-        native = 0
-        fallback = 0
-        missGeometry = 0
-        missDtype = 0
-        missSorted = 0
-        lock.unlock()
+        native.reset()
+        fallback.reset()
+        missGeometry.reset()
+        missDtype.reset()
+        missSorted.reset()
     }
 
     public static func snapshot() -> Snapshot {
-        lock.lock()
-        defer { lock.unlock() }
         return Snapshot(
-            native: native, fallback: fallback, missGeometry: missGeometry,
-            missDtype: missDtype, missSorted: missSorted)
+            native: native.load(), fallback: fallback.load(), missGeometry: missGeometry.load(),
+            missDtype: missDtype.load(), missSorted: missSorted.load())
     }
 
     static func recordNative() {
-        lock.lock()
-        native += 1
-        lock.unlock()
+        native.increment()
     }
 
     static func recordFallback() {
-        lock.lock()
-        fallback += 1
-        lock.unlock()
+        fallback.increment()
     }
 
     static func recordMissGeometry() {
-        lock.lock()
-        missGeometry += 1
-        lock.unlock()
+        missGeometry.increment()
     }
 
     static func recordMissDtype() {
-        lock.lock()
-        missDtype += 1
-        lock.unlock()
+        missDtype.increment()
     }
 
     static func recordMissSorted() {
-        lock.lock()
-        missSorted += 1
-        lock.unlock()
+        missSorted.increment()
     }
 }
 
@@ -104,15 +89,12 @@ enum Qwen4ExpGatherQMM: Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var disabled = false
 
-    static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
-        }
-        return true
+    static func isEnabled() -> Bool {
+        Qwen4ExpEnvironment.flags.gatherQMM
+    }
+
+    static func isEnabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags(environment: environment).gatherQMM
     }
 
     static func matchesGeometry(assignments: Int, inputDim: Int, outputDim: Int, experts: Int)
@@ -173,8 +155,7 @@ enum Qwen4ExpGatherQMM: Sendable {
                 scales: scales,
                 biases: affineBiases,
                 bits: bits,
-                groupSize: groupSize,
-                environment: Qwen4ExpEnvironment.snapshot)
+                groupSize: groupSize)
         {
             Qwen4ExpGatherQMMInvocation.recordNative()
             return y

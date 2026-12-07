@@ -32,10 +32,12 @@ final class CBv2EngineGauges: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: CBv2CapacitySnapshot
     private var pendingSubmits = 0
+    private var stepTelemetry = CBv2StepTelemetrySnapshot()
 
     init(
         kvBytesCapacity: Int, kvBytesBackendCapacity: Int = 0, kvBytesReserved: Int = 0,
-        pagedStorage: PagedKVStorageSnapshot? = nil
+        pagedStorage: PagedKVStorageSnapshot? = nil,
+        freePages: Int = 0, usedPages: Int = 0
     ) {
         // Seed backend truth at construction: heartbeats read `capacity()`
         // on IDLE engines (zero steps published), and a paged slot must
@@ -45,13 +47,24 @@ final class CBv2EngineGauges: @unchecked Sendable {
             activeRequests: 0, waitingRequests: 0, kvBytesInUse: 0,
             kvBytesCapacity: kvBytesCapacity,
             kvBytesBackendCapacity: kvBytesBackendCapacity,
-            kvBytesReserved: kvBytesReserved, activeTokens: 0, pagedStorage: pagedStorage)
+            kvBytesReserved: kvBytesReserved, activeTokens: 0, pagedStorage: pagedStorage,
+            freePages: freePages, usedPages: usedPages)
     }
 
     func update(_ newValue: CBv2CapacitySnapshot) {
         lock.lock()
         snapshot = newValue
         lock.unlock()
+    }
+
+    func updateStepTelemetry(_ newValue: CBv2StepTelemetrySnapshot) {
+        lock.lock()
+        stepTelemetry = newValue
+        lock.unlock()
+    }
+
+    func readStepTelemetry() -> CBv2StepTelemetrySnapshot {
+        lock.withLock { stepTelemetry }
     }
 
     func read() -> CBv2CapacitySnapshot {
@@ -221,6 +234,42 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     public var onStepWedge: (@Sendable (TimeInterval) -> Void)? {
         get { loop.onStepWedge }
         set { loop.onStepWedge = newValue }
+    }
+    /// Rolling step timings, throughput and TTFT, published by the engine
+    /// thread after every step. Lock read only; no device work.
+    public func stepTelemetry() -> CBv2StepTelemetrySnapshot { gauges.readStepTelemetry() }
+    /// Drops unpinned prefix-cache entries for memory pressure. Pinned adoptions
+    /// stay; both caches stay open. Safe off the engine queue (cache locks only).
+    @discardableResult
+    public func purgePrefixCaches(reason: String) -> Int {
+        var released = hybridPrefixCache?.purgeResident(reason: reason) ?? 0
+        if let prefixCache {
+            let before = prefixCache.bytesInUse
+            prefixCache.evict(toFit: 0)
+            released += max(0, before - prefixCache.bytesInUse)
+        }
+        log.notice(
+            "prefix caches purged reason=\(reason, privacy: .public) releasedBytes=\(released)")
+        return released
+    }
+    /// Prefix-cache byte residency across the hybrid and attention banks. Lock reads only.
+    public func prefixCacheResidency() -> CBv2PrefixCacheResidency {
+        var residency = CBv2PrefixCacheResidency()
+        if let hybrid = hybridPrefixCache {
+            let stats = hybrid.stats
+            residency.residentBytes += stats.retainedBytes
+            residency.budgetBytes += hybrid.byteBudget
+            residency.entries += stats.entries
+            residency.checkpoints += stats.checkpoints
+            residency.evictions += stats.evictions
+        }
+        if let attention = prefixCache as? PrefixCacheV2 {
+            let stats = attention.stats()
+            residency.residentBytes += stats.bytesInUse
+            residency.budgetBytes += attention.config.maxBytes ?? 0
+            residency.entries += stats.entryCount
+        }
+        return residency
     }
     /// Telemetry/test hooks.
     public var stepCount: Int { loop.stepCount }
@@ -888,11 +937,25 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                     "step-owned paging envelope/cache bank or MTP/prefix composition is unqualified"
             }
         }
+        let initialPagedCounts: (free: Int, used: Int) = {
+            guard let pool = (backend as? PagedKVBackend)?.pool else { return (0, 0) }
+            var free = 0
+            var used = 0
+            for group in pool.groups.values {
+                let groupUsed = max(0, group.pagesInUse)
+                let groupUsable = max(0, group.usablePageCount)
+                used += groupUsed
+                free += max(0, groupUsable - groupUsed)
+            }
+            return (free, used)
+        }()
         let gauges = CBv2EngineGauges(
             kvBytesCapacity: backend.bytesCapacity,
             kvBytesBackendCapacity: backend.bytesCapacity,
             kvBytesReserved: segmentedPool?.segmentGrant != nil ? admission.bytesReserved : 0,
-            pagedStorage: (backend as? PagedKVBackend)?.pool.segmentStorageSnapshot)
+            pagedStorage: (backend as? PagedKVBackend)?.pool.segmentStorageSnapshot,
+            freePages: initialPagedCounts.free,
+            usedPages: initialPagedCounts.used)
         self.gauges = gauges
         let mtpInactiveReason: String?
         if mtpDriver != nil {
@@ -1398,11 +1461,14 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             maxBatchedTokensPerStep: schedulerConfig.maxBatchedTokensPerStep)
     }
 
-    private func requireRequestCanEverFit(_ request: CBv2Request) throws {
+    /// Checks the single-request KV ceiling without reserving any capacity.
+    package func requireRequestCanEverFit(
+        promptTokenCount: Int, maxTokens: Int, concurrentRequests: Int = 1
+    ) throws {
         let pool = (backend as? PagedKVBackend)?.pool
         let completion =
-            pool?.segmentGrant != nil ? max(request.maxTokens, 1) : max(request.maxTokens, 0)
-        let (tokens, overflow) = request.promptTokens.count.addingReportingOverflow(completion)
+            pool?.segmentGrant != nil ? max(maxTokens, 1) : max(maxTokens, 0)
+        let (tokens, overflow) = promptTokenCount.addingReportingOverflow(completion)
         let overhead: Int
         if let pool, pool.segmentGrant != nil {
             overhead =
@@ -1415,15 +1481,16 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         }
         guard !overflow,
             admission.canEverFit(
-                promptTokens: request.promptTokens.count,
+                promptTokens: promptTokenCount,
                 maxTokens: completion,
-                additionalBackendBytes: overhead)
+                additionalBackendBytes: overhead,
+                concurrentRequests: concurrentRequests)
         else {
             let allocated = overflow ? Int.max : admission.allocatedBytes(forTokens: tokens)
             let (needed, sumOverflow) = allocated.addingReportingOverflow(overhead)
             throw CBv2KVError.capacityExhausted(
                 needed: sumOverflow ? Int.max : needed,
-                available: admission.admissibleBytesCapacity)
+                available: admission.admissibleBytesCapacity / max(1, concurrentRequests))
         }
     }
 
@@ -1481,7 +1548,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     {
         try requireAcceptingSubmissions()
         try requireRequestCanEverFit(
-            .init(id: .init(0), promptTokens: promptTokens, maxTokens: maximumOutputTokens))
+            promptTokenCount: promptTokens.count, maxTokens: maximumOutputTokens)
     }
 
     /// Cold refusal/cancellation cleanup only. A bound stream is deliberately
@@ -1589,7 +1656,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
 
         // Truthful admission: reject what could NEVER fit; everything else
         // is admitted optimistically (preemption is the backstop).
-        try requireRequestCanEverFit(request)
+        try requireRequestCanEverFit(
+            promptTokenCount: request.promptTokens.count, maxTokens: request.maxTokens)
         // Registration doubles as the duplicate-id gate: it refuses to
         // replace a live stream, so the FIRST request keeps delivering and
         // the duplicate fails here — before the scheduler ever sees it.
@@ -1689,7 +1757,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             throw CBv2KVError.capacityExhausted(needed: 1, available: 0)
         }
 
-        try requireRequestCanEverFit(request)
+        try requireRequestCanEverFit(
+            promptTokenCount: request.promptTokens.count, maxTokens: request.maxTokens)
         let stream = try registerSubmission(request)
 
         let outcome = await loop.enqueueForFirstTokenDeadline(

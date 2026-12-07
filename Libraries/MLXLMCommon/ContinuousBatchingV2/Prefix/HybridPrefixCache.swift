@@ -48,6 +48,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     private var clock: UInt64 = 0
     private var closed = false
     private var counters = CBv2HybridPrefixCacheStats()
+    private let telemetryCounters = CBv2RuntimeTelemetryCounters()
     private var checkpointOwnership = CBv2HybridCheckpointOwnership()
 
     private var retainedBytesLocked: Int {
@@ -70,6 +71,17 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         result.publishingBytes += checkpointOwnership.publishingBytes
         result.residentBytes += checkpointOwnership.residentBytes
         return result
+    }
+
+    /// Current byte limit, after any runtime reservation resize.
+    public var byteBudget: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return byteLimit
+    }
+
+    func telemetrySnapshot() -> CBv2RuntimeTelemetrySnapshot {
+        telemetryCounters.snapshot()
     }
 
     public func setPublicationHandler(_ handler: (@Sendable (CBv2RequestID, [Int]) -> Void)?) {
@@ -182,39 +194,53 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         tokens: [Int], cacheSalt: String?, maximumChunkSize: Int
     ) -> CBv2HybridPrefixHit? {
         guard tokens.count > 1 else { return nil }
+        var matchedHit: CBv2HybridPrefixHit?
+        var shouldRecordMiss = false
         lock.lock()
-        defer { lock.unlock() }
-        guard !closed else { return nil }
-        let scope = Scope(salt: cacheSalt)
-        let candidates = indexes[scope]?.matches(tokens: tokens.dropLast()) ?? []
-        for match in candidates.reversed() {
-            for endpoint in match.values {
-                guard let entry = entries[endpoint.entry],
-                    endpoint.checkpoint < entry.checkpoints.count
-                else { continue }
-                let checkpoint = entry.checkpoints[endpoint.checkpoint]
-                guard checkpoint.chunkSize <= maximumChunkSize else { continue }
-                let prefix = entry.kv.map {
-                    row -> (keys: MLXArray, values: MLXArray, offset: Int)? in
-                    guard let row else { return nil }
-                    return (
-                        row.keys[.ellipsis, 0 ..< checkpoint.position, 0...],
-                        row.values[.ellipsis, 0 ..< checkpoint.position, 0...],
-                        checkpoint.position
-                    )
+        if !closed {
+            let scope = Scope(salt: cacheSalt)
+            let candidates = indexes[scope]?.matches(tokens: tokens.dropLast()) ?? []
+            lookupLoop: for match in candidates.reversed() {
+                for endpoint in match.values {
+                    guard let entry = entries[endpoint.entry],
+                        endpoint.checkpoint < entry.checkpoints.count
+                    else { continue }
+                    let checkpoint = entry.checkpoints[endpoint.checkpoint]
+                    guard checkpoint.chunkSize <= maximumChunkSize else { continue }
+                    let prefix = entry.kv.map {
+                        row -> (keys: MLXArray, values: MLXArray, offset: Int)? in
+                        guard let row else { return nil }
+                        return (
+                            row.keys[.ellipsis, 0 ..< checkpoint.position, 0...],
+                            row.values[.ellipsis, 0 ..< checkpoint.position, 0...],
+                            checkpoint.position
+                        )
+                    }
+                    nextID += 1
+                    clock += 1
+                    entry.lastUse = clock
+                    entry.pins += 1
+                    pins[nextID] = entry.id
+                    counters.lookupMatches += 1
+                    matchedHit = CBv2HybridPrefixHit(
+                        pin: nextID, checkpoint: checkpoint,
+                        kvPrefix: prefix, kvBackingBytes: entry.kvBytes)
+                    break lookupLoop
                 }
-                nextID += 1
-                clock += 1
-                entry.lastUse = clock
-                entry.pins += 1
-                pins[nextID] = entry.id
-                counters.lookupMatches += 1
-                return CBv2HybridPrefixHit(
-                    pin: nextID, checkpoint: checkpoint,
-                    kvPrefix: prefix, kvBackingBytes: entry.kvBytes)
+            }
+            if matchedHit == nil {
+                counters.misses += 1
+                shouldRecordMiss = true
             }
         }
-        counters.misses += 1
+        lock.unlock()
+        if let matchedHit {
+            telemetryCounters.recordPrefixCacheHit()
+            return matchedHit
+        }
+        if shouldRecordMiss {
+            telemetryCounters.recordPrefixCacheMiss()
+        }
         return nil
     }
 
@@ -259,19 +285,23 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     }
 
     func endAdoption(pin: UInt64, tokensSaved: Int = 0) {
+        var recordedSavedTokens = 0
         lock.lock()
-        defer { lock.unlock() }
-        guard let entryID = pins.removeValue(forKey: pin), let entry = entries[entryID] else {
-            return
+        if let entryID = pins.removeValue(forKey: pin), let entry = entries[entryID] {
+            entry.pins -= 1
+            if tokensSaved > 0 {
+                counters.adoptions += 1
+                counters.tokensSaved += tokensSaved
+                recordedSavedTokens = tokensSaved
+            }
+            if closed && entry.pins == 0 { removeLocked(entry) }
+            while retainedBytesLocked > byteLimit, let victim = evictionCandidateLocked() {
+                removeLocked(victim)
+            }
         }
-        entry.pins -= 1
-        if tokensSaved > 0 {
-            counters.adoptions += 1
-            counters.tokensSaved += tokensSaved
-        }
-        if closed && entry.pins == 0 { removeLocked(entry) }
-        while retainedBytesLocked > byteLimit, let victim = evictionCandidateLocked() {
-            removeLocked(victim)
+        lock.unlock()
+        if recordedSavedTokens > 0 {
+            telemetryCounters.recordPrefixCacheSavedTokens(recordedSavedTokens)
         }
     }
 
@@ -497,6 +527,20 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
             completion?()
         }
         return true
+    }
+
+    /// Memory-pressure purge: evicts every unpinned resident entry and keeps the
+    /// cache open with its byte limit. `reason` is for the caller's log only.
+    /// Returns the retained bytes released.
+    @discardableResult
+    public func purgeResident(reason: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let before = retainedBytesLocked
+        while let victim = evictionCandidateLocked() {
+            removeLocked(victim)
+        }
+        return max(0, before - retainedBytesLocked)
     }
 
     public func close() {

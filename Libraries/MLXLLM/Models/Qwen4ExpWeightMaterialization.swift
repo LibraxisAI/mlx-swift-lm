@@ -3,7 +3,10 @@ import MLXLMCommon
 
 extension Qwen4ExpTextModel: IncrementalCheckpointMaterializing {
     public var needsIncrementalCheckpointMaterialization: Bool {
-        namedModules().contains { ($0.1 as? SwitchGLU)?.hasFusedGateUp == true }
+        // Pre-fused `libraxis.foundry.v1` checkpoints already ship stacked
+        // `gate_up_proj` tensors with no split halves to concatenate/retire.
+        if resolvedFoundrySidecar?.moeGateUp == true { return false }
+        return namedModules().contains { ($0.1 as? SwitchGLU)?.hasFusedGateUp == true }
     }
 
     public func materializeCheckpointWeightsIncrementally() throws {

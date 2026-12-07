@@ -15,9 +15,15 @@ struct MLXModelContainerEngineReasoningTests {
         try MLXModelContainerEngine.validateReasoningControls(request(.init()))
     }
 
-    @Test(arguments: ["none", "low", "medium", "high", "", "unknown"])
-    func explicitEffortCannotSucceedWithoutBeingApplied(_ effort: String) {
-        #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.effort")) {
+    @Test(arguments: ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    func validReasoningEffortsAreAccepted(_ effort: String) throws {
+        try MLXModelContainerEngine.validateReasoningControls(request(.init(effort: effort)))
+    }
+
+    @Test(arguments: ["", "unknown", "ultra"])
+    func invalidReasoningEffortIsRejected(_ effort: String) {
+        #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl(
+            "reasoning.effort (expected none, minimal, low, medium, high, xhigh, or max)")) {
             try MLXModelContainerEngine.validateReasoningControls(request(.init(effort: effort)))
         }
     }
@@ -29,11 +35,24 @@ struct MLXModelContainerEngineReasoningTests {
         }
     }
 
-    @Test func responsesEffortReachesTheSameEngineGuard() {
-        let response = OpenAIResponseRequest(model: "fixture", input: .text("hello"),
+    @Test func responsesEffortValidatesThroughTheSameEngineGuard() throws {
+        let valid = OpenAIResponseRequest(model: "fixture", input: .text("hello"),
             reasoning: .init(effort: "none"))
-        #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.effort")) {
-            try MLXModelContainerEngine.validateReasoningControls(response.chatCompletionRequest)
+        try MLXModelContainerEngine.validateReasoningControls(valid.chatCompletionRequest)
+
+        let xhigh = OpenAIResponseRequest(model: "fixture", input: .text("hello"),
+            reasoning: .init(effort: "xhigh"))
+        try MLXModelContainerEngine.validateReasoningControls(xhigh.chatCompletionRequest)
+
+        let maxEffort = OpenAIResponseRequest(model: "fixture", input: .text("hello"),
+            reasoning: .init(effort: "max"))
+        try MLXModelContainerEngine.validateReasoningControls(maxEffort.chatCompletionRequest)
+
+        let invalid = OpenAIResponseRequest(model: "fixture", input: .text("hello"),
+            reasoning: .init(effort: "bogus"))
+        #expect(throws: MLXModelContainerEngineError.unsupportedReasoningControl(
+            "reasoning.effort (expected none, minimal, low, medium, high, xhigh, or max)")) {
+            try MLXModelContainerEngine.validateReasoningControls(invalid.chatCompletionRequest)
         }
         #expect(MLXModelContainerEngineError.unsupportedReasoningControl("reasoning.effort").status.code == 400)
     }

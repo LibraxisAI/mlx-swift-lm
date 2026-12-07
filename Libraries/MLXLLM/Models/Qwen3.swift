@@ -100,7 +100,7 @@ class Qwen3MLP: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -166,6 +166,7 @@ public class Qwen3ModelInner: Module {
 public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .compressed(headDim: configuration.headDim) }
 
     public let model: Qwen3ModelInner
     let configuration: Qwen3Configuration

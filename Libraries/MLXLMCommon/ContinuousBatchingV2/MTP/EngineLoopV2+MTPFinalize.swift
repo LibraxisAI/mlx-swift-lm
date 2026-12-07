@@ -214,7 +214,8 @@ extension EngineLoopV2 {
             completedNativeReadback({
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2CoreInstrumentation.recordHostSync()
-                policyTopTwoHost = verify.policyTopTwoValues?.asArray(Float.self)
+                policyTopTwoHost =
+                    mtp.usesMarginalPolicy ? verify.policyTopTwoValues?.asArray(Float.self) : nil
                 if let gathered = verify.logprobs {
                     let width = 1 + k
                     let targetStart = verify.rows.count * k

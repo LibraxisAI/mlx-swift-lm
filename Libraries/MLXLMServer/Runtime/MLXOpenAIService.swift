@@ -1,11 +1,13 @@
 // Copyright © 2026 Eigen Labs Inc.
 
 import Foundation
+import Hummingbird
 import MLXLMCommon
 
-public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
+public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPResponseError {
     case responseNotFound(String)
     case embeddingsNotConfigured
+    case transcriptionsNotConfigured
     case invalidResponseFormatOutput(String)
     case multipleToolCallsNotAllowed
     /// A `response_format` completion that stopped at `max_tokens` before its
@@ -13,14 +15,67 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable {
     /// thinking. Not a malformed answer; fixed text that names no request
     /// content.
     case responseFormatCutOffByMaxTokens
+    /// A model name outside the served model and its aliases (strict alias mode only).
+    case modelNotFound(String)
+
+    public var status: HTTPResponse.Status { httpError.status }
+
+    public func response(from request: Request, context: some RequestContext) throws -> Response {
+        let error = httpError
+        var response = try context.responseEncoder.encode(
+            error.body, from: request, context: context)
+        response.status = error.status
+        return response
+    }
+
+    private var httpError: (status: HTTPResponse.Status, body: OpenAIErrorResponse) {
+        let status: HTTPResponse.Status
+        let code: String
+        let message: String
+        switch self {
+        case .responseNotFound:
+            (status, code, message) = (.notFound, "response_not_found", "Response was not found.")
+        case .modelNotFound(let requested):
+            (status, code, message) = (
+                .notFound, "model_not_found", "Model '\(requested)' not found"
+            )
+        case .responseFormatCutOffByMaxTokens:
+            (status, code, message) = (
+                .unprocessableContent, "response_format_cut_off_by_max_tokens",
+                "The structured response was cut off by the output token limit."
+            )
+        case .invalidResponseFormatOutput:
+            (status, code, message) = (
+                .unprocessableContent, "invalid_response_format_output",
+                "Generated output did not satisfy response_format."
+            )
+        case .multipleToolCallsNotAllowed:
+            (status, code, message) = (
+                .unprocessableContent, "multiple_tool_calls_not_allowed",
+                "Generated output contained multiple tool calls while parallel_tool_calls was false."
+            )
+        case .embeddingsNotConfigured:
+            (status, code, message) = (.notImplemented, "not_configured", "Embeddings are not configured.")
+        case .transcriptionsNotConfigured:
+            (status, code, message) = (
+                .notImplemented, "not_configured", "Transcriptions are not configured."
+            )
+        }
+        return (status, .init(message: message, type: "invalid_request_error", code: code))
+    }
 
     public var errorDescription: String? {
         switch self {
         case .responseNotFound(let id):
             return "Response '\(id)' was not found"
+        case .modelNotFound(let requested):
+            return "Model '\(requested)' not found"
         case .embeddingsNotConfigured:
             return
                 "Embeddings require an embedding model engine; this server instance was started without one."
+        case .transcriptionsNotConfigured:
+            return
+                "Transcriptions require a Whisper model; this server instance was started without --whisper-model."
         case .invalidResponseFormatOutput(let message):
             return "Generated output did not satisfy response_format: \(message)"
         case .responseFormatCutOffByMaxTokens:
@@ -46,39 +101,73 @@ public struct MLXOpenAIService: Sendable {
         var hasNativeChannels = false
         var toolCalls: [OpenAIToolCall] = []
         var usage: OpenAIUsage?
+        var reasoningTokens: Int?
         var finishReason = "stop"
+        var guardStoppedGeneration = false
+    }
+
+    private struct GuardedResponseTerminalEvent: Encodable {
+        let type = "response.incomplete"
+        let sequence_number: Int
+        let response: OpenAIResponse
     }
 
     private let engine: any MLXServerEngine
     private let embeddingEngine: (any MLXEmbeddingServerEngine)?
+    private let whisperEngine: (any MLXWhisperServerEngine)?
     private let responseStore: InMemoryResponseStore
     private let metrics: ServerMetrics
     private let defaultReasoningParser: ReasoningParserFormat?
+    private let servedModelName: String?
+    private let modelAliases: [String]
+    /// Names the generation routes accept when `modelAliases` is non-empty.
+    private let acceptedModelIDs: Set<String>
     private let idProvider: @Sendable (String) -> String
 
     public init(
         engine: any MLXServerEngine,
         embeddingEngine: (any MLXEmbeddingServerEngine)? = nil,
+        whisperEngine: (any MLXWhisperServerEngine)? = nil,
         responseStore: InMemoryResponseStore = .init(),
         metrics: ServerMetrics = .init(),
         defaultReasoningParser: ReasoningParserFormat? = nil,
+        servedModelName: String? = nil,
+        modelAliases: [String] = [],
+        canonicalModelID: String? = nil,
         idProvider: @escaping @Sendable (String) -> String = { prefix in
             "\(prefix)_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
         }
     ) {
         self.engine = engine
         self.embeddingEngine = embeddingEngine
+        self.whisperEngine = whisperEngine
         self.responseStore = responseStore
         self.metrics = metrics
         self.defaultReasoningParser = defaultReasoningParser
+        self.servedModelName = servedModelName
+        self.modelAliases = MLXServerCLI.parseModelAliases(modelAliases.joined(separator: ","))
+        self.acceptedModelIDs = Set(self.modelAliases)
+            .union([canonicalModelID, servedModelName].compactMap { $0 })
         self.idProvider = idProvider
     }
 
     public func availableModels() async throws -> OpenAIModelListResponse {
         await metrics.recordOtherRequest()
         var models = try await engine.availableModels()
+        if !modelAliases.isEmpty, let primary = models.first {
+            models[0].root = primary.id
+            let aliasEntries = modelAliases.filter { $0 != primary.id }.map { alias in
+                MLXServerModel(
+                    id: alias, created: primary.created, ownedBy: primary.ownedBy,
+                    contextLength: primary.contextLength, root: primary.id)
+            }
+            models.insert(contentsOf: aliasEntries, at: 1)
+        }
         if let embeddingEngine {
             models.append(contentsOf: try await embeddingEngine.availableModels())
+        }
+        if let whisperEngine {
+            models.append(contentsOf: try await whisperEngine.availableModels())
         }
         return .init(
             data: models.map { model in
@@ -93,6 +182,7 @@ public struct MLXOpenAIService: Sendable {
     ) async throws -> OpenAIChatCompletionResponse {
         await metrics.recordChatRequest()
         do {
+            try await validateRequestedModel(request.model)
             let output = try await collectChatOutput(request: request)
             let response = try chatCompletionResponse(request: request, output: output)
             await metrics.recordUsage(response.usage)
@@ -114,33 +204,45 @@ public struct MLXOpenAIService: Sendable {
         frameGenerationErrors: Bool
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordChatRequest()
+        do {
+            try await validateRequestedModel(request.model)
+        } catch {
+            await metrics.recordError()
+            throw error
+        }
         var generationRequest = try OpenAIRequestValidation.preparedRequest(request)
+        let responseModel = responseModelName(for: request.model)
+        generationRequest.reasoningParser = chatReasoningParser(for: request)
         // Chat streams relay calls as OpenAI `tool_calls` fragments while they
         // are generated; the other surfaces still receive complete calls.
         generationRequest.streamToolCallDeltas = true
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let generation = try await MLXServerGenerationGuard.start(
+            engine: engine, request: generationRequest)
         let id = idProvider("chatcmpl")
         let created = Int(Date().timeIntervalSince1970)
         let includeUsage = request.streamOptions?.includeUsage == true
 
         return AsyncThrowingStream { continuation in
             let task = Task {
+                defer { generation.cancel() }
                 var usage: OpenAIUsage?
                 var finishReason = "stop"
                 var nextToolCallIndex = 0
                 var logprobs = ChatLogprobsBuffer()
+                var structuredContent: String? =
+                    request.responseFormat?.requiresJSONOutput == true ? "" : nil
                 // Engine delta index -> wire index, and calls not yet completed.
                 var streamedToolCallIndices: [Int: Int] = [:]
                 var openStreamedToolCalls: Set<Int> = []
                 var reasoningParser = StreamingReasoningParser(
-                    format: request.reasoningParser ?? defaultReasoningParser ?? .none
+                    format: chatReasoningParser(for: request)
                 )
                 do {
                     continuation.yield(
                         try ServerSentEventEncoder.encode(
                             OpenAIChatCompletionChunk(
                                 id: id,
-                                model: request.model,
+                                model: responseModel,
                                 choices: [
                                     .init(
                                         index: 0,
@@ -162,11 +264,12 @@ public struct MLXOpenAIService: Sendable {
                     func emitParsed(_ parsed: ParsedReasoning) throws {
                         let content = parsed.content.isEmpty ? nil : parsed.content
                         guard content != nil || parsed.reasoningContent != nil else { return }
+                        if let content { structuredContent?.append(content) }
                         continuation.yield(
                             try ServerSentEventEncoder.encode(
                                 OpenAIChatCompletionChunk(
                                     id: id,
-                                    model: request.model,
+                                    model: responseModel,
                                     choices: [
                                         .init(
                                             index: 0,
@@ -191,7 +294,7 @@ public struct MLXOpenAIService: Sendable {
                             try ServerSentEventEncoder.encode(
                                 OpenAIChatCompletionChunk(
                                     id: id,
-                                    model: request.model,
+                                    model: responseModel,
                                     choices: [
                                         .init(
                                             index: 0,
@@ -210,7 +313,12 @@ public struct MLXOpenAIService: Sendable {
                             )
                         )
                     }
-                    for try await event in stream {
+                    for try await guardedEvent in generation.events {
+                        try Task.checkCancellation()
+                        guard case .output(let event) = guardedEvent else {
+                            finishReason = "length"
+                            continue
+                        }
                         switch event {
                         case .logprobs(let entries):
                             logprobs.append(entries)
@@ -275,15 +383,20 @@ public struct MLXOpenAIService: Sendable {
                         }
                     }
 
+                    try Task.checkCancellation()
                     for parsed in reasoningParser.finish() {
                         try emitParsed(parsed)
+                    }
+                    if let structuredContent, finishReason == "stop" {
+                        try OpenAIResponseFormatSupport.validateStreamingContent(
+                            structuredContent, for: request.responseFormat)
                     }
 
                     continuation.yield(
                         try ServerSentEventEncoder.encode(
                             OpenAIChatCompletionChunk(
                                 id: id,
-                                model: request.model,
+                                model: responseModel,
                                 choices: [
                                     .init(
                                         index: 0,
@@ -319,7 +432,7 @@ public struct MLXOpenAIService: Sendable {
                     do {
                         continuation.yield(
                             try ChatStreamFailure.encode(
-                                error, id: id, model: request.model, created: created,
+                                error, id: id, model: responseModel, created: created,
                                 usage: includeUsage ? usage : nil))
                         await metrics.recordUsage(usage)
                         continuation.finish()
@@ -328,8 +441,11 @@ public struct MLXOpenAIService: Sendable {
                     }
                 }
             }
-            continuation.onTermination = { _ in
-                task.cancel()
+            continuation.onTermination = { termination in
+                if case .cancelled = termination {
+                    generation.cancel()
+                    task.cancel()
+                }
             }
         }
     }
@@ -338,19 +454,43 @@ public struct MLXOpenAIService: Sendable {
         request: OpenAIResponseRequest
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordResponseRequest()
-        let generationRequest = try OpenAIRequestValidation.preparedRequest(
+        do {
+            try await validateRequestedModel(request.model)
+        } catch {
+            await metrics.recordError()
+            throw error
+        }
+        var generationRequest = try OpenAIRequestValidation.preparedRequest(
             request.chatCompletionRequest)
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let reasoningParser = responseReasoningParser(for: request)
+        generationRequest.reasoningParser = reasoningParser
+        let generation = try await MLXServerGenerationGuard.start(
+            engine: engine, request: generationRequest)
         return AsyncThrowingStream { continuation in
             let task = Task {
-                var writer = ResponsesStreamWriter(request: request, idProvider: idProvider)
-                var parser = StreamingReasoningParser(
-                    format: request.reasoning?.parser ?? defaultReasoningParser ?? .none)
+                defer { generation.cancel() }
+                var responseRequest = request
+                responseRequest.model = responseModelName(for: request.model)
+                var writer = ResponsesStreamWriter(request: responseRequest, idProvider: idProvider)
+                var parser = StreamingReasoningParser(format: reasoningParser)
+                var lastInfo: ServerGenerationInfo?
+                var guardStoppedGeneration = false
+                var sentFrames = 0
+
+                func emit(_ frames: [String]) {
+                    sentFrames += frames.count
+                    for frame in frames { continuation.yield(frame) }
+                }
+
                 do {
                     try writer.start()
-                    for frame in writer.takeFrames() { continuation.yield(frame) }
-                    for try await event in stream {
+                    emit(writer.takeFrames())
+                    for try await guardedEvent in generation.events {
                         try Task.checkCancellation()
+                        guard case .output(let event) = guardedEvent else {
+                            guardStoppedGeneration = true
+                            continue
+                        }
                         switch event {
                         case .logprobs: break
                         case .content(let text):
@@ -367,20 +507,40 @@ public struct MLXOpenAIService: Sendable {
                                 try writer.append(call)
                             }
                         case .info(let info):
+                            lastInfo = info
                             writer.update(info)
                         }
-                        for frame in writer.takeFrames() { continuation.yield(frame) }
+                        emit(writer.takeFrames())
                     }
                     try Task.checkCancellation()
                     for parsed in parser.finish() { try writer.append(parsed) }
-                    let response = try writer.finish()
+                    if guardStoppedGeneration {
+                        var info = lastInfo ?? .init(
+                            promptTokens: 0, completionTokens: 0, promptTime: 0,
+                            generationTime: 0, stopReason: "length")
+                        info.stopReason = "length"
+                        writer.update(info)
+                    }
+                    var response = try writer.finish()
+                    var frames = writer.takeFrames()
+                    if guardStoppedGeneration {
+                        // Keep item framing and finalize the response as incomplete even after a tool call.
+                        response.status = .incomplete
+                        response.incompleteDetails = .init(reason: "max_output_tokens")
+                        if lastInfo == nil { response.usage = nil }
+                        let event = GuardedResponseTerminalEvent(
+                            sequence_number: sentFrames + frames.count - 1, response: response)
+                        frames[frames.count - 1] = "event: \(event.type)\n"
+                            + (try ServerSentEventEncoder.encode(event))
+                    }
                     if request.store != false { await responseStore.save(response) }
                     if let usage = response.usage { await metrics.recordUsage(usage.chatUsage) }
-                    for frame in writer.takeFrames() { continuation.yield(frame) }
+                    emit(frames)
+                    continuation.yield(ServerSentEventEncoder.done)
                     continuation.finish()
                 } catch {
                     await metrics.recordError()
-                    if Task.isCancelled {
+                    if Task.isCancelled || error is CancellationError {
                         continuation.finish(throwing: CancellationError())
                         return
                     }
@@ -388,21 +548,30 @@ public struct MLXOpenAIService: Sendable {
                         let response = try writer.fail(error)
                         if request.store != false { await responseStore.save(response) }
                         for frame in writer.takeFrames() { continuation.yield(frame) }
+                        continuation.yield(ServerSentEventEncoder.done)
                         continuation.finish()
                     } catch {
                         continuation.finish(throwing: error)
                     }
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { termination in
+                if case .cancelled = termination {
+                    generation.cancel()
+                    task.cancel()
+                }
+            }
         }
     }
 
     public func createResponse(request: OpenAIResponseRequest) async throws -> OpenAIResponse {
         await metrics.recordResponseRequest()
         do {
-            let output = try await collectChatOutput(request: request.chatCompletionRequest)
-            let response = responseObject(request: request, output: output)
+            try await validateRequestedModel(request.model)
+            var chatRequest = request.chatCompletionRequest
+            chatRequest.reasoningParser = responseReasoningParser(for: request)
+            let output = try await collectChatOutput(request: chatRequest)
+            let response = try responseObject(request: request, output: output)
             if request.store != false {
                 await responseStore.save(response)
             }
@@ -461,6 +630,33 @@ public struct MLXOpenAIService: Sendable {
         }
     }
 
+    public func createTranscription(
+        request: OpenAITranscriptionRequest
+    ) async throws -> OpenAITranscriptionResponse {
+        await metrics.recordOtherRequest()
+        guard let whisperEngine else {
+            await metrics.recordError()
+            throw MLXOpenAIServiceError.transcriptionsNotConfigured
+        }
+        do {
+            let response = try await whisperEngine.createTranscription(request: request)
+            await metrics.recordUsage(
+                OpenAIUsage(
+                    promptTokens: response.usage.promptTokens,
+                    completionTokens: response.usage.generationTokens
+                ))
+            return response
+        } catch {
+            await metrics.recordError()
+            throw error
+        }
+    }
+
+    /// The generation engine's live telemetry, when it publishes one.
+    public var telemetryProvider: (any MLXServerTelemetryProviding)? {
+        engine as? any MLXServerTelemetryProviding
+    }
+
     public func metricsSnapshot() async -> ServerMetricsSnapshot {
         await metrics.snapshot()
     }
@@ -473,10 +669,18 @@ public struct MLXOpenAIService: Sendable {
         request: OpenAIChatCompletionRequest
     ) async throws -> CollectedChatOutput {
         let generationRequest = try OpenAIRequestValidation.preparedRequest(request)
-        let stream = try await engine.streamChatCompletion(request: generationRequest)
+        let generation = try await MLXServerGenerationGuard.start(
+            engine: engine, request: generationRequest)
+        defer { generation.cancel() }
         var output = CollectedChatOutput()
 
-        for try await event in stream {
+        for try await guardedEvent in generation.events {
+            try Task.checkCancellation()
+            guard case .output(let event) = guardedEvent else {
+                output.guardStoppedGeneration = true
+                output.finishReason = "length"
+                continue
+            }
             switch event {
             case .logprobs(let entries):
                 output.logprobs.append(entries)
@@ -514,12 +718,14 @@ public struct MLXOpenAIService: Sendable {
                     completionTokens: info.completionTokens,
                     cachedPromptTokens: info.cachedPromptTokens
                 )
+                output.reasoningTokens = info.reasoningTokens
                 if output.finishReason != "tool_calls" {
                     output.finishReason = info.stopReason
                 }
             }
         }
 
+        try Task.checkCancellation()
         return output
     }
 
@@ -532,10 +738,10 @@ public struct MLXOpenAIService: Sendable {
             ? ParsedReasoning(
                 content: output.content,
                 reasoningContent: output.nativeReasoning.isEmpty ? nil : output.nativeReasoning)
-            : ReasoningParser(format: request.reasoningParser ?? defaultReasoningParser ?? .none)
+            : ReasoningParser(format: chatReasoningParser(for: request))
                 .parse(output.content)
         let content: String
-        if output.toolCalls.isEmpty {
+        if output.toolCalls.isEmpty, !output.guardStoppedGeneration {
             do {
                 content = try OpenAIResponseFormatSupport.normalizedContent(
                     parsed.content,
@@ -559,7 +765,7 @@ public struct MLXOpenAIService: Sendable {
 
         return .init(
             id: idProvider("chatcmpl"),
-            model: request.model,
+            model: responseModelName(for: request.model),
             choices: [
                 .init(
                     index: 0, message: message, finishReason: output.finishReason,
@@ -573,34 +779,43 @@ public struct MLXOpenAIService: Sendable {
     private func responseObject(
         request: OpenAIResponseRequest,
         output: CollectedChatOutput
-    ) -> OpenAIResponse {
-        let parsed =
-            output.hasNativeChannels
-            ? ParsedReasoning(
-                content: output.content,
-                reasoningContent: output.nativeReasoning.isEmpty ? nil : output.nativeReasoning)
-            : ReasoningParser(format: request.reasoning?.parser ?? defaultReasoningParser ?? .none)
-                .parse(output.content)
+    ) throws -> OpenAIResponse {
+        let parsed = responseParsedOutput(for: request, output: output)
+        let incomplete =
+            output.guardStoppedGeneration
+            || (output.toolCalls.isEmpty && ["length", "content_filter"].contains(output.finishReason))
+        let content: String
+        if output.toolCalls.isEmpty, !incomplete {
+            content = try OpenAIResponseFormatSupport.normalizedContent(
+                parsed.content, for: request.text?.asResponseFormat())
+        } else {
+            content = parsed.content
+        }
         var outputItems: [OpenAIResponseOutputItem] = []
         if let reasoningContent = parsed.reasoningContent, !reasoningContent.isEmpty {
             outputItems.append(.reasoning(id: idProvider("rs"), text: reasoningContent))
         }
-        if !parsed.content.isEmpty {
-            outputItems.append(.message(id: idProvider("msg"), text: parsed.content))
+        if !content.isEmpty {
+            outputItems.append(.message(id: idProvider("msg"), text: content))
         }
         for toolCall in output.toolCalls {
             outputItems.append(.functionCall(id: idProvider("fc"), toolCall: toolCall))
         }
 
-        let incomplete =
-            output.toolCalls.isEmpty && ["length", "content_filter"].contains(output.finishReason)
         var response = OpenAIResponse(
             id: idProvider("resp"),
             status: incomplete ? .incomplete : .completed,
-            model: request.model,
+            model: responseModelName(for: request.model),
             output: outputItems,
-            outputText: parsed.content,
-            usage: output.usage.map(OpenAIResponseUsage.init(chatUsage:)),
+            outputText: content,
+            usage: output.usage.map {
+                OpenAIResponseUsage(
+                    inputTokens: $0.promptTokens,
+                    outputTokens: $0.completionTokens,
+                    cachedInputTokens: $0.promptTokensDetails?.cachedTokens,
+                    reasoningTokens: output.reasoningTokens
+                )
+            },
             metadata: request.metadata,
             incompleteDetails: incomplete
                 ? .init(
@@ -609,5 +824,52 @@ public struct MLXOpenAIService: Sendable {
         )
         response.setToolConfiguration(from: request)
         return response
+    }
+
+    /// Alias mode echoes the caller's accepted name; legacy mode keeps the served name.
+    private func responseModelName(for requestedModel: String) -> String {
+        if !modelAliases.isEmpty {
+            return requestedModel
+        }
+        return servedModelName ?? requestedModel
+    }
+
+    /// Strict only when aliases are configured; legacy callers keep the permissive fallback.
+    private func validateRequestedModel(_ requestedModel: String) async throws {
+        guard !modelAliases.isEmpty, !acceptedModelIDs.contains(requestedModel) else { return }
+        if let models = try? await engine.availableModels(),
+            models.contains(where: { $0.id == requestedModel })
+        {
+            return
+        }
+        throw MLXOpenAIServiceError.modelNotFound(requestedModel)
+    }
+
+    private func responseReasoningParser(for request: OpenAIResponseRequest)
+        -> ReasoningParserFormat
+    {
+        if request.text?.asResponseFormat()?.requiresJSONOutput == true { return .none }
+        if request.reasoning?.effort?.lowercased() == "none" { return .none }
+        return request.reasoning?.parser ?? defaultReasoningParser ?? .none
+    }
+
+    private func chatReasoningParser(for request: OpenAIChatCompletionRequest)
+        -> ReasoningParserFormat
+    {
+        if request.responseFormat?.requiresJSONOutput == true { return .none }
+        if request.reasoning?.effort?.lowercased() == "none" { return .none }
+        return request.reasoningParser ?? defaultReasoningParser ?? .none
+    }
+
+    private func responseParsedOutput(
+        for request: OpenAIResponseRequest,
+        output: CollectedChatOutput
+    ) -> ParsedReasoning {
+        if output.hasNativeChannels {
+            return .init(
+                content: output.content,
+                reasoningContent: output.nativeReasoning.isEmpty ? nil : output.nativeReasoning)
+        }
+        return ReasoningParser(format: responseReasoningParser(for: request)).parse(output.content)
     }
 }

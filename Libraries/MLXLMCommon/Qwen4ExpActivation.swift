@@ -14,23 +14,27 @@ public enum Qwen4ExpActivation: Sendable {
     public static let envFlag = "DARKBLOOM_QWEN4_BF16_HIDDEN"
     public static let dtype: DType = .bfloat16
 
-    public static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
-        }
-        return true
+    public static func isEnabled() -> Bool {
+        Qwen4ExpEnvironment.flags.bf16Hidden
+    }
+
+    public static func isEnabled(environment: [String: String]) -> Bool {
+        Qwen4ExpFlags(environment: environment).bf16Hidden
     }
 
     /// No-op unless the value is float32 and the pin is on.
     public static func keep(
         _ x: MLXArray,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]
     ) -> MLXArray {
-        guard isEnabled(environment: environment), x.dtype == .float32 else { return x }
+        keep(x, flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    public static func keep(
+        _ x: MLXArray,
+        flags: Qwen4ExpFlags = Qwen4ExpEnvironment.flags
+    ) -> MLXArray {
+        guard flags.bf16Hidden, x.dtype == .float32 else { return x }
         return x.asType(dtype)
     }
 
@@ -39,9 +43,18 @@ public enum Qwen4ExpActivation: Sendable {
     /// previous `asType(x.dtype)` contract.
     public static func nativeOutput(
         _ y: MLXArray, matching x: MLXArray, compute: DType,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]
     ) -> MLXArray {
-        if isEnabled(environment: environment) {
+        nativeOutput(
+            y, matching: x, compute: compute,
+            flags: Qwen4ExpFlags(environment: environment))
+    }
+
+    public static func nativeOutput(
+        _ y: MLXArray, matching x: MLXArray, compute: DType,
+        flags: Qwen4ExpFlags = Qwen4ExpEnvironment.flags
+    ) -> MLXArray {
+        if flags.bf16Hidden {
             return y.dtype == compute ? y : y.asType(compute)
         }
         return x.dtype == y.dtype ? y : y.asType(x.dtype)

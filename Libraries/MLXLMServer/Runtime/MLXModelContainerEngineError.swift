@@ -21,6 +21,7 @@ public enum MLXModelContainerEngineError: Error, LocalizedError, Equatable, HTTP
     case unsupportedSamplingControl(String)
     case unsupportedReasoningControl(String)
     case nativeGenerationRequired(String)
+    case contextLengthExceeded(promptTokens: Int, maxTokens: Int?, contextWindow: Int)
 
     public var status: HTTPResponse.Status {
         switch self {
@@ -30,8 +31,15 @@ public enum MLXModelContainerEngineError: Error, LocalizedError, Equatable, HTTP
     }
 
     public func response(from request: Request, context: some RequestContext) throws -> Response {
+        let code: String?
+        if case .contextLengthExceeded = self {
+            code = "context_length_exceeded"
+        } else {
+            code = nil
+        }
         var response = try context.responseEncoder.encode(
-            OpenAIErrorResponse(message: localizedDescription, type: "invalid_request_error"),
+            OpenAIErrorResponse(
+                message: localizedDescription, type: "invalid_request_error", code: code),
             from: request, context: context)
         response.status = status
         return response
@@ -51,6 +59,9 @@ public enum MLXModelContainerEngineError: Error, LocalizedError, Equatable, HTTP
             return "The generic model-container engine does not support '\(field)'. Use an engine with model-specific reasoning controls or omit this field."
         case .nativeGenerationRequired(let reason):
             return reason
+        case .contextLengthExceeded(let promptTokens, let maxTokens, let contextWindow):
+            let output = maxTokens.map { " and requests \($0) output tokens" } ?? ""
+            return "The prompt uses \(promptTokens) tokens\(output), leaving insufficient space in the model's \(contextWindow)-token context window."
         }
     }
 }

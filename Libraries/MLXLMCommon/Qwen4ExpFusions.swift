@@ -22,17 +22,30 @@ import MLXNN
 package enum Qwen4ExpFusions: Sendable {
     package static let envFlag = "DARKBLOOM_QWEN4_FUSE_ELEMENTWISE"
 
-    package static let isEnabled: Bool = {
-        guard MLXHardwareInfo.isCompiledDecodeSupported else { return false }
-        guard let raw = Qwen4ExpEnvironment.snapshot[envFlag]?.lowercased() else { return true }
-        return !["0", "false", "off", "no"].contains(raw)
-    }()
+    /// True while building inside an outer `CompiledTrace`, preventing nested `compile(...)`
+    /// closures from fracturing or throwing during outer graph tracing.
+    @TaskLocal package static var insideCompiledTrace = false
+
+    package static func withCompiledTraceScope<Result>(_ body: () throws -> Result) rethrows
+        -> Result
+    {
+        try $insideCompiledTrace.withValue(true, operation: body)
+    }
+
+    package static var isEnabled: Bool {
+        MLXHardwareInfo.isCompiledDecodeSupported && Qwen4ExpEnvironment.flags.fuseElementwise
+    }
 
     // MARK: GDN gates: beta = sigmoid(b) (f32); g = exp(-exp(A_log) * softplus(a + dt_bias))
 
     package static func gdnGates(a: MLXArray, b: MLXArray, aLog: MLXArray, dtBias: MLXArray)
         -> (g: MLXArray, beta: MLXArray)
     {
+        if insideCompiledTrace {
+            let beta = sigmoid(b).asType(.float32)
+            let g = exp(-exp(aLog.asType(.float32)) * softplus(a + dtBias))
+            return (g, beta)
+        }
         let out = gdnGatesCompiled([a, b, aLog, dtBias])
         return (out[0], out[1])
     }
@@ -95,8 +108,15 @@ package enum Qwen4ExpFusions: Sendable {
         let branch = args[0]
         let hyper = args[1]
         let injection = args[2]
-        let weighted = branch.expandedDimensions(axis: -2) * injection.expandedDimensions(axis: -1)
-        return [Qwen4ExpActivation.keep(hyper + weighted.reshaped(hyper.shape))]
+        // View-fused residual write (`_hyper_residual_write`): adding on the
+        // [..., hc, hidden] view of `hyper` avoids an intervening reshape so
+        // multiply and add fuse into one kernel.
+        let streamShape = Array(hyper.shape.dropLast()) + [injection.dim(-1), branch.dim(-1)]
+        let grouped = hyper.reshaped(streamShape)
+        let out = (
+            grouped + branch.expandedDimensions(axis: -2) * injection.expandedDimensions(axis: -1)
+        ).reshaped(hyper.shape)
+        return [Qwen4ExpActivation.keep(out)]
     }
 
     // MARK: MoE shared-expert combine: combined + sigmoid(gate) * sharedY

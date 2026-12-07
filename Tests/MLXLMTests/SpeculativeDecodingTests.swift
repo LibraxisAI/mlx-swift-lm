@@ -363,6 +363,7 @@ private final class CacheTrackingTransitionModel: Module, LanguageModel,
 {
     let vocabularySize: Int
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize
@@ -403,6 +404,7 @@ private final class CacheTrackingTransitionModel: Module, LanguageModel,
 private final class StableTransitionLanguageModel: Module, LanguageModel, KVCacheDimensionProvider {
     let vocabularySize: Int
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize
@@ -442,6 +444,7 @@ private final class DivergentTransitionLanguageModel: Module, LanguageModel,
 {
     let vocabularySize: Int
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize

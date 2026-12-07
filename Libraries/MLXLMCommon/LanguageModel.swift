@@ -165,6 +165,17 @@ public struct LMInput {
             return Array(repeating: tokens.dim(1), count: tokens.dim(0))
         }
 
+        /// `true` when the mask hides at least one position.
+        ///
+        /// A missing mask and an integer or boolean all-ones mask both attend to every
+        /// token, so a token-only suffix is equivalent to them. Floating-point masks
+        /// may be additive, so they always count as padding.
+        package var carriesPaddingMask: Bool {
+            guard let mask else { return false }
+            guard !mask.dtype.isFloatingPoint else { return true }
+            return !mask.asType(.int32).asArray(Int32.self).allSatisfy { $0 == 1 }
+        }
+
         /// Number of logical sequence positions consumed by one model call.
         /// Batch dimensions do not duplicate the shared cache timeline.
         @inline(__always)
@@ -182,13 +193,19 @@ public struct LMInput {
         public let positionIds: MLXArray?
         /// Time, height, and width of the images
         public let frames: [THW]?
+        /// Optional per-image soft-token pooling budgets (e.g. OpenAI `detail`).
+        public let outputLengths: [Int]?
 
         public init(
-            pixels: MLXArray, positionIds: MLXArray? = nil, frames: [THW]? = nil
+            pixels: MLXArray,
+            positionIds: MLXArray? = nil,
+            frames: [THW]? = nil,
+            outputLengths: [Int]? = nil
         ) {
             self.pixels = pixels
             self.positionIds = positionIds
             self.frames = frames
+            self.outputLengths = outputLengths
         }
     }
 
@@ -384,7 +401,7 @@ public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {
     /// Implementations must honor ``GenerateParameters/maxKVSize`` for any
     /// attention layer that can be token-windowed. Hybrid attention / state-space
     /// models apply the limit to attention caches only (see
-    /// ``makeAttentionKVCache(parameters:)``).
+    /// ``makeAttentionKVCache(parameters:start:)``).
     ///
     /// - Throws: ``KVCacheConfigurationError`` when the request or a model-defined
     ///   cache size is invalid.
@@ -501,6 +518,22 @@ public protocol MTPCapable: LanguageModel {
 /// provide an automatic implementation of ``LanguageModel/newCache(parameters:)``
 public protocol KVCacheDimensionProvider {
     var kvHeads: [Int] { get }
+
+    /// How every attention cache ``LanguageModel/newCache(parameters:)`` builds starts.
+    ///
+    /// ``KVCacheStart/compressed(headDim:)`` is a promise about every layer these caches
+    /// serve: each attends through a compressed-cache-aware route such as
+    /// ``attentionWithCacheUpdate(queries:keys:values:cache:scale:mask:)``
+    /// from its first forward call, including prefill. Compressed caches reject plain
+    /// `KVCache.update` with a fatal error. Dynamic conversion already installs these
+    /// caches after the first prefill, so a model that cannot consume them must return
+    /// ``KVCacheStart/deferred`` and must not enable compression at all.
+    var kvCacheStart: KVCacheStart { get }
+}
+
+extension KVCacheDimensionProvider {
+    @available(*, deprecated, message: "Declare kvCacheStart explicitly")
+    public var kvCacheStart: KVCacheStart { .deferred }
 }
 
 extension LanguageModel where Self: KVCacheDimensionProvider {
@@ -509,7 +542,7 @@ extension LanguageModel where Self: KVCacheDimensionProvider {
         // The number of heads per layer (kvHeads[i]) is not used for cache creation
         let numLayers = kvHeads.count
         return try (0 ..< numLayers).map { _ in
-            try makeAttentionKVCache(parameters: parameters)
+            try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
         }
     }
 

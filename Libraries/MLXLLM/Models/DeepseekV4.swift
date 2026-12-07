@@ -1672,6 +1672,7 @@ public class DeepseekV4ModelInner: Module {
 
 public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
     public var kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     var args: DeepseekV4Configuration
     public var model: DeepseekV4ModelInner
