@@ -94,10 +94,14 @@ public enum MLXServerApplication {
     public static func buildRouter(
         service: MLXOpenAIService,
         engineCapabilities: ServerEngineCapabilities? = nil,
-        telemetry: MLXServerTelemetrySampler? = nil
+        telemetry: MLXServerTelemetrySampler? = nil,
+        apiKey: String? = nil
     ) -> Router<BasicRequestContext> {
         let router = Router()
         router.middlewares.add(ServerErrorMiddleware())
+        if let apiKey, !apiKey.isEmpty {
+            router.middlewares.add(ServerAPIKeyMiddleware(apiKey: apiKey))
+        }
         let sampler =
             telemetry
             ?? MLXServerTelemetrySampler(
@@ -153,10 +157,12 @@ public enum MLXServerApplication {
         host: String,
         port: Int,
         engineCapabilities: ServerEngineCapabilities? = nil,
-        telemetry: MLXServerTelemetrySampler? = nil
+        telemetry: MLXServerTelemetrySampler? = nil,
+        apiKey: String? = nil
     ) -> Application<RouterResponder<BasicRequestContext>> {
         let router = buildRouter(
-            service: service, engineCapabilities: engineCapabilities, telemetry: telemetry)
+            service: service, engineCapabilities: engineCapabilities, telemetry: telemetry,
+            apiKey: apiKey)
         return Application(
             router: router,
             configuration: .init(
@@ -492,6 +498,68 @@ private struct ServerErrorMiddleware: RouterMiddleware {
         )
         .joined(separator: " ")
         try? FileHandle.standardError.write(contentsOf: Data((sanitized + "\n").utf8))
+    }
+}
+
+/// Requires `Authorization: Bearer <key>` or `x-api-key: <key>` on every route
+/// except OPTIONS and GET /health, /v1/health. Comparison is constant-time.
+struct ServerAPIKeyMiddleware: RouterMiddleware {
+    private static let apiKeyHeader = HTTPField.Name("x-api-key")!
+    private let expected: [UInt8]
+
+    init(apiKey: String) {
+        expected = Array(apiKey.utf8)
+    }
+
+    func handle(
+        _ request: Request,
+        context: BasicRequestContext,
+        next: (Request, BasicRequestContext) async throws -> Response
+    ) async throws -> Response {
+        if Self.isExempt(request) || isAuthorized(request) {
+            return try await next(request, context)
+        }
+        var response = try jsonResponse(
+            OpenAIErrorResponse(
+                message: "Invalid API key", type: "invalid_request_error",
+                code: "invalid_api_key"),
+            status: .unauthorized)
+        response.headers[.wwwAuthenticate] = "Bearer"
+        return response
+    }
+
+    static func isExempt(_ request: Request) -> Bool {
+        if request.method == .options { return true }
+        guard request.method == .get else { return false }
+        let path = request.uri.path
+        return path == "/health" || path == "/v1/health"
+    }
+
+    func isAuthorized(_ request: Request) -> Bool {
+        var matched = false
+        if let header = request.headers[.authorization] {
+            let parts = header.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            if parts.count == 2, parts[0].lowercased() == "bearer" {
+                let token = parts[1].trimmingCharacters(in: .whitespaces)
+                matched = Self.constantTimeEquals(Array(token.utf8), expected) || matched
+            }
+        }
+        if let header = request.headers[Self.apiKeyHeader] {
+            let token = header.trimmingCharacters(in: .whitespaces)
+            matched = Self.constantTimeEquals(Array(token.utf8), expected) || matched
+        }
+        return matched
+    }
+
+    /// Time depends only on the longer length, never on where bytes differ.
+    static func constantTimeEquals(_ lhs: [UInt8], _ rhs: [UInt8]) -> Bool {
+        var difference = UInt64(truncatingIfNeeded: lhs.count ^ rhs.count)
+        for index in 0 ..< max(lhs.count, rhs.count) {
+            let left = index < lhs.count ? lhs[index] : 0
+            let right = index < rhs.count ? rhs[index] : 0
+            difference |= UInt64(left ^ right)
+        }
+        return difference == 0
     }
 }
 

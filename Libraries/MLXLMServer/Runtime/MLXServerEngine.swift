@@ -12,6 +12,8 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
     /// keep the historical `{id,object,owned_by}` shape. Encoded as both
     /// `context_length` and `max_model_len` (vLLM-style) when set.
     public var contextLength: Int?
+    /// The model an alias entry serves (vLLM `root`). Omitted when unset.
+    public var root: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -20,6 +22,7 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
         case ownedBy = "owned_by"
         case contextLength = "context_length"
         case maxModelLen = "max_model_len"
+        case root
     }
 
     public init(
@@ -27,13 +30,15 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
         object: String = "model",
         created: Int? = nil,
         ownedBy: String = "local",
-        contextLength: Int? = nil
+        contextLength: Int? = nil,
+        root: String? = nil
     ) {
         self.id = id
         self.object = object
         self.created = created
         self.ownedBy = ownedBy
         self.contextLength = contextLength
+        self.root = root
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -44,6 +49,7 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
         try container.encode(ownedBy, forKey: .ownedBy)
         try container.encodeIfPresent(contextLength, forKey: .contextLength)
         try container.encodeIfPresent(contextLength, forKey: .maxModelLen)
+        try container.encodeIfPresent(root, forKey: .root)
     }
 
     public init(from decoder: Decoder) throws {
@@ -55,6 +61,7 @@ public struct MLXServerModel: Codable, Sendable, Equatable {
         contextLength =
             try container.decodeIfPresent(Int.self, forKey: .contextLength)
             ?? container.decodeIfPresent(Int.self, forKey: .maxModelLen)
+        root = try container.decodeIfPresent(String.self, forKey: .root)
     }
 }
 

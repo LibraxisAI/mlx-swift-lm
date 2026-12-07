@@ -22,7 +22,7 @@ public enum MLXServer {
             preferCBv2Text: configuration.batchV2
         )
         let loopbackPrefixCache = prefixCacheAllowed(
-            host: configuration.host, apiKeyConfigured: false)
+            host: configuration.host, apiKeyConfigured: configuration.apiKey != nil)
         let containerPrefixCacheBytes =
             configuration.kvCacheMB.map { max(1, $0) * (1 << 20) / 2 }
             ?? MLXModelContainerEngine.defaultPromptCacheMaxBytes
@@ -115,11 +115,14 @@ public enum MLXServer {
             whisperEngine: whisperEngine,
             metrics: metrics,
             defaultReasoningParser: configuration.reasoningParser,
-            servedModelName: configuration.servedModelName
+            servedModelName: configuration.servedModelName,
+            modelAliases: configuration.modelAliases,
+            canonicalModelID: advertisedModelID(for: configuration.model)
         )
         let telemetry = MLXServerTelemetrySampler(
             servedModel: configuration.servedModelName
                 ?? advertisedModelID(for: configuration.model),
+            modelAliases: configuration.modelAliases,
             provider: service.telemetryProvider,
             memoryGuard: memoryGuard,
             stallThresholdSeconds: MLXServerTelemetrySampler.stallThresholdSeconds()
@@ -129,7 +132,8 @@ public enum MLXServer {
             host: configuration.host,
             port: configuration.port,
             engineCapabilities: batchEngine?.engineCapabilities,
-            telemetry: telemetry
+            telemetry: telemetry,
+            apiKey: configuration.apiKey
         )
 
         do {

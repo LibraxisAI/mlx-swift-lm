@@ -46,6 +46,11 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var mtpMode: MLXServerMTPMode?
     public var mtpMaxDraft: Int?
     public var qwen4BatchedQSA: Bool
+    /// Required bearer / x-api-key secret. Never logged.
+    public var apiKey: String?
+    /// Extra model names accepted and listed for the primary model. Non-empty
+    /// turns on strict model validation.
+    public var modelAliases: [String]
 
     public init(
         model: String,
@@ -63,7 +68,9 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         kvCacheMB: Int? = nil,
         mtpMode: MLXServerMTPMode? = nil,
         mtpMaxDraft: Int? = nil,
-        qwen4BatchedQSA: Bool = false
+        qwen4BatchedQSA: Bool = false,
+        apiKey: String? = nil,
+        modelAliases: [String] = []
     ) {
         self.model = model
         self.revision = revision
@@ -81,6 +88,8 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         self.mtpMode = mtpMode
         self.mtpMaxDraft = mtpMaxDraft
         self.qwen4BatchedQSA = qwen4BatchedQSA
+        self.apiKey = apiKey.flatMap { $0.isEmpty ? nil : $0 }
+        self.modelAliases = MLXServerCLI.parseModelAliases(modelAliases.joined(separator: ","))
     }
 }
 
@@ -147,6 +156,8 @@ public enum MLXServerCLI {
         var mtpMaxDraft = environment["MLX_SERVER_MTP_MAX_DRAFT"]
         var mtpMaxDraftOption = "MLX_SERVER_MTP_MAX_DRAFT"
         var qwen4BatchedQSA = environment["MLX_SERVER_QWEN4_BATCHED_QSA"]
+        var apiKey = environment["MLX_SERVER_API_KEY"]
+        var modelAliases = environment["MLX_SERVER_MODEL_ALIASES"]
         var reasoningParser: ReasoningParserFormat?
         if let raw = environment["MLX_SERVER_REASONING_PARSER"] {
             reasoningParser = try decodeReasoningParser(raw)
@@ -199,6 +210,10 @@ public enum MLXServerCLI {
                 mtpMaxDraftOption = option
             case "--qwen4-batched-qsa":
                 qwen4BatchedQSA = "true"
+            case "--api-key":
+                apiKey = try value(after: option, arguments: arguments, index: &index)
+            case "--model-aliases":
+                modelAliases = try value(after: option, arguments: arguments, index: &index)
             default:
                 if option.hasPrefix("-") {
                     throw MLXServerCLIError.unknownOption(option)
@@ -236,9 +251,24 @@ public enum MLXServerCLI {
                 kvCacheMB: try positiveInteger(kvCacheMB, option: "--kv-cache-mb"),
                 mtpMode: parsedMTPMode,
                 mtpMaxDraft: parsedMTPMaxDraft,
-                qwen4BatchedQSA: enableQwen4BatchedQSA
+                qwen4BatchedQSA: enableQwen4BatchedQSA,
+                apiKey: apiKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                modelAliases: parseModelAliases(modelAliases)
             )
         )
+    }
+
+    /// Comma-separated aliases, trimmed, empty entries dropped, first occurrence kept.
+    public static func parseModelAliases(_ raw: String?) -> [String] {
+        guard let raw else { return [] }
+        var seen = Set<String>()
+        var aliases: [String] = []
+        for part in raw.split(separator: ",") {
+            let alias = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !alias.isEmpty, seen.insert(alias).inserted else { continue }
+            aliases.append(alias)
+        }
+        return aliases
     }
 
     public static let help = """
@@ -261,6 +291,10 @@ public enum MLXServerCLI {
               --mtp-mode <fixed:N|adaptive> Inline MTP draft mode (fixed:1..5 or adaptive)
               --mtp-max-draft <1..5>       Maximum inline MTP draft tokens per round
               --qwen4-batched-qsa          Enable batched QSA on Qwen4 models for B=2..4
+              --api-key <secret>           Require Authorization: Bearer <secret> or x-api-key
+                                           (health and OPTIONS stay open)
+              --model-aliases <a,b,...>    Extra model names listed and accepted for the
+                                           primary model; unknown names return 404
               --list-routes                Print the server route manifest
           -h, --help                       Print this help
 
@@ -269,7 +303,8 @@ public enum MLXServerCLI {
           MLX_SERVER_MODEL_TYPE, MLX_SERVER_TOOL_CALL_PARSER, MLX_SERVER_REASONING_PARSER,
           MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_WHISPER_MODEL, MLX_SERVER_SERVED_MODEL_NAME,
           MLX_SERVER_BATCH_V2, MLX_SERVER_MAX_CONCURRENCY, MLX_SERVER_KV_CACHE_MB,
-          MLX_SERVER_MTP_MODE, MLX_SERVER_MTP_MAX_DRAFT, MLX_SERVER_QWEN4_BATCHED_QSA
+          MLX_SERVER_MTP_MODE, MLX_SERVER_MTP_MAX_DRAFT, MLX_SERVER_QWEN4_BATCHED_QSA,
+          MLX_SERVER_API_KEY, MLX_SERVER_MODEL_ALIASES, MLX_SERVER_STALL_WATCHDOG_SECONDS
         """
 
     static func parseBoolean(_ raw: String?, option: String) throws -> Bool {

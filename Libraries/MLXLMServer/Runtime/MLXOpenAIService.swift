@@ -15,6 +15,8 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPRespons
     /// thinking. Not a malformed answer; fixed text that names no request
     /// content.
     case responseFormatCutOffByMaxTokens
+    /// A model name outside the served model and its aliases (strict alias mode only).
+    case modelNotFound(String)
 
     public var status: HTTPResponse.Status { httpError.status }
 
@@ -33,6 +35,8 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPRespons
         switch self {
         case .responseNotFound:
             (status, code, message) = (.notFound, "response_not_found", "Response was not found.")
+        case .modelNotFound(let requested):
+            (status, code, message) = (.notFound, "model_not_found", "Model '\(requested)' not found")
         case .responseFormatCutOffByMaxTokens:
             (status, code, message) = (
                 .unprocessableContent, "response_format_cut_off_by_max_tokens",
@@ -62,6 +66,8 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPRespons
         switch self {
         case .responseNotFound(let id):
             return "Response '\(id)' was not found"
+        case .modelNotFound(let requested):
+            return "Model '\(requested)' not found"
         case .embeddingsNotConfigured:
             return
                 "Embeddings require an embedding model engine; this server instance was started without one."
@@ -111,6 +117,9 @@ public struct MLXOpenAIService: Sendable {
     private let metrics: ServerMetrics
     private let defaultReasoningParser: ReasoningParserFormat?
     private let servedModelName: String?
+    private let modelAliases: [String]
+    /// Names the generation routes accept when `modelAliases` is non-empty.
+    private let acceptedModelIDs: Set<String>
     private let idProvider: @Sendable (String) -> String
 
     public init(
@@ -121,6 +130,8 @@ public struct MLXOpenAIService: Sendable {
         metrics: ServerMetrics = .init(),
         defaultReasoningParser: ReasoningParserFormat? = nil,
         servedModelName: String? = nil,
+        modelAliases: [String] = [],
+        canonicalModelID: String? = nil,
         idProvider: @escaping @Sendable (String) -> String = { prefix in
             "\(prefix)_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))"
         }
@@ -132,12 +143,24 @@ public struct MLXOpenAIService: Sendable {
         self.metrics = metrics
         self.defaultReasoningParser = defaultReasoningParser
         self.servedModelName = servedModelName
+        self.modelAliases = MLXServerCLI.parseModelAliases(modelAliases.joined(separator: ","))
+        self.acceptedModelIDs = Set(self.modelAliases)
+            .union([canonicalModelID, servedModelName].compactMap { $0 })
         self.idProvider = idProvider
     }
 
     public func availableModels() async throws -> OpenAIModelListResponse {
         await metrics.recordOtherRequest()
         var models = try await engine.availableModels()
+        if !modelAliases.isEmpty, let primary = models.first {
+            models[0].root = primary.id
+            let aliasEntries = modelAliases.filter { $0 != primary.id }.map { alias in
+                MLXServerModel(
+                    id: alias, created: primary.created, ownedBy: primary.ownedBy,
+                    contextLength: primary.contextLength, root: primary.id)
+            }
+            models.insert(contentsOf: aliasEntries, at: 1)
+        }
         if let embeddingEngine {
             models.append(contentsOf: try await embeddingEngine.availableModels())
         }
@@ -157,6 +180,7 @@ public struct MLXOpenAIService: Sendable {
     ) async throws -> OpenAIChatCompletionResponse {
         await metrics.recordChatRequest()
         do {
+            try validateRequestedModel(request.model)
             let output = try await collectChatOutput(request: request)
             let response = try chatCompletionResponse(request: request, output: output)
             await metrics.recordUsage(response.usage)
@@ -178,6 +202,12 @@ public struct MLXOpenAIService: Sendable {
         frameGenerationErrors: Bool
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordChatRequest()
+        do {
+            try validateRequestedModel(request.model)
+        } catch {
+            await metrics.recordError()
+            throw error
+        }
         var generationRequest = try OpenAIRequestValidation.preparedRequest(request)
         let responseModel = responseModelName(for: request.model)
         generationRequest.reasoningParser = chatReasoningParser(for: request)
@@ -422,6 +452,12 @@ public struct MLXOpenAIService: Sendable {
         request: OpenAIResponseRequest
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordResponseRequest()
+        do {
+            try validateRequestedModel(request.model)
+        } catch {
+            await metrics.recordError()
+            throw error
+        }
         var generationRequest = try OpenAIRequestValidation.preparedRequest(
             request.chatCompletionRequest)
         let reasoningParser = responseReasoningParser(for: request)
@@ -529,6 +565,7 @@ public struct MLXOpenAIService: Sendable {
     public func createResponse(request: OpenAIResponseRequest) async throws -> OpenAIResponse {
         await metrics.recordResponseRequest()
         do {
+            try validateRequestedModel(request.model)
             var chatRequest = request.chatCompletionRequest
             chatRequest.reasoningParser = responseReasoningParser(for: request)
             let output = try await collectChatOutput(request: chatRequest)
@@ -787,8 +824,18 @@ public struct MLXOpenAIService: Sendable {
         return response
     }
 
+    /// Alias mode echoes the caller's accepted name; legacy mode keeps the served name.
     private func responseModelName(for requestedModel: String) -> String {
-        servedModelName ?? requestedModel
+        if !modelAliases.isEmpty, acceptedModelIDs.contains(requestedModel) {
+            return requestedModel
+        }
+        return servedModelName ?? requestedModel
+    }
+
+    /// Strict only when aliases are configured; legacy callers keep the permissive fallback.
+    private func validateRequestedModel(_ requestedModel: String) throws {
+        guard !modelAliases.isEmpty, !acceptedModelIDs.contains(requestedModel) else { return }
+        throw MLXOpenAIServiceError.modelNotFound(requestedModel)
     }
 
     private func responseReasoningParser(for request: OpenAIResponseRequest)
