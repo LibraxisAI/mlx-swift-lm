@@ -628,10 +628,11 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
 
         let out: MLXArray
         let ssmStack: MLXArray
-        if Qwen4ExpGDNStackedVerify.isEnabled() {
+        if Qwen4ExpGDNStackedVerify.isEnabled(),
             let stacked = gatedDeltaUpdateStacked(
                 q: qNormed, k: kNormed, v: v, a: a, b: b,
                 aLog: aLog, dtBias: dtBias, state: ssmState)
+        {
             Qwen4ExpGDNStackedVerify.recordStacked()
             out = stacked.y
             ssmStack = stacked.stateStack[0]

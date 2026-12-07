@@ -33,7 +33,7 @@ final class Qwen4ExpCompiledLinearAttentionCache: CompiledTraceInvalidating {
 
     private let decodeTrace = CompiledTrace<Qwen4ExpDecoderLayer>(
         state: { layer in
-            Self.traceStateModules(for: layer)
+            Qwen4ExpCompiledLinearAttentionCache.traceStateModules(for: layer)
         }
     ) { layer, arguments in
         Qwen4ExpRMSNorm.$isTracingCompiled.withValue(true) {
@@ -44,7 +44,7 @@ final class Qwen4ExpCompiledLinearAttentionCache: CompiledTraceInvalidating {
 
     private let captureTrace = CompiledTrace<Qwen4ExpDecoderLayer>(
         state: { layer in
-            Self.traceStateModules(for: layer)
+            Qwen4ExpCompiledLinearAttentionCache.traceStateModules(for: layer)
         }
     ) { layer, arguments in
         Qwen4ExpRMSNorm.$isTracingCompiled.withValue(true) {

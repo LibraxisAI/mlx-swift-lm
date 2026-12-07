@@ -189,7 +189,7 @@ final class Qwen4ExpMTPModule: Module {
             let residual = arguments[0]
             let shortlistIds = arguments[1]
             let mixed = module.hyperConnectionMixer.projectCanonical(residual).mixed
-            let logits = Self.computeShortlistLogits(
+            let logits = Qwen4ExpMTPModule.computeShortlistLogits(
                 hidden: mixed, ids: shortlistIds, target: module.targetHeadOwner!)
             let localBest = argMax(logits[0..., -1, 0...], axis: -1)
             let globalToken = shortlistIds[localBest].asType(.int32)
