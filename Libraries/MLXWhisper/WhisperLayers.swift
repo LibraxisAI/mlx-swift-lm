@@ -302,6 +302,76 @@ final class WhisperDecoderLayer: Module {
         h = fc2(h)
         return residual + h
     }
+
+    /// Run one uncached full-sequence pass over `tokens` against `encoderHidden`,
+    /// capturing pre-softmax cross-attention `[T, frames]` (`Float32`) for each
+    /// head in `selectedHeads`.
+    func forwardCapturingCrossQK(
+        _ x: MLXArray,
+        encoderHidden: MLXArray,
+        selfMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        selectedHeads: [Int],
+        contentFrames: Int,
+        computeHiddenOutput: Bool
+    ) -> (hidden: MLXArray, captured: [MLXArray]) {
+        var residual = x
+        var h = selfAttnLayerNorm(x)
+        let (selfOut, _, _) = selfAttn(
+            h,
+            keyValueInput: h,
+            cachedKeys: nil,
+            cachedValues: nil,
+            mask: selfMask
+        )
+        h = residual + selfOut
+
+        residual = h
+        let crossIn = encoderAttnLayerNorm(h)
+        let B = crossIn.shape[0]
+        let Tq = crossIn.shape[1]
+        let Tk = encoderHidden.shape[1]
+        let q = encoderAttn.qProj(crossIn)
+            .reshaped([B, Tq, encoderAttn.numHeads, encoderAttn.headDim])
+            .transposed(0, 2, 1, 3)
+        let k = encoderAttn.kProj(encoderHidden)
+            .reshaped([B, Tk, encoderAttn.numHeads, encoderAttn.headDim])
+            .transposed(0, 2, 1, 3)
+
+        var captured: [MLXArray] = []
+        if !selectedHeads.isEmpty {
+            let frames = min(Tk, contentFrames)
+            captured.reserveCapacity(selectedHeads.count)
+            for headIndex in selectedHeads {
+                let qHead = q[0, headIndex, 0..., 0...].asType(.float32)
+                let kHead = k[0, headIndex, 0 ..< frames, 0...].asType(.float32)
+                let scores = matmul(qHead, kHead.transposed(1, 0)) * encoderAttn.scaling
+                captured.append(scores)
+            }
+        }
+
+        guard computeHiddenOutput else {
+            return (residual, captured)
+        }
+
+        let v = encoderAttn.vProj(encoderHidden)
+            .reshaped([B, Tk, encoderAttn.numHeads, encoderAttn.headDim])
+            .transposed(0, 2, 1, 3)
+        let attn = MLXFast.scaledDotProductAttention(
+            queries: q,
+            keys: k,
+            values: v,
+            scale: encoderAttn.scaling,
+            mask: .none
+        )
+        let merged = attn.transposed(0, 2, 1, 3).reshaped([B, Tq, encoderAttn.embedDim])
+        h = residual + encoderAttn.outProj(merged)
+
+        residual = h
+        h = finalLayerNorm(h)
+        h = gelu(fc1(h))
+        h = fc2(h)
+        return (residual + h, captured)
+    }
 }
 
 final class WhisperDecoder: Module {
@@ -363,7 +433,8 @@ final class WhisperDecoder: Module {
 
     private func causalMask(Tnew: Int, Ttotal: Int, dtype: DType) -> MLXArray {
         let startPosition = Ttotal - Tnew
-        let rows = MLXArray((0 ..< Tnew).map { Int32($0 + startPosition) }).expandedDimensions(axis: 1)
+        let rows = MLXArray((0 ..< Tnew).map { Int32($0 + startPosition) }).expandedDimensions(
+            axis: 1)
         let cols = MLXArray((0 ..< Ttotal).map(Int32.init)).expandedDimensions(axis: 0)
         let allowed = cols .<= rows
         let zero = MLXArray.zeros([Tnew, Ttotal], dtype: dtype)
@@ -373,6 +444,71 @@ final class WhisperDecoder: Module {
 
     func projectToVocab(_ hidden: MLXArray) -> MLXArray {
         embedTokens.asLinear(hidden)
+    }
+
+    /// One uncached full-sequence pass returning stacked pre-softmax cross-attention
+    /// `[alignmentHeads.count, T, min(E, contentFrames)]` (`Float32`) in `alignmentHeads` order.
+    func alignmentQK(
+        tokens: MLXArray,
+        encoderHidden: MLXArray,
+        alignmentHeads: [(layer: Int, head: Int)],
+        contentFrames: Int
+    ) -> MLXArray? {
+        let seqLen = tokens.shape[1]
+        let encoderFrames = encoderHidden.shape[1]
+        guard !alignmentHeads.isEmpty, seqLen > 0, seqLen <= config.maxTargetPositions,
+            contentFrames > 0, encoderFrames > 0
+        else {
+            return nil
+        }
+        var maxLayer = -1
+        var slotsByLayer: [Int: [(slot: Int, head: Int)]] = [:]
+        for (slot, pair) in alignmentHeads.enumerated() {
+            guard pair.layer >= 0, pair.layer < layers.count,
+                pair.head >= 0, pair.head < config.decoderAttentionHeads
+            else {
+                return nil
+            }
+            if pair.layer > maxLayer { maxLayer = pair.layer }
+            slotsByLayer[pair.layer, default: []].append((slot, pair.head))
+        }
+        guard maxLayer >= 0 else { return nil }
+
+        let posIndices = MLXArray((0 ..< seqLen).map(Int32.init))
+        let positions = embedPositions(posIndices).expandedDimensions(axis: 0)
+        var h = embedTokens(tokens) + positions
+
+        let selfMask: MLXFast.ScaledDotProductAttentionMaskMode =
+            seqLen > 1
+            ? .array(causalMask(Tnew: seqLen, Ttotal: seqLen, dtype: h.dtype))
+            : .none
+
+        var capturedSlots = [MLXArray?](repeating: nil, count: alignmentHeads.count)
+        for layerIndex in 0 ... maxLayer {
+            let selected = slotsByLayer[layerIndex] ?? []
+            let headIndices = selected.map(\.head)
+            let needNextHidden = layerIndex < maxLayer
+            let (nextHidden, captured) = layers[layerIndex].forwardCapturingCrossQK(
+                h,
+                encoderHidden: encoderHidden,
+                selfMask: selfMask,
+                selectedHeads: headIndices,
+                contentFrames: contentFrames,
+                computeHiddenOutput: needNextHidden
+            )
+            h = nextHidden
+            for ((slot, _), matrix) in zip(selected, captured) {
+                capturedSlots[slot] = matrix
+            }
+        }
+
+        var ordered: [MLXArray] = []
+        ordered.reserveCapacity(alignmentHeads.count)
+        for slot in capturedSlots {
+            guard let matrix = slot else { return nil }
+            ordered.append(matrix)
+        }
+        return MLX.stacked(ordered, axis: 0)
     }
 }
 
