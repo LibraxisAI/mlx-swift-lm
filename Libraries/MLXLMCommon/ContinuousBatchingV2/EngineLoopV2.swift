@@ -3097,6 +3097,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             } else {
                 scheduler.resume(id)
                 scheduler.record(for: id)?.recordResumed(now: now)
+                stepTelemetryWindow.noteProgress(DispatchTime.now().uptimeNanoseconds)
                 // Clear the backpressure lease and grant a fresh progress
                 // window — the paused interval was not the engine's fault.
                 if var lease = leasesByID[id] {
@@ -3104,6 +3105,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                     leasesByID[id] = lease
                 }
             }
+            publishStepTelemetry()
         }
     }
 
@@ -7213,12 +7215,20 @@ public final class EngineLoopV2: @unchecked Sendable {
                 pagedStorage: (backend as? PagedKVBackend)?.pool.segmentStorageSnapshot,
                 hasUnmeasuredAssistantResidency: mtp?.hasUnmeasuredAssistantResidency(
                     detachedStates: detachedAssistantStates) ?? false))
-        gauges.updateStepTelemetry(
-            stepTelemetryWindow.snapshot(
-                stepsExecuted: stepCount, chainedDecodeSteps: chainedStepCount))
+        publishStepTelemetry()
     }
 
     // MARK: Step telemetry (host clock reads only)
+
+    /// Engine queue only.
+    private func publishStepTelemetry() {
+        var progressing = 0
+        for rec in scheduler.running where !rec.isPaused { progressing += 1 }
+        gauges.updateStepTelemetry(
+            stepTelemetryWindow.snapshot(
+                stepsExecuted: stepCount, chainedDecodeSteps: chainedStepCount,
+                progressingRequests: progressing))
+    }
 
     /// Copies the launch's submit instant onto the step now in flight.
     private func stampSubmitted(_ step: CBv2InFlightStep) {
