@@ -829,6 +829,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             if let extra = root["mlx_lm_extra_tensors"] as? [String: Any], extra["mtp_file"] != nil {
                 return true
             }
+            if let text = root["text_config"] as? [String: Any],
+                let layers = (text["mtp_num_hidden_layers"] as? NSNumber)?.intValue, layers > 0
+            {
+                return true
+            }
             if FileManager.default.fileExists(
                 atPath: modelDirectory.appendingPathComponent("mtp.safetensors").path
             ) {

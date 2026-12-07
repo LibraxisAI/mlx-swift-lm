@@ -129,11 +129,28 @@ final class Qwen4ExpMTPModule: Module {
         super.init()
     }
 
-    /// Optional static FR-Spec pruned head (`mtp_frspec_ids.safetensors`).
-    /// Not a `@ModuleInfo` child so checkpoint weight updates never expect it.
-    private var frspecHead: Linear?
-    private var frspecIds: MLXArray?
-    private weak var targetHeadOwner: Qwen4ExpTextModel?
+    /// Non-`Module` holder so `MLXNN.Module`'s `Mirror`-based parameter traversal
+    /// (`update(verify: [.all])`, `quantize`, `parameters`) never walks runtime-only
+    /// references (`frspecHead`, `frspecIds`, `targetHeadOwner`).
+    private final class DraftHeadBox {
+        var frspecHead: Linear?
+        var frspecIds: MLXArray?
+        weak var targetHeadOwner: Qwen4ExpTextModel?
+    }
+
+    private let draftHeadBox = DraftHeadBox()
+    private var frspecHead: Linear? {
+        get { draftHeadBox.frspecHead }
+        set { draftHeadBox.frspecHead = newValue }
+    }
+    private var frspecIds: MLXArray? {
+        get { draftHeadBox.frspecIds }
+        set { draftHeadBox.frspecIds = newValue }
+    }
+    private var targetHeadOwner: Qwen4ExpTextModel? {
+        get { draftHeadBox.targetHeadOwner }
+        set { draftHeadBox.targetHeadOwner = newValue }
+    }
 
     var hasFRSpecHead: Bool { frspecHead != nil && frspecIds != nil }
     var frspecVocabSize: Int? { frspecIds?.dim(0) }
