@@ -22,6 +22,16 @@ import MLXNN
 package enum Qwen4ExpFusions: Sendable {
     package static let envFlag = "DARKBLOOM_QWEN4_FUSE_ELEMENTWISE"
 
+    /// True while building inside an outer `CompiledTrace`, preventing nested `compile(...)`
+    /// closures from fracturing or throwing during outer graph tracing.
+    @TaskLocal package static var insideCompiledTrace = false
+
+    package static func withCompiledTraceScope<Result>(_ body: () throws -> Result) rethrows
+        -> Result
+    {
+        try $insideCompiledTrace.withValue(true, operation: body)
+    }
+
     package static var isEnabled: Bool {
         MLXHardwareInfo.isCompiledDecodeSupported && Qwen4ExpEnvironment.flags.fuseElementwise
     }
@@ -31,6 +41,11 @@ package enum Qwen4ExpFusions: Sendable {
     package static func gdnGates(a: MLXArray, b: MLXArray, aLog: MLXArray, dtBias: MLXArray)
         -> (g: MLXArray, beta: MLXArray)
     {
+        if insideCompiledTrace {
+            let beta = sigmoid(b).asType(.float32)
+            let g = exp(-exp(aLog.asType(.float32)) * softplus(a + dtBias))
+            return (g, beta)
+        }
         let out = gdnGatesCompiled([a, b, aLog, dtBias])
         return (out[0], out[1])
     }

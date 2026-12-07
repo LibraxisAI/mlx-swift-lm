@@ -503,6 +503,9 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
             logits: windowLogits, params: params, requestIDs: requestIDs,
             stepBases: stepBases, typical: nil, penalties: penalties,
             hardMasks: spec.masks)
+        // Force fresh LogitsPipelineV2 / SamplerV2 reconfiguration on the next ordinary step
+        // so verified penalty counts and RNG step indices never go stale.
+        configuredIDs = []
         return (sampled.tokens, spec.failures, spec.simulatedColumns)
     }
 

@@ -57,12 +57,31 @@ public struct Qwen4ExpFoundrySidecar: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case schema
+        case prefused
         case moeGateUp = "moe_gate_up"
         case gdnInProj = "gdn_in_proj"
         case qsaQKVIndexer = "qsa_qkv_indexer"
         case mtpFC = "mtp_fc"
         case pleDedupSidecar = "ple_dedup_sidecar"
         case frspecVocabFile = "frspec_vocab_file"
+    }
+
+    private struct PrefusedFlags: Decodable {
+        var moeGateUp: Bool?
+        var gdnInProj: Bool?
+        var qsaQKVIndexer: Bool?
+        var mtpFC: Bool?
+        var pleDedupSidecar: Bool?
+        var frspecVocabFile: String?
+
+        enum CodingKeys: String, CodingKey {
+            case moeGateUp = "moe_gate_up"
+            case gdnInProj = "gdn_in_proj"
+            case qsaQKVIndexer = "qsa_qkv_indexer"
+            case mtpFC = "mtp_fc"
+            case pleDedupSidecar = "ple_dedup_sidecar"
+            case frspecVocabFile = "frspec_vocab_file"
+        }
     }
 
     public init(
@@ -86,13 +105,50 @@ public struct Qwen4ExpFoundrySidecar: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         schema = try container.decodeIfPresent(String.self, forKey: .schema) ?? Self.supportedSchema
-        moeGateUp = try container.decodeIfPresent(Bool.self, forKey: .moeGateUp) ?? false
-        gdnInProj = try container.decodeIfPresent(Bool.self, forKey: .gdnInProj) ?? false
-        qsaQKVIndexer = try container.decodeIfPresent(Bool.self, forKey: .qsaQKVIndexer) ?? false
-        mtpFC = try container.decodeIfPresent(Bool.self, forKey: .mtpFC) ?? false
+        let nested = try container.decodeIfPresent(PrefusedFlags.self, forKey: .prefused)
+        moeGateUp =
+            try nested?.moeGateUp
+            ?? container.decodeIfPresent(Bool.self, forKey: .moeGateUp)
+            ?? false
+        gdnInProj =
+            try nested?.gdnInProj
+            ?? container.decodeIfPresent(Bool.self, forKey: .gdnInProj)
+            ?? false
+        qsaQKVIndexer =
+            try nested?.qsaQKVIndexer
+            ?? container.decodeIfPresent(Bool.self, forKey: .qsaQKVIndexer)
+            ?? false
+        mtpFC =
+            try nested?.mtpFC
+            ?? container.decodeIfPresent(Bool.self, forKey: .mtpFC)
+            ?? false
         pleDedupSidecar =
-            try container.decodeIfPresent(Bool.self, forKey: .pleDedupSidecar) ?? false
-        frspecVocabFile = try container.decodeIfPresent(String.self, forKey: .frspecVocabFile)
+            try nested?.pleDedupSidecar
+            ?? container.decodeIfPresent(Bool.self, forKey: .pleDedupSidecar)
+            ?? false
+        frspecVocabFile =
+            try nested?.frspecVocabFile
+            ?? container.decodeIfPresent(String.self, forKey: .frspecVocabFile)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schema, forKey: .schema)
+        try container.encode(moeGateUp, forKey: .moeGateUp)
+        try container.encode(gdnInProj, forKey: .gdnInProj)
+        try container.encode(qsaQKVIndexer, forKey: .qsaQKVIndexer)
+        try container.encode(mtpFC, forKey: .mtpFC)
+        try container.encode(pleDedupSidecar, forKey: .pleDedupSidecar)
+        try container.encodeIfPresent(frspecVocabFile, forKey: .frspecVocabFile)
+    }
+
+    private func matchesFlags(_ other: Qwen4ExpFoundrySidecar) -> Bool {
+        moeGateUp == other.moeGateUp
+            && gdnInProj == other.gdnInProj
+            && qsaQKVIndexer == other.qsaQKVIndexer
+            && mtpFC == other.mtpFC
+            && pleDedupSidecar == other.pleDedupSidecar
+            && frspecVocabFile == other.frspecVocabFile
     }
 
     public func validate() throws {
@@ -121,10 +177,12 @@ public struct Qwen4ExpFoundrySidecar: Codable, Equatable, Sendable {
         }
     }
 
-    /// Load optional `lbrx_foundry.json` next to `config.json`, falling back
-    /// to `config.json["lbrx_prefused"]`. Returns `nil` when neither is present.
+    /// Load optional `lbrx_foundry.json` next to `config.json` and/or
+    /// `config.json["lbrx_prefused"]`. Throws fail-closed if both exist and disagree.
+    /// Returns `nil` when neither is present.
     public static func load(from directory: URL) throws -> Qwen4ExpFoundrySidecar? {
         let sidecarURL = directory.appendingPathComponent(manifestFilename)
+        let fileManifest: Qwen4ExpFoundrySidecar?
         if FileManager.default.fileExists(atPath: sidecarURL.path) {
             let data: Data
             do {
@@ -139,24 +197,38 @@ public struct Qwen4ExpFoundrySidecar: Codable, Equatable, Sendable {
                 throw Qwen4ExpFoundrySidecarError.invalidManifest(String(describing: error))
             }
             try manifest.validate()
-            return manifest
+            fileManifest = manifest
+        } else {
+            fileManifest = nil
         }
 
         let configURL = directory.appendingPathComponent("config.json")
-        guard FileManager.default.fileExists(atPath: configURL.path),
+        let embeddedManifest: Qwen4ExpFoundrySidecar?
+        if FileManager.default.fileExists(atPath: configURL.path),
             let configData = try? Data(contentsOf: configURL),
             let root = try? JSONSerialization.jsonObject(with: configData) as? [String: Any],
             let rawPrefused = root["lbrx_prefused"], !(rawPrefused is NSNull)
-        else { return nil }
-
-        guard let prefusedObj = rawPrefused as? [String: Any] else {
-            throw Qwen4ExpFoundrySidecarError.invalidManifest(
-                "config.json[\"lbrx_prefused\"] must be a JSON object")
+        {
+            guard let prefusedObj = rawPrefused as? [String: Any] else {
+                throw Qwen4ExpFoundrySidecarError.invalidManifest(
+                    "config.json[\"lbrx_prefused\"] must be a JSON object")
+            }
+            let manifestData = try JSONSerialization.data(withJSONObject: prefusedObj)
+            let manifest = try JSONDecoder().decode(Qwen4ExpFoundrySidecar.self, from: manifestData)
+            try manifest.validate()
+            embeddedManifest = manifest
+        } else {
+            embeddedManifest = nil
         }
-        let manifestData = try JSONSerialization.data(withJSONObject: prefusedObj)
-        let manifest = try JSONDecoder().decode(Qwen4ExpFoundrySidecar.self, from: manifestData)
-        try manifest.validate()
-        return manifest
+
+        if let fileManifest, let embeddedManifest {
+            guard fileManifest.matchesFlags(embeddedManifest) else {
+                throw Qwen4ExpFoundrySidecarError.invalidManifest(
+                    "lbrx_foundry.json prefused flags disagree with config.json[\"lbrx_prefused\"]")
+            }
+            return fileManifest
+        }
+        return fileManifest ?? embeddedManifest
     }
 
     /// Load optional `mtp_frspec_ids.safetensors` (`"ids"` or `"frspec_token_ids"`

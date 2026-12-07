@@ -187,7 +187,9 @@ final class Qwen4ExpCompiledLinearAttentionCache: CompiledTraceInvalidating {
         let ssmState = ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
 
         if captureRecurrentWindow {
-            let outputs = captureTrace(layer, [input, convState, ssmState])
+            let outputs = Qwen4ExpFusions.withCompiledTraceScope {
+                captureTrace(layer, [input, convState, ssmState])
+            }
             let nextHidden = outputs[0]
             let convStack = outputs[1]
             let ssmStack = outputs[2]
@@ -203,7 +205,9 @@ final class Qwen4ExpCompiledLinearAttentionCache: CompiledTraceInvalidating {
             return nextHidden
         }
 
-        let outputs = decodeTrace(layer, [input, convState, ssmState])
+        let outputs = Qwen4ExpFusions.withCompiledTraceScope {
+            decodeTrace(layer, [input, convState, ssmState])
+        }
         let nextHidden = outputs[0]
         let newConvState = outputs[1]
         let newSsmState = outputs[2]

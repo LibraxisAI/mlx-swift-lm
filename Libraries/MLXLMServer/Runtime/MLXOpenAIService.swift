@@ -182,7 +182,7 @@ public struct MLXOpenAIService: Sendable {
     ) async throws -> OpenAIChatCompletionResponse {
         await metrics.recordChatRequest()
         do {
-            try validateRequestedModel(request.model)
+            try await validateRequestedModel(request.model)
             let output = try await collectChatOutput(request: request)
             let response = try chatCompletionResponse(request: request, output: output)
             await metrics.recordUsage(response.usage)
@@ -205,7 +205,7 @@ public struct MLXOpenAIService: Sendable {
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordChatRequest()
         do {
-            try validateRequestedModel(request.model)
+            try await validateRequestedModel(request.model)
         } catch {
             await metrics.recordError()
             throw error
@@ -455,7 +455,7 @@ public struct MLXOpenAIService: Sendable {
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordResponseRequest()
         do {
-            try validateRequestedModel(request.model)
+            try await validateRequestedModel(request.model)
         } catch {
             await metrics.recordError()
             throw error
@@ -567,7 +567,7 @@ public struct MLXOpenAIService: Sendable {
     public func createResponse(request: OpenAIResponseRequest) async throws -> OpenAIResponse {
         await metrics.recordResponseRequest()
         do {
-            try validateRequestedModel(request.model)
+            try await validateRequestedModel(request.model)
             var chatRequest = request.chatCompletionRequest
             chatRequest.reasoningParser = responseReasoningParser(for: request)
             let output = try await collectChatOutput(request: chatRequest)
@@ -828,15 +828,20 @@ public struct MLXOpenAIService: Sendable {
 
     /// Alias mode echoes the caller's accepted name; legacy mode keeps the served name.
     private func responseModelName(for requestedModel: String) -> String {
-        if !modelAliases.isEmpty, acceptedModelIDs.contains(requestedModel) {
+        if !modelAliases.isEmpty {
             return requestedModel
         }
         return servedModelName ?? requestedModel
     }
 
     /// Strict only when aliases are configured; legacy callers keep the permissive fallback.
-    private func validateRequestedModel(_ requestedModel: String) throws {
+    private func validateRequestedModel(_ requestedModel: String) async throws {
         guard !modelAliases.isEmpty, !acceptedModelIDs.contains(requestedModel) else { return }
+        if let models = try? await engine.availableModels(),
+            models.contains(where: { $0.id == requestedModel })
+        {
+            return
+        }
         throw MLXOpenAIServiceError.modelNotFound(requestedModel)
     }
 

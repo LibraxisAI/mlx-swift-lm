@@ -1167,20 +1167,17 @@ enum MLXCBv2ServerEngineError: LocalizedError, Equatable {
 // MARK: - mlx.telemetry.v1
 
 extension MLXCBv2ServerEngine: MLXServerTelemetryProviding {
-    /// Reads the process-wide Qwen4 witnesses. GDN has no public witness yet, so
-    /// `compiledGDNHits` stays 0 until Band 1 publishes one.
+    /// Reads the process-wide Qwen4Exp witnesses via Band 1's unified `Qwen4ExpWitness`.
     public static let defaultQwen4Witness: @Sendable () -> Qwen4WitnessWire = {
-        let feedforward = Qwen4ExpCompiledFeedforwardInvocation.snapshot()
-        let ple = Qwen4ExpPLEDeferredInvocation.snapshot()
+        let witness = Qwen4ExpWitness.snapshot()
         return Qwen4WitnessWire(
-            compiledFFHits: feedforward.compiled,
-            compiledFFBypasses: feedforward.bypassProfile + feedforward.bypassObservation
-                + feedforward.bypassShape + feedforward.bypassState + feedforward.bypassFlag,
-            compiledGDNHits: 0,
-            compiledHCHits: Qwen4ExpHyperConnectionCompile.snapshot().compiled,
-            pleDeferredHits: ple.deferred,
-            pleEagerFallbacks: ple.eager,
-            layerAsyncSubmits: Qwen4ExpLayerSubmissionInvocation.snapshot())
+            compiledFFHits: witness.compiledFFHits,
+            compiledFFBypasses: witness.compiledFFBypasses,
+            compiledGDNHits: witness.compiledGDNHits,
+            compiledHCHits: witness.compiledHCHits,
+            pleDeferredHits: witness.pleDeferredHits,
+            pleEagerFallbacks: witness.pleEagerFallbacks,
+            layerAsyncSubmits: witness.layerAsyncSubmits)
     }
 
     public func telemetryHealthProbe() -> MLXServerEngineHealthProbe {

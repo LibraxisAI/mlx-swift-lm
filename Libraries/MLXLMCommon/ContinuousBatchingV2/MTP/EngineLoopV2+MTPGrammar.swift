@@ -43,7 +43,9 @@ extension EngineLoopV2 {
         let limit = independentWidths ? depth + 1 : commonLimit
         var startColumn = 0
 
-        if limit > 1, !rows.isEmpty, let defaultSampler = sampler as? CBv2DefaultSampler {
+        if limit > 1, !rows.isEmpty, mtpGrammarColumnSubmittedForTesting == nil,
+            let defaultSampler = sampler as? CBv2DefaultSampler
+        {
             let rowLogits = concatenated(
                 rows.map { row in
                     let batch = row.batchIndex
