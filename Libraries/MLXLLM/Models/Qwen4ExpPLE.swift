@@ -800,6 +800,8 @@ enum Qwen4ExpPLEGather: Sendable {
 /// previous step's GPU work).
 public enum Qwen4ExpPLEDeferred: Sendable {
     public static let envFlag = "DARKBLOOM_QWEN4_PLE_DEFERRED"
+    public static let verifyEnvFlag = "DARKBLOOM_QWEN4_PLE_VERIFY_DEFERRED"
+    public static let maxDeferredVerifyWidth = 6
 
     public static func isEnabled(
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
@@ -810,6 +812,18 @@ public enum Qwen4ExpPLEDeferred: Sendable {
             return false
         }
         return true
+    }
+
+    public static func isVerifyEnabled(
+        environment: [String: String]? = nil
+    ) -> Bool {
+        Qwen4ExpEnvironment.flags(for: environment).pleVerifyDeferred
+    }
+
+    static func admitsWidth(_ width: Int, environment: [String: String]? = nil) -> Bool {
+        if width == 1 { return true }
+        return (2 ... maxDeferredVerifyWidth).contains(width)
+            && isVerifyEnabled(environment: environment)
     }
 }
 
@@ -1789,15 +1803,17 @@ final class Qwen4ExpPLELayer: Module {
             previousRows.count == 1 ? previousRows[0] : concatenated(previousRows, axis: 0)
         let history = concatenated([previous, tokens], axis: 1)
         let embeddings: MLXArray
-        if width == 1, Qwen4ExpPLEDeferred.isEnabled(),
+        if Qwen4ExpPLEDeferred.isEnabled(),
+            Qwen4ExpPLEDeferred.admitsWidth(width),
             let scope = CBv2DeferredHostFill.current,
-            let deferred = pleEmbedding.deferredGather(tokenRows: batch)
+            let deferred = pleEmbedding.deferredGather(tokenRows: batch * width)
         {
             // Graph before the lookup: the step's PLE rows come from a
             // host-writable slot the dequant already references, so this
-            // forward never reads the (still lazy) input token. The fill
+            // forward never reads the (still lazy) input tokens. The fill
             // below runs after the whole step graph is built.
-            embeddings = deferred.values.reshaped(batch, 1, tables.embedDim).asType(hidden.dtype)
+            embeddings = deferred.values
+                .reshaped(batch, width, tables.embedDim).asType(hidden.dtype)
             let tables = self.tables
             let ssmInputs = recurrentState.map {
                 $0.inputState(modelLayerIndex: pleIndex)?.ssm
@@ -1805,14 +1821,15 @@ final class Qwen4ExpPLELayer: Module {
             scope.register {
                 let newest = inputIds.reshaped(-1).asArray(Int32.self)
                 var flat: [Int] = []
-                flat.reserveCapacity(batch * tables.ngramHeads)
+                flat.reserveCapacity(batch * width * tables.ngramHeads)
                 for row in 0 ..< batch {
                     let context = Self.hostContext(ssmInputs[row], tables: tables)
-                    flat.append(
-                        contentsOf:
-                            Qwen4ExpNGramIDs.ids(
-                                history: context + [Int(newest[row])], inputWidth: 1, tables: tables
-                            )[0])
+                    let window = (0 ..< width).map { Int(newest[row * width + $0]) }
+                    for ids in Qwen4ExpNGramIDs.ids(
+                        history: context + window, inputWidth: width, tables: tables)
+                    {
+                        flat.append(contentsOf: ids)
+                    }
                 }
                 deferred.fill(flat)
             }
@@ -1879,6 +1896,7 @@ final class Qwen4ExpPLELayer: Module {
         let history = concatenated([previous, tokens], axis: 1)
         let embeddings: MLXArray
         if Qwen4ExpPLEDeferred.isEnabled(),
+            Qwen4ExpPLEDeferred.admitsWidth(width),
             let scope = CBv2DeferredHostFill.current,
             let deferred = pleEmbedding.deferredGather(tokenRows: batch * width)
         {

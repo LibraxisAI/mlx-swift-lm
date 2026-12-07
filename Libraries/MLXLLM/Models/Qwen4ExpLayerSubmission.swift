@@ -46,26 +46,25 @@ enum Qwen4ExpLayerSubmission {
         let sequenceWidth: Int
         let caches: [PagedLayerCache]
         /// Submit after every `stride`-th layer (`DARKBLOOM_QWEN4_LAYER_ASYNC_STRIDE`).
-        var stride = 1
+        var stride = 4
 
         /// Enqueue only the current valid layer. The engine continues to own
         /// final evaluation roots, recurrent commit, page fences and retirement.
+        /// Inside an open `CBv2DeferredHostFill` scope, early submission is
+        /// suppressed so PLE layers never drain placeholders mid-graph.
         /// With a `layerIndex`, layers off the stride are skipped untouched:
         /// nothing is resolved, submitted or recorded for them. Without one,
         /// every call submits.
         @discardableResult
         func submit(_ hidden: MLXArray, layerIndex: Int? = nil) -> Bool {
+            if CBv2DeferredHostFill.hasOpenScope {
+                Qwen4ExpLayerSubmissionInvocation.recordSuppressedByDeferredScope()
+                return false
+            }
             if let layerIndex, (layerIndex + 1) % max(1, stride) != 0 { return false }
             guard hidden.ndim == 3, hidden.dim(0) == batchSize, hidden.dim(1) == sequenceWidth,
                 caches.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
             else { return false }
-            // Chained decode can reference unfilled host-backed PLE inputs.
-            // Drain registered fills, but leave the engine's scope OPEN so
-            // later layers can register more. Never submit a stale placeholder.
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            guard caches.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault }) else {
-                return false
-            }
             asyncEval(hidden)
             Qwen4ExpLayerSubmissionInvocation.record(batchSize: batchSize, width: sequenceWidth)
             return true
@@ -77,11 +76,16 @@ enum Qwen4ExpLayerSubmission {
 public enum Qwen4ExpLayerSubmissionInvocation: Sendable {
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4LayerSubmission")
     private static let calls = Qwen4ExpRelaxedCounter()
+    private static let suppressedCounter = Qwen4ExpRelaxedCounter()
     private static let counts = (1 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).map { _ in
         Qwen4ExpRelaxedCounter()
     }
     private static let overflowLock = NSLock()
     nonisolated(unsafe) private static var overflow: [Int: Int] = [:]
+
+    static func recordSuppressedByDeferredScope() {
+        suppressedCounter.increment()
+    }
 
     static func record(batchSize: Int = 1, width: Int) {
         let total = calls.increment()
@@ -103,6 +107,8 @@ public enum Qwen4ExpLayerSubmissionInvocation: Sendable {
 
     public static func snapshot() -> Int { calls.load() }
 
+    public static func suppressedByDeferredScope() -> Int { suppressedCounter.load() }
+
     public static func snapshot(batchSize: Int) -> Int {
         if (1 ... counts.count).contains(batchSize) {
             return counts[batchSize - 1].load()
@@ -121,6 +127,7 @@ public enum Qwen4ExpLayerSubmissionInvocation: Sendable {
 
     public static func resetForTesting() {
         calls.reset()
+        suppressedCounter.reset()
         for counter in counts { counter.reset() }
         overflowLock.withLock { overflow.removeAll() }
     }

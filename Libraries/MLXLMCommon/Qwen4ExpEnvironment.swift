@@ -27,6 +27,8 @@ public struct Qwen4ExpFlags: Sendable, Equatable {
     public let layerAsync: Bool
     public let layerAsyncStride: Int
     public let layerAsyncDiagnostics: Bool
+    public let pleVerifyDeferred: Bool
+    public let mtpEarlySubmit: Bool
 
     public let fineProfile: Qwen4ExpFineProfileMode?
     public let coarseProfile: Bool
@@ -83,8 +85,11 @@ public struct Qwen4ExpFlags: Sendable, Equatable {
         hcCompile = enabled("HC_COMPILE", trim: .whitespaces)
         hcHybrid = enabled("HC_HYBRID", trim: .whitespaces)
         layerAsync = (raw("LAYER_ASYNC") ?? "1") == "1"
-        layerAsyncStride = max(1, integer("LAYER_ASYNC_STRIDE") ?? 1)
+        // Default unchained stride coarsened past PLE layer 1 (matches fullAttentionInterval=4).
+        layerAsyncStride = max(1, integer("LAYER_ASYNC_STRIDE") ?? 4)
         layerAsyncDiagnostics = raw("LAYER_ASYNC_DIAGNOSTICS") == "1"
+        pleVerifyDeferred = enabled("PLE_VERIFY_DEFERRED")
+        mtpEarlySubmit = enabled("MTP_EARLY_SUBMIT")
     }
 }
 

@@ -921,6 +921,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }
     public var maximumSpeculativeBatch: Int? { 1 }
     public var supportsTargetPrefixAcceptance: Bool { true }
+    public var submitsEveryDraftStepEarly: Bool {
+        !Self.forceDoubleForward && Qwen4ExpEnvironment.flags.mtpEarlySubmit
+    }
 
     static let forceSerialVerification: Bool = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN_MTP_SERIAL"]

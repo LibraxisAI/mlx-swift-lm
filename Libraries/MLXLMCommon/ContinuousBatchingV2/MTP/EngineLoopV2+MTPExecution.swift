@@ -838,6 +838,7 @@ extension EngineLoopV2 {
                 [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
             retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
             try requireNativeWork()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
             asyncEval(evalTargets)
             try nativeWorkSubmitted()
             mtp.recordEarlyDraftSubmission()
@@ -883,6 +884,7 @@ extension EngineLoopV2 {
                         owners: rowMetadata.compactMap { $0.assistantState.map { $0 as AnyObject } }
                     )
                     try requireNativeWork()
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
                     asyncEval(stepEvalTargets)
                     try nativeWorkSubmitted()
                     mtp.recordEarlyDraftSubmission()
@@ -907,6 +909,7 @@ extension EngineLoopV2 {
                 if draftIndex == 0 && mtp.drafter.supportsEarlyDraftSubmission {
                     retainNativeWork([next, nextHidden])
                     try requireNativeWork()
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
                     asyncEval(next)
                     try nativeWorkSubmitted()
                     mtp.recordEarlyDraftSubmission()

@@ -273,39 +273,52 @@ extension EngineLoopV2 {
                 precondition(column.dim(1) == 1, "CBv2 MTP: serial target column must have L=1")
                 let output: (logits: MLXArray, lastHidden: MLXArray)
                 var recurrentArrays: [MLXArray] = []
-                if let recurrentModel {
-                    let evaluations = rows.map { row -> CBv2RecurrentStateEvaluation in
-                        guard let state = recurrentStates[row.rec.id] else {
-                            preconditionFailure(
-                                "CBv2 recurrent MTP state missing for \(row.rec.id)")
-                        }
-                        do { return try state.bind() } catch {
-                            preconditionFailure(
-                                "CBv2 recurrent MTP bind failed for \(row.rec.id): \(error)")
-                        }
+                do {
+                    // Build the serial verify column graph before draining any
+                    // deferred host-backed PLE fills.
+                    let deferredFills = CBv2DeferredHostFill.hasOpenScope
+                        ? nil : CBv2DeferredHostFill.open()
+                    defer {
+                        deferredFills?.close()
+                        deferredFills?.run()
                     }
-                    let positionIds = CBv2PositionState.decodePositionIds(
-                        states: rows.map(\.rec.request.positionState),
-                        cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) })
-                    output = try withQwen4PositionScope(
-                        ids: rows.map(\.rec.id), positionIds: positionIds
-                    ) {
-                        try checkedModelForward(phase: .mtpVerification) {
-                            recurrentModel.forwardWithHidden(
-                                tokens: column, caches: caches, recurrentState: evaluations,
-                                positionIds: positionIds)
+                    if let recurrentModel {
+                        let evaluations = rows.map { row -> CBv2RecurrentStateEvaluation in
+                            guard let state = recurrentStates[row.rec.id] else {
+                                preconditionFailure(
+                                    "CBv2 recurrent MTP state missing for \(row.rec.id)")
+                            }
+                            do { return try state.bind() } catch {
+                                preconditionFailure(
+                                    "CBv2 recurrent MTP bind failed for \(row.rec.id): \(error)")
+                            }
                         }
-                    }
-                    for (row, evaluation) in zip(rows, evaluations) {
-                        do { recurrentArrays.append(contentsOf: try evaluation.evaluate()) } catch {
-                            preconditionFailure(
-                                "CBv2 recurrent MTP evaluation failed for \(row.rec.id): \(error)")
+                        let positionIds = CBv2PositionState.decodePositionIds(
+                            states: rows.map(\.rec.request.positionState),
+                            cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) })
+                        output = try withQwen4PositionScope(
+                            ids: rows.map(\.rec.id), positionIds: positionIds
+                        ) {
+                            try checkedModelForward(phase: .mtpVerification) {
+                                recurrentModel.forwardWithHidden(
+                                    tokens: column, caches: caches, recurrentState: evaluations,
+                                    positionIds: positionIds)
+                            }
                         }
-                        recurrent[row.rec.id, default: []].append(evaluation)
-                    }
-                } else {
-                    output = try checkedModelForward(phase: .mtpVerification) {
-                        mtp.model.forwardWithHidden(tokens: column, caches: caches)
+                        for (row, evaluation) in zip(rows, evaluations) {
+                            do {
+                                recurrentArrays.append(contentsOf: try evaluation.evaluate())
+                            } catch {
+                                preconditionFailure(
+                                    "CBv2 recurrent MTP evaluation failed for \(row.rec.id): \(error)"
+                                )
+                            }
+                            recurrent[row.rec.id, default: []].append(evaluation)
+                        }
+                    } else {
+                        output = try checkedModelForward(phase: .mtpVerification) {
+                            mtp.model.forwardWithHidden(tokens: column, caches: caches)
+                        }
                     }
                 }
                 if hasConstraints { constraintColumns.append(output.logits) }
@@ -370,6 +383,15 @@ extension EngineLoopV2 {
                 }
             }
             let tokens = concatenated(columns, axis: 1)
+            // Keep the deferred host-fill window open across the entire
+            // rectangular verify graph build so PLE layers never sync on lazy
+            // draft tokens mid-build; fills run unwind-safely before submission.
+            let deferredFills = CBv2DeferredHostFill.hasOpenScope
+                ? nil : CBv2DeferredHostFill.open()
+            defer {
+                deferredFills?.close()
+                deferredFills?.run()
+            }
             // A native paged rectangular step plans the whole window as one
             // attention owner; its reads must finish construction before sealing.
             let nativePagedWork = CBv2NativePagedMTPWork.current
