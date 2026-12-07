@@ -93,8 +93,15 @@ package enum Qwen4ExpFusions: Sendable {
         let branch = args[0]
         let hyper = args[1]
         let injection = args[2]
-        let weighted = branch.expandedDimensions(axis: -2) * injection.expandedDimensions(axis: -1)
-        return [Qwen4ExpActivation.keep(hyper + weighted.reshaped(hyper.shape))]
+        // View-fused residual write (`_hyper_residual_write`): adding on the
+        // [..., hc, hidden] view of `hyper` avoids an intervening reshape so
+        // multiply and add fuse into one kernel.
+        let streamShape = Array(hyper.shape.dropLast()) + [injection.dim(-1), branch.dim(-1)]
+        let grouped = hyper.reshaped(streamShape)
+        let out = (
+            grouped + branch.expandedDimensions(axis: -2) * injection.expandedDimensions(axis: -1)
+        ).reshaped(hyper.shape)
+        return [Qwen4ExpActivation.keep(out)]
     }
 
     // MARK: MoE shared-expert combine: combined + sigmoid(gate) * sharedY

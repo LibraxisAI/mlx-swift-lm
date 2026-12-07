@@ -30,6 +30,8 @@ public struct Qwen4ExpFlags: Sendable, Equatable {
     public let pleVerifyDeferred: Bool
     public let mtpEarlySubmit: Bool
     public let qsaStaticUnion: Bool
+    public let fastRMSNorm: Bool
+    public let compiledGDN: Bool
 
     public let fineProfile: Qwen4ExpFineProfileMode?
     public let coarseProfile: Bool
@@ -92,6 +94,8 @@ public struct Qwen4ExpFlags: Sendable, Equatable {
         pleVerifyDeferred = enabled("PLE_VERIFY_DEFERRED")
         mtpEarlySubmit = enabled("MTP_EARLY_SUBMIT")
         qsaStaticUnion = enabled("QSA_STATIC_UNION")
+        fastRMSNorm = enabled("FAST_RMSNORM")
+        compiledGDN = enabled("COMPILED_GDN")
     }
 }
 

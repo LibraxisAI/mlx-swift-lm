@@ -391,6 +391,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
 
     var hasFusedInputProjection: Bool { fusedInProj != nil }
 
+    /// Read-only view of the materialized fused input projection for compiled
+    /// trace state registration.
+    var fusedInputProjectionModule: Linear? { fusedInProj }
+
     private func inputProjectionSourceSignature(
         _ projections: (
             qkv: QuantizedLinear, z: QuantizedLinear,
@@ -538,6 +542,130 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         }
         fusedInputSourceSignature = inputProjectionSourceSignature(current)
         return true
+    }
+
+    /// Non-mutating input projection for compiled traces. Uses `fusedInProj`
+    /// when already materialized post-load, otherwise runs the split banks.
+    func projectInputsNonMutating(_ inputs: MLXArray, B: Int, S: Int) -> (
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
+    ) {
+        if let fusedInProj {
+            let outFused = qwen4Linear(fusedInProj, inputs)
+            let qkvDim = keyDim * 2 + valueDim
+            let zDim = valueDim
+            let bDim = numVHeads
+            let total = qkvDim + zDim + 2 * bDim
+            return (
+                outFused[0..., 0..., 0 ..< qkvDim],
+                outFused[0..., 0..., qkvDim ..< (qkvDim + zDim)].reshaped(
+                    B, S, numVHeads, headVDim),
+                outFused[0..., 0..., (qkvDim + zDim) ..< (qkvDim + zDim + bDim)],
+                outFused[0..., 0..., (qkvDim + zDim + bDim) ..< total]
+            )
+        }
+        return (
+            qwen4Linear(inProjQKV, inputs),
+            qwen4Linear(inProjZ, inputs).reshaped(B, S, numVHeads, headVDim),
+            qwen4Linear(inProjB, inputs),
+            qwen4Linear(inProjA, inputs)
+        )
+    }
+
+    /// Traced non-mutating Qwen4 decode body (no nested `compile` wrappers):
+    /// preserves exact FLA `l2norm` and 1-centered `SigmoidRMSNormGated`.
+    func qwen4TracedDecode(
+        _ inputs: MLXArray, convState: MLXArray, ssmState: MLXArray
+    ) -> (output: MLXArray, newConvState: MLXArray, newSsmState: MLXArray) {
+        let B = inputs.dim(0)
+        let S = inputs.dim(1)
+        let (qkv, z, b, a) = projectInputsNonMutating(inputs, B: B, S: S)
+        let convInput = concatenated([qwen4Keep(convState), qwen4Keep(qkv)], axis: 1)
+        let nKeep = convKernelSize - 1
+        let newConvState = qwen4Keep(convInput[0..., (convInput.dim(1) - nKeep)...])
+        let convOut = qwen4Keep(silu(conv1d(convInput)))
+
+        let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+        let q = convSplit[0].reshaped(B, S, numKHeads, headKDim)
+        let k = convSplit[1].reshaped(B, S, numKHeads, headKDim)
+        let v = qwen4Keep(convSplit[2].reshaped(B, S, numVHeads, headVDim))
+
+        let scale = MLXArray(pow(Float(headKDim), -0.5)).asType(q.dtype)
+        let qNormed = qwen4Keep(
+            q * rsqrt(q.square().sum(axis: -1, keepDims: true) + 1e-6) * scale)
+        let kNormed = qwen4Keep(
+            k * rsqrt(k.square().sum(axis: -1, keepDims: true) + 1e-6))
+
+        let (out, newSsmState) = applyGatedDelta(
+            q: qNormed, k: kNormed, v: v, a: a, b: b, state: ssmState, mask: nil)
+        let normed = MLXFast.rmsNorm(out, weight: norm.weight, eps: norm.eps)
+        let gated = (sigmoid(z.asType(.float32)) * normed.asType(.float32)).asType(out.dtype)
+        let projected = qwen4Linear(outProj, gated.reshaped(B, S, -1))
+        return (projected, newConvState, newSsmState)
+    }
+
+    /// Traced non-mutating Qwen4 rectangular capture-verify body (`B == 1, S in 2...6`).
+    func qwen4TracedCapture(
+        _ inputs: MLXArray, convState: MLXArray, ssmState: MLXArray
+    ) -> (output: MLXArray, convStack: MLXArray, ssmStack: MLXArray) {
+        let B = inputs.dim(0)
+        let S = inputs.dim(1)
+        precondition(B == 1, "Qwen4 compiled GDN capture-verify requires B == 1")
+        let (qkv, z, b, a) = projectInputsNonMutating(inputs, B: B, S: S)
+        let nKeep = convKernelSize - 1
+        let convInput = concatenated([qwen4Keep(convState), qwen4Keep(qkv)], axis: 1)
+        let convOut = qwen4Keep(silu(conv1d(convInput)))
+
+        let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+        let q = convSplit[0].reshaped(B, S, numKHeads, headKDim)
+        let k = convSplit[1].reshaped(B, S, numKHeads, headKDim)
+        let v = qwen4Keep(convSplit[2].reshaped(B, S, numVHeads, headVDim))
+
+        let scale = MLXArray(pow(Float(headKDim), -0.5)).asType(q.dtype)
+        let qNormed = qwen4Keep(
+            q * rsqrt(q.square().sum(axis: -1, keepDims: true) + 1e-6) * scale)
+        let kNormed = qwen4Keep(
+            k * rsqrt(k.square().sum(axis: -1, keepDims: true) + 1e-6))
+
+        let out: MLXArray
+        let ssmStack: MLXArray
+        if Qwen4ExpGDNStackedVerify.isEnabled() {
+            let stacked = gatedDeltaUpdateStacked(
+                q: qNormed, k: kNormed, v: v, a: a, b: b,
+                aLog: aLog, dtBias: dtBias, state: ssmState)
+            Qwen4ExpGDNStackedVerify.recordStacked()
+            out = stacked.y
+            ssmStack = stacked.stateStack[0]
+        } else {
+            Qwen4ExpGDNStackedVerify.recordChained()
+            var outs: [MLXArray] = []
+            var ssmStates: [MLXArray] = []
+            outs.reserveCapacity(S)
+            ssmStates.reserveCapacity(S)
+            var state = ssmState
+            for s in 0 ..< S {
+                let (stepOut, next) = applyGatedDelta(
+                    q: qNormed[0..., s ..< (s + 1)],
+                    k: kNormed[0..., s ..< (s + 1)],
+                    v: v[0..., s ..< (s + 1)],
+                    a: a[0..., s ..< (s + 1)],
+                    b: b[0..., s ..< (s + 1)],
+                    state: state,
+                    mask: nil)
+                outs.append(stepOut)
+                ssmStates.append(next)
+                state = next
+            }
+            out = outs.count == 1 ? outs[0] : concatenated(outs, axis: 1)
+            ssmStack = concatenated(ssmStates, axis: 0)
+        }
+
+        let convStack = concatenated(
+            (0 ..< S).map { s in convInput[0 ..< 1, (s + 1) ..< (s + 1 + nKeep)] },
+            axis: 0)
+        let normed = MLXFast.rmsNorm(out, weight: norm.weight, eps: norm.eps)
+        let gated = (sigmoid(z.asType(.float32)) * normed.asType(.float32)).asType(out.dtype)
+        let projected = qwen4Linear(outProj, gated.reshaped(B, S, -1))
+        return (projected, convStack, ssmStack)
     }
 
     func projectInputs(_ inputs: MLXArray, B: Int, S: Int) -> (

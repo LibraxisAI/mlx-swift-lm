@@ -178,7 +178,9 @@ final class Qwen4ExpCompiledFeedforwardCache: CompiledTraceInvalidating {
             let created = compile(inputs: [weights], shapeless: false) {
                 [weak layer] (h: MLXArray) -> MLXArray in
                 guard let layer else { preconditionFailure("Qwen4 feedforward trace outlived its decoder") }
-                return layer.feedforward(h)
+                return Qwen4ExpRMSNorm.$isTracingCompiled.withValue(true) {
+                    layer.feedforward(h)
+                }
             }
             entry = Entry(generation: generation, state: state, forward: created)
             return (created, retired)

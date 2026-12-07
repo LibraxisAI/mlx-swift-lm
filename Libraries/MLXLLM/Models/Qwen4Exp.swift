@@ -405,11 +405,17 @@ private enum IntOrIntArray: Codable, Sendable {
 
 // MARK: - RMSNorm (zero-centered checkpoint, 1 + weight)
 
-final class Qwen4ExpRMSNorm: Module {
+final class Qwen4ExpRMSNorm: Module, ParameterUpdateObserving {
+    static let fastEnvFlag = "DARKBLOOM_QWEN4_FAST_RMSNORM"
+    @TaskLocal static var isTracingCompiled = false
+
     let eps: Float
     let groupSize: Int?
     let dimensions: Int
     @ParameterInfo(key: "weight") var weight: MLXArray
+
+    private let cacheLock = NSLock()
+    private var cachedShifted: (source: MLXArray, shifted: MLXArray)?
 
     init(dimensions: Int, eps: Float, groupSize: Int? = nil) {
         self.eps = eps
@@ -419,8 +425,54 @@ final class Qwen4ExpRMSNorm: Module {
         super.init()
     }
 
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        invalidateShiftedWeight()
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        invalidateShiftedWeight()
+    }
+
+    func invalidateShiftedWeight() {
+        cacheLock.withLock { cachedShifted = nil }
+    }
+
+    func prepareShiftedWeight() {
+        let source = weight
+        let shifted = 1 + source.asType(.float32)
+        eval(shifted)
+        cacheLock.withLock { cachedShifted = (source, shifted) }
+    }
+
+    private func resolvedShiftedWeight() -> MLXArray {
+        let source = weight
+        if !Self.isTracingCompiled && !training {
+            if let cached = cacheLock.withLock({ cachedShifted }), cached.source === source {
+                return cached.shifted
+            }
+        }
+        return 1 + source.asType(.float32)
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let dtype = x.dtype
+        if Qwen4ExpEnvironment.flags.fastRMSNorm {
+            let shifted = resolvedShiftedWeight()
+            let y = x.asType(.float32)
+            if let groupSize {
+                let groups = dimensions / groupSize
+                let grouped = y.reshaped(x.shape.dropLast() + [groups, groupSize])
+                let normed = MLXFast.rmsNorm(grouped, weight: MLXArray.mlxNone, eps: eps)
+                return (normed.reshaped(x.shape) * shifted).asType(dtype)
+            }
+            return MLXFast.rmsNorm(y, weight: shifted, eps: eps).asType(dtype)
+        }
         var y = x.asType(.float32)
         var scale = weight.asType(.float32)
         if let groupSize {
@@ -471,9 +523,15 @@ public enum Qwen4ExpHyperConnectionCompile: Sendable {
     public static let maxCompiledWidth = 16
 
     static func eligible(_ hyperInput: MLXArray) -> Bool {
-        hyperInput.ndim == 3 && hyperInput.dim(0) == 1
-            && (1 ... maxCompiledWidth).contains(hyperInput.dim(1))
-            && hyperInput.dtype == .bfloat16 && isEnabled()
+        guard hyperInput.ndim == 3, hyperInput.dtype == .bfloat16, isEnabled() else {
+            return false
+        }
+        let rows = hyperInput.dim(0)
+        let width = hyperInput.dim(1)
+        let singleRowWindow = rows == 1 && (1 ... maxCompiledWidth).contains(width)
+        let batchedDecode =
+            (2 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(rows) && width == 1
+        return singleRowWindow || batchedDecode
     }
 
     static func recordCompiled() {
@@ -540,20 +598,17 @@ final class Qwen4ExpGatedResidual: Module {
         project(hyperInput).mixed
     }
 
-    /// Fusion `compile_hyper_connections` + `Qwen4ExpGatedResidual.__call__`:
-    /// B1 bf16 shapes up to `maxCompiledWidth` tokens run through an
-    /// `mx.compile` trace of the canonical forward, so the norm / SiLU /
-    /// sigmoid / mean chains fuse instead of dispatching ~20 kernels per
-    /// mixer per layer. Fusion compiles only T=1; Darkbloom also compiles the
-    /// Lightning MTP verify widths because the round is host-encode bound
-    /// and 96 canonical mixers per verify cost ~1,300 graph nodes. Fusion is
-    /// elementwise-exact at any shape (same per-element ops and dtypes), so
-    /// the trace is bit-identical to the canonical graph. Prefill chunks
-    /// keep the uncompiled graph. The trace holds the checkpoint banks as
-    /// constants (Fusion compiles the bound method the same way); weights
-    /// are final before the first decode.
-    private let compiledDecodeLock = NSLock()
-    private var compiledDecode: (@Sendable ([MLXArray]) -> [MLXArray])?
+    /// State-bearing `CompiledTrace` for B1 `[1, 1...16, hc·hidden]` and
+    /// batched decode `[2...4, 1, hc·hidden]` in `.bfloat16`. Automatically
+    /// invalidated by `Module.invalidateCompiledTraces()`.
+    private let compiledDecode = CompiledTrace<Qwen4ExpGatedResidual> { residual, args in
+        Qwen4ExpRMSNorm.$isTracingCompiled.withValue(true) {
+            let projected = residual.projectCanonical(args[0])
+            return [projected.mixed, projected.injection]
+        }
+    }
+    private let compiledGenerationLock = NSLock()
+    private var compiledGeneration: UInt64 = .max
 
     #if DEBUG
     private let testPathLock = NSLock()
@@ -567,8 +622,15 @@ final class Qwen4ExpGatedResidual: Module {
     #endif
 
     private func project(_ hyperInput: MLXArray) -> (mixed: MLXArray, injection: MLXArray) {
-        if Qwen4ExpHyperConnectionCompile.eligible(hyperInput) {
-            let out = compiledDecodeForward()([hyperInput])
+        if !training, Qwen4ExpHyperConnectionCompile.eligible(hyperInput) {
+            let generation = Qwen4ExpEnvironment.generation
+            let needsInvalidate = compiledGenerationLock.withLock { () -> Bool in
+                if compiledGeneration == generation { return false }
+                compiledGeneration = generation
+                return true
+            }
+            if needsInvalidate { compiledDecode.invalidate() }
+            let out = compiledDecode(self, [hyperInput])
             if out.count == 2 {
                 Qwen4ExpHyperConnectionCompile.recordCompiled()
                 #if DEBUG
@@ -582,23 +644,6 @@ final class Qwen4ExpGatedResidual: Module {
         testPathLock.withLock { testCanonicalCalls += 1 }
         #endif
         return projectCanonical(hyperInput)
-    }
-
-    private func compiledDecodeForward() -> @Sendable ([MLXArray]) -> [MLXArray] {
-        compiledDecodeLock.withLock {
-            if let compiledDecode { return compiledDecode }
-            // The body reads module weights, so it uses MLX's non-Sendable
-            // `compile(inputs:outputs:)` overload with no declared state, as
-            // the earlier mlx-swift `compile` did. The wrapper calls it unchanged.
-            nonisolated(unsafe) let compiled = compile(inputs: [], outputs: []) {
-                [unowned self] (args: [MLXArray]) -> [MLXArray] in
-                let projected = self.projectCanonical(args[0])
-                return [projected.mixed, projected.injection]
-            }
-            let fn: @Sendable ([MLXArray]) -> [MLXArray] = { compiled($0) }
-            compiledDecode = fn
-            return fn
-        }
     }
 
     /// Canonical uncompiled graph (Fusion `_forward`). Internal so tests can
@@ -1277,6 +1322,7 @@ final class Qwen4ExpAttention: Module {
 
 final class Qwen4ExpDecoderLayer: Module {
     let compiledFeedforward = Qwen4ExpCompiledFeedforwardCache()
+    let compiledLinearAttention = Qwen4ExpCompiledLinearAttentionCache()
     let isLinear: Bool
     let hasPLE: Bool
 
@@ -1367,39 +1413,59 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
-        let (attnMixed, attnHyper, attnInject) = P.stage3("attn_hc") {
-            attnHyperConnection(hiddenStates)
-        }
-        P.dumpStage("attn_hc.mixed", layer: modelLayerIndex, attnMixed)
-        P.dumpStage("attn_hc.inject", layer: modelLayerIndex, attnInject)
-        let attnBranch: MLXArray
         if isLinear {
             precondition(attentionCache == nil, "Qwen4 recurrent layer received attention KV")
-            attnBranch = P.stage("gdn") {
-                if captureRecurrentWindow {
-                    linearAttn!.cbv2ForwardCaptured(
-                        attnMixed, modelLayerIndex: modelLayerIndex,
-                        recurrentState: recurrentState,
-                        preferCapturedStacks: true)
-                } else {
-                    linearAttn!.cbv2Forward(
-                        attnMixed, modelLayerIndex: modelLayerIndex,
-                        recurrentState: recurrentState)
+            if let compiledHidden = compiledLinearAttention.call(
+                layer: self,
+                input: hiddenStates,
+                modelLayerIndex: modelLayerIndex,
+                recurrentState: recurrentState,
+                captureRecurrentWindow: captureRecurrentWindow)
+            {
+                hiddenStates = compiledHidden
+            } else {
+                let (attnMixed, attnHyper, attnInject) = P.stage3("attn_hc") {
+                    attnHyperConnection(hiddenStates)
                 }
+                P.dumpStage("attn_hc.mixed", layer: modelLayerIndex, attnMixed)
+                P.dumpStage("attn_hc.inject", layer: modelLayerIndex, attnInject)
+                let attnBranch = P.stage("gdn") {
+                    if captureRecurrentWindow {
+                        linearAttn!.cbv2ForwardCaptured(
+                            attnMixed, modelLayerIndex: modelLayerIndex,
+                            recurrentState: recurrentState,
+                            preferCapturedStacks: true)
+                    } else {
+                        linearAttn!.cbv2Forward(
+                            attnMixed, modelLayerIndex: modelLayerIndex,
+                            recurrentState: recurrentState)
+                    }
+                }
+                P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
+                hiddenStates = P.stage("attn_residual") {
+                    applyHyperInjection(
+                        branch: attnBranch, hyper: attnHyper, injection: attnInject)
+                }
+                P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
             }
         } else {
+            let (attnMixed, attnHyper, attnInject) = P.stage3("attn_hc") {
+                attnHyperConnection(hiddenStates)
+            }
+            P.dumpStage("attn_hc.mixed", layer: modelLayerIndex, attnMixed)
+            P.dumpStage("attn_hc.inject", layer: modelLayerIndex, attnInject)
             guard let attentionCache else {
                 preconditionFailure("Qwen4 QSA layer is missing its CBv2 cache")
             }
-            attnBranch = P.stage("qsa") {
+            let attnBranch = P.stage("qsa") {
                 selfAttn!.cbv2Forward(attnMixed, cache: attentionCache, positionIds: positionIds)
             }
+            P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
+            hiddenStates = P.stage("attn_residual") {
+                applyHyperInjection(branch: attnBranch, hyper: attnHyper, injection: attnInject)
+            }
+            P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
         }
-        P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
-        hiddenStates = P.stage("attn_residual") {
-            applyHyperInjection(branch: attnBranch, hyper: attnHyper, injection: attnInject)
-        }
-        P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
         if let result = Qwen4ExpCompiledFeedforwardCache.shared.call(layer: self, input: hiddenStates) {
             return result
         }
@@ -1419,15 +1485,63 @@ final class Qwen4ExpDecoderLayer: Module {
         return out
     }
 
+    func compiledLinearAttentionDecodeBody(
+        hidden: MLXArray, convState: MLXArray, ssmState: MLXArray
+    ) -> [MLXArray] {
+        let (attnMixed, attnHyper, attnInject) = attnHyperConnection.callCanonical(hidden)
+        let (attnBranch, newConvState, newSsmState) = linearAttn!.qwen4TracedDecode(
+            attnMixed, convState: convState, ssmState: ssmState)
+        let nextHidden = applyHyperInjectionInline(
+            branch: attnBranch, hyper: attnHyper, injection: attnInject)
+        return [nextHidden, newConvState, newSsmState]
+    }
+
+    func compiledLinearAttentionCaptureBody(
+        hidden: MLXArray, convState: MLXArray, ssmState: MLXArray
+    ) -> [MLXArray] {
+        let (attnMixed, attnHyper, attnInject) = attnHyperConnection.callCanonical(hidden)
+        let (attnBranch, convStack, ssmStack) = linearAttn!.qwen4TracedCapture(
+            attnMixed, convState: convState, ssmState: ssmState)
+        let nextHidden = applyHyperInjectionInline(
+            branch: attnBranch, hyper: attnHyper, injection: attnInject)
+        return [nextHidden, convStack, ssmStack]
+    }
+
+    func prepareNormScales() {
+        attnHyperConnection.hcNorm.prepareShiftedWeight()
+        mlpHyperConnection.hcNorm.prepareShiftedWeight()
+        if let selfAttn {
+            selfAttn.qNorm.prepareShiftedWeight()
+            selfAttn.kNorm.prepareShiftedWeight()
+            selfAttn.indexer.qLayerNorm.prepareShiftedWeight()
+            selfAttn.indexer.kLayerNorm.prepareShiftedWeight()
+        }
+        if let ple {
+            ple.normKey.prepareShiftedWeight()
+            ple.normQuery.prepareShiftedWeight()
+            ple.normConv.prepareShiftedWeight()
+        }
+    }
+
+    func applyHyperInjectionInline(
+        branch: MLXArray, hyper: MLXArray, injection: MLXArray
+    ) -> MLXArray {
+        let streamShape = Array(hyper.shape.dropLast()) + [injection.dim(-1), branch.dim(-1)]
+        let grouped = hyper.reshaped(streamShape)
+        let out = (
+            grouped + branch.expandedDimensions(axis: -2) * injection.expandedDimensions(axis: -1)
+        ).reshaped(hyper.shape)
+        return Qwen4ExpActivation.keep(out)
+    }
+
     private func applyHyperInjection(
         branch: MLXArray, hyper: MLXArray, injection: MLXArray
     ) -> MLXArray {
-        if Qwen4ExpFusions.isEnabled {
+        if Qwen4ExpFusions.isEnabled && !Qwen4ExpRMSNorm.isTracingCompiled {
             return Qwen4ExpFusions.hyperInjection(
                 branch: branch, hyper: hyper, injection: injection)
         }
-        let weighted = branch.expandedDimensions(axis: -2) * injection.expandedDimensions(axis: -1)
-        return Qwen4ExpActivation.keep(hyper + weighted.reshaped(hyper.shape))
+        return applyHyperInjectionInline(branch: branch, hyper: hyper, injection: injection)
     }
 }
 
@@ -1607,6 +1721,14 @@ public class Qwen4ExpTextModel:
         super.init()
     }
 
+    public func prepare() throws {
+        for layer in model.layers {
+            _ = layer.linearAttn?.prepareFusedInputProjection()
+            layer.prepareNormScales()
+        }
+        model.hyperConnectionMixer.hcNorm.prepareShiftedWeight()
+    }
+
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         headLogits(model(inputs, cache: cache))
     }
@@ -1713,6 +1835,10 @@ public class Qwen4ExpModel:
         self.kvHeads = text.kvHeads
         _languageModel.wrappedValue = text
         super.init()
+    }
+
+    public func prepare() throws {
+        try languageModel.prepare()
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
