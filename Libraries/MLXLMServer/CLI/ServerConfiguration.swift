@@ -30,7 +30,8 @@ public enum MLXServerMTPMode: Sendable, Equatable {
 }
 
 public struct MLXServerConfiguration: Sendable, Equatable {
-    public var model: String
+    /// Primary generation model id or path; `nil` in whisper-only mode.
+    public var model: String?
     public var revision: String
     public var host: String
     public var port: Int
@@ -53,7 +54,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var modelAliases: [String]
 
     public init(
-        model: String,
+        model: String?,
         revision: String = "main",
         host: String = "127.0.0.1",
         port: Int = 8080,
@@ -139,7 +140,11 @@ public enum MLXServerCLI {
         arguments: [String] = CommandLine.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> MLXServerCLICommand {
-        var model = environment["MLX_SERVER_MODEL"] ?? "mlx-community/Qwen3-0.6B-4bit"
+        var explicitModel = environment["MLX_SERVER_MODEL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if explicitModel?.isEmpty == true {
+            explicitModel = nil
+        }
         var revision = environment["MLX_SERVER_REVISION"] ?? "main"
         var host = environment["MLX_SERVER_HOST"] ?? "127.0.0.1"
         var port = Int(environment["MLX_SERVER_PORT"] ?? "") ?? 8080
@@ -171,7 +176,7 @@ public enum MLXServerCLI {
             case "--list-routes":
                 return .listRoutes
             case "--model", "-m":
-                model = try value(after: option, arguments: arguments, index: &index)
+                explicitModel = try value(after: option, arguments: arguments, index: &index)
             case "--revision":
                 revision = try value(after: option, arguments: arguments, index: &index)
             case "--host":
@@ -222,7 +227,7 @@ public enum MLXServerCLI {
                 if option.hasPrefix("-") {
                     throw MLXServerCLIError.unknownOption(option)
                 }
-                model = option
+                explicitModel = option
             }
             index += 1
         }
@@ -237,6 +242,18 @@ public enum MLXServerCLI {
             qwen4BatchedQSA, option: "MLX_SERVER_QWEN4_BATCHED_QSA")
         let parsedMTPMode = try parseMTPMode(mtpMode, option: mtpModeOption)
         let parsedMTPMaxDraft = try parseMTPMaxDraft(mtpMaxDraft, option: mtpMaxDraftOption)
+
+        let hasWhisperModel =
+            whisperModel.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            ?? false
+        let model: String?
+        if let explicitModel {
+            model = explicitModel
+        } else if hasWhisperModel {
+            model = nil
+        } else {
+            model = "mlx-community/Qwen3-0.6B-4bit"
+        }
 
         return .run(
             .init(
@@ -288,7 +305,8 @@ public enum MLXServerCLI {
               --tool-call-parser <parser>  auto, json, lfm2, xml_function, glm4, gemma, gemma4, kimi_k2, minimax_m2, mistral, llama3_json, harmony
               --reasoning-parser <parser>  none, deepseek_r1, qwen3, harmony
               --embedding-model <id>       Optional embedding model id for /v1/embeddings
-              --whisper-model <id-or-path> Optional Whisper model for /v1/audio/transcriptions
+              --whisper-model <id-or-path> Whisper model for /v1/audio/transcriptions
+                                           (omit --model to run whisper-only mode)
               --batch-v2                   Enable continuous batching on supported text models
               --max-concurrency <N>        Maximum active continuous-batching requests
               --kv-cache-mb <N>            Continuous-batching KV budget in MiB

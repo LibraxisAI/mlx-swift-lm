@@ -6,6 +6,7 @@ import MLXLMCommon
 
 public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPResponseError {
     case responseNotFound(String)
+    case generationNotConfigured
     case embeddingsNotConfigured
     case transcriptionsNotConfigured
     case invalidResponseFormatOutput(String)
@@ -35,6 +36,11 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPRespons
         switch self {
         case .responseNotFound:
             (status, code, message) = (.notFound, "response_not_found", "Response was not found.")
+        case .generationNotConfigured:
+            (status, code, message) = (
+                .notImplemented, "generation_not_configured",
+                "Text generation requires a primary model; this server instance was started in whisper-only mode."
+            )
         case .modelNotFound(let requested):
             (status, code, message) = (
                 .notFound, "model_not_found", "Model '\(requested)' not found"
@@ -55,7 +61,9 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPRespons
                 "Generated output contained multiple tool calls while parallel_tool_calls was false."
             )
         case .embeddingsNotConfigured:
-            (status, code, message) = (.notImplemented, "not_configured", "Embeddings are not configured.")
+            (status, code, message) = (
+                .notImplemented, "not_configured", "Embeddings are not configured."
+            )
         case .transcriptionsNotConfigured:
             (status, code, message) = (
                 .notImplemented, "not_configured", "Transcriptions are not configured."
@@ -68,6 +76,9 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPRespons
         switch self {
         case .responseNotFound(let id):
             return "Response '\(id)' was not found"
+        case .generationNotConfigured:
+            return
+                "Text generation requires a primary model; this server instance was started in whisper-only mode."
         case .modelNotFound(let requested):
             return "Model '\(requested)' not found"
         case .embeddingsNotConfigured:
@@ -112,7 +123,7 @@ public struct MLXOpenAIService: Sendable {
         let response: OpenAIResponse
     }
 
-    private let engine: any MLXServerEngine
+    private let engine: (any MLXServerEngine)?
     private let embeddingEngine: (any MLXEmbeddingServerEngine)?
     private let whisperEngine: (any MLXWhisperServerEngine)?
     private let responseStore: InMemoryResponseStore
@@ -125,7 +136,7 @@ public struct MLXOpenAIService: Sendable {
     private let idProvider: @Sendable (String) -> String
 
     public init(
-        engine: any MLXServerEngine,
+        engine: (any MLXServerEngine)? = nil,
         embeddingEngine: (any MLXEmbeddingServerEngine)? = nil,
         whisperEngine: (any MLXWhisperServerEngine)? = nil,
         responseStore: InMemoryResponseStore = .init(),
@@ -153,15 +164,18 @@ public struct MLXOpenAIService: Sendable {
 
     public func availableModels() async throws -> OpenAIModelListResponse {
         await metrics.recordOtherRequest()
-        var models = try await engine.availableModels()
-        if !modelAliases.isEmpty, let primary = models.first {
-            models[0].root = primary.id
-            let aliasEntries = modelAliases.filter { $0 != primary.id }.map { alias in
-                MLXServerModel(
-                    id: alias, created: primary.created, ownedBy: primary.ownedBy,
-                    contextLength: primary.contextLength, root: primary.id)
+        var models: [MLXServerModel] = []
+        if let engine {
+            models = try await engine.availableModels()
+            if !modelAliases.isEmpty, let primary = models.first {
+                models[0].root = primary.id
+                let aliasEntries = modelAliases.filter { $0 != primary.id }.map { alias in
+                    MLXServerModel(
+                        id: alias, created: primary.created, ownedBy: primary.ownedBy,
+                        contextLength: primary.contextLength, root: primary.id)
+                }
+                models.insert(contentsOf: aliasEntries, at: 1)
             }
-            models.insert(contentsOf: aliasEntries, at: 1)
         }
         if let embeddingEngine {
             models.append(contentsOf: try await embeddingEngine.availableModels())
@@ -182,6 +196,7 @@ public struct MLXOpenAIService: Sendable {
     ) async throws -> OpenAIChatCompletionResponse {
         await metrics.recordChatRequest()
         do {
+            _ = try requireEngine()
             try await validateRequestedModel(request.model)
             let output = try await collectChatOutput(request: request)
             let response = try chatCompletionResponse(request: request, output: output)
@@ -204,7 +219,9 @@ public struct MLXOpenAIService: Sendable {
         frameGenerationErrors: Bool
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordChatRequest()
+        let activeEngine: any MLXServerEngine
         do {
+            activeEngine = try requireEngine()
             try await validateRequestedModel(request.model)
         } catch {
             await metrics.recordError()
@@ -217,7 +234,7 @@ public struct MLXOpenAIService: Sendable {
         // are generated; the other surfaces still receive complete calls.
         generationRequest.streamToolCallDeltas = true
         let generation = try await MLXServerGenerationGuard.start(
-            engine: engine, request: generationRequest)
+            engine: activeEngine, request: generationRequest)
         let id = idProvider("chatcmpl")
         let created = Int(Date().timeIntervalSince1970)
         let includeUsage = request.streamOptions?.includeUsage == true
@@ -454,7 +471,9 @@ public struct MLXOpenAIService: Sendable {
         request: OpenAIResponseRequest
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordResponseRequest()
+        let activeEngine: any MLXServerEngine
         do {
+            activeEngine = try requireEngine()
             try await validateRequestedModel(request.model)
         } catch {
             await metrics.recordError()
@@ -465,7 +484,7 @@ public struct MLXOpenAIService: Sendable {
         let reasoningParser = responseReasoningParser(for: request)
         generationRequest.reasoningParser = reasoningParser
         let generation = try await MLXServerGenerationGuard.start(
-            engine: engine, request: generationRequest)
+            engine: activeEngine, request: generationRequest)
         return AsyncThrowingStream { continuation in
             let task = Task {
                 defer { generation.cancel() }
@@ -515,9 +534,11 @@ public struct MLXOpenAIService: Sendable {
                     try Task.checkCancellation()
                     for parsed in parser.finish() { try writer.append(parsed) }
                     if guardStoppedGeneration {
-                        var info = lastInfo ?? .init(
-                            promptTokens: 0, completionTokens: 0, promptTime: 0,
-                            generationTime: 0, stopReason: "length")
+                        var info =
+                            lastInfo
+                            ?? .init(
+                                promptTokens: 0, completionTokens: 0, promptTime: 0,
+                                generationTime: 0, stopReason: "length")
                         info.stopReason = "length"
                         writer.update(info)
                     }
@@ -530,7 +551,8 @@ public struct MLXOpenAIService: Sendable {
                         if lastInfo == nil { response.usage = nil }
                         let event = GuardedResponseTerminalEvent(
                             sequence_number: sentFrames + frames.count - 1, response: response)
-                        frames[frames.count - 1] = "event: \(event.type)\n"
+                        frames[frames.count - 1] =
+                            "event: \(event.type)\n"
                             + (try ServerSentEventEncoder.encode(event))
                     }
                     if request.store != false { await responseStore.save(response) }
@@ -567,6 +589,7 @@ public struct MLXOpenAIService: Sendable {
     public func createResponse(request: OpenAIResponseRequest) async throws -> OpenAIResponse {
         await metrics.recordResponseRequest()
         do {
+            _ = try requireEngine()
             try await validateRequestedModel(request.model)
             var chatRequest = request.chatCompletionRequest
             chatRequest.reasoningParser = responseReasoningParser(for: request)
@@ -599,17 +622,17 @@ public struct MLXOpenAIService: Sendable {
 
     public func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
         await metrics.recordOtherRequest()
-        return try await engine.tokenize(request)
+        return try await requireEngine().tokenize(request)
     }
 
     public func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
         await metrics.recordOtherRequest()
-        return try await engine.detokenize(request)
+        return try await requireEngine().detokenize(request)
     }
 
     public func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
         await metrics.recordOtherRequest()
-        return try await engine.applyTemplate(request)
+        return try await requireEngine().applyTemplate(request)
     }
 
     public func createEmbedding(
@@ -668,9 +691,10 @@ public struct MLXOpenAIService: Sendable {
     private func collectChatOutput(
         request: OpenAIChatCompletionRequest
     ) async throws -> CollectedChatOutput {
+        let activeEngine = try requireEngine()
         let generationRequest = try OpenAIRequestValidation.preparedRequest(request)
         let generation = try await MLXServerGenerationGuard.start(
-            engine: engine, request: generationRequest)
+            engine: activeEngine, request: generationRequest)
         defer { generation.cancel() }
         var output = CollectedChatOutput()
 
@@ -783,7 +807,8 @@ public struct MLXOpenAIService: Sendable {
         let parsed = responseParsedOutput(for: request, output: output)
         let incomplete =
             output.guardStoppedGeneration
-            || (output.toolCalls.isEmpty && ["length", "content_filter"].contains(output.finishReason))
+            || (output.toolCalls.isEmpty
+                && ["length", "content_filter"].contains(output.finishReason))
         let content: String
         if output.toolCalls.isEmpty, !incomplete {
             content = try OpenAIResponseFormatSupport.normalizedContent(
@@ -834,10 +859,17 @@ public struct MLXOpenAIService: Sendable {
         return servedModelName ?? requestedModel
     }
 
+    private func requireEngine() throws -> any MLXServerEngine {
+        guard let engine else {
+            throw MLXOpenAIServiceError.generationNotConfigured
+        }
+        return engine
+    }
+
     /// Strict only when aliases are configured; legacy callers keep the permissive fallback.
     private func validateRequestedModel(_ requestedModel: String) async throws {
         guard !modelAliases.isEmpty, !acceptedModelIDs.contains(requestedModel) else { return }
-        if let models = try? await engine.availableModels(),
+        if let models = try? await engine?.availableModels(),
             models.contains(where: { $0.id == requestedModel })
         {
             return
