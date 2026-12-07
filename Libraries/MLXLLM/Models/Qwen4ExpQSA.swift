@@ -146,6 +146,13 @@ public enum Qwen4ExpTextPositions {
             let first = positionIds[0]
             let plane = first.ndim == 2 ? first[0, 0...] : first
             let row = plane.reshaped([1, length])
+            // Fast path: certified canonical text decode or zero-stride broadcast
+            // along axis 0 avoids GPU->CPU `.item(Bool.self)` host sync.
+            if CBv2Qwen4PositionCertificate.current == .canonicalText
+                || positionIds.strides.first == 0
+            {
+                return row
+            }
             let same1 = all(equal(positionIds[1].reshaped([1, length]), row)).item(Bool.self)
             let same2 = all(equal(positionIds[2].reshaped([1, length]), row)).item(Bool.self)
             return same1 && same2 ? row : nil
@@ -963,11 +970,23 @@ enum Qwen4ExpGatheredQSA {
         return output.transposed(0, 2, 1, 3)
     }
 
+    static let staticUnionEnvFlag = "DARKBLOOM_QWEN4_QSA_STATIC_UNION"
+
+    static func staticUnionEnabled(
+        environment: [String: String]? = nil
+    ) -> Bool {
+        Qwen4ExpEnvironment.flags(for: environment).qsaStaticUnion
+    }
+
     /// mlx-serve union + `[S, R]` visibility from a `[1, S, kb]` block
     /// selection (`Int32.max` unused). Token ids are strictly ascending.
+    /// When `DARKBLOOM_QWEN4_QSA_STATIC_UNION` is enabled (default), uses
+    /// static `[geom.unionSlots]` GPU selection with an explicit `validTok`
+    /// mask so no `eval(unionB)` / `.item(Int32.self)` host readback occurs.
     static func verifyUnionTokensAndMask(
         selectedBlocks: MLXArray, geometry geom: VerifyGeometry,
-        queryTokens: Int, keyTokens: Int, compressRatio ratio: Int
+        queryTokens: Int, keyTokens: Int, compressRatio ratio: Int,
+        environment: [String: String]? = nil
     ) -> (MLXArray, MLXArray) {
         let maxBlocks = keyTokens / ratio
         let selWidth = maxBlocks + 2
@@ -980,7 +999,34 @@ enum Qwen4ExpGatheredQSA {
             values: MLXArray(true), axis: -1)
 
         let tok: MLXArray
-        if geom.unionSlots > 0 {
+        let validTok: MLXArray?
+        if geom.unionSlots > 0, staticUnionEnabled(environment: environment) {
+            let selLo = sel[0..., 0 ..< geom.blocksBelowTail]
+            let unionB = any(selLo, axis: 0)
+            let loIdx = int32Range(geom.blocksBelowTail)
+            let key = MLX.where(unionB, loIdx, loIdx + Int32(geom.blocksBelowTail))
+            let order = argSort(key, axis: -1).asType(.int32)
+            let topOrder = order[0 ..< geom.unionSlots]
+            let ids = sorted(topOrder, axis: -1).asType(.int32)
+            let validBlocks = take(unionB, ids, axis: 0)
+            let tokBlocks = (
+                ids.reshaped([geom.unionSlots, 1]) * Int32(ratio)
+                    + int32Range(ratio).reshaped([1, ratio])
+            ).reshaped([geom.unionSlots * ratio])
+            let validBlockToks = broadcast(
+                validBlocks.reshaped([geom.unionSlots, 1]),
+                to: [geom.unionSlots, ratio]
+            ).reshaped([geom.unionSlots * ratio])
+            if geom.tailLength > 0 {
+                tok = concatenated(
+                    [tokBlocks, int32Range(geom.tailStart, keyTokens)], axis: 0)
+                validTok = concatenated(
+                    [validBlockToks, MLXArray.ones([geom.tailLength], dtype: .bool)], axis: 0)
+            } else {
+                tok = tokBlocks
+                validTok = validBlockToks
+            }
+        } else if geom.unionSlots > 0 {
             let selLo = sel[0..., 0 ..< geom.blocksBelowTail]
             let unionB = any(selLo, axis: 0)
             CBv2DeferredHostFill.resolveBeforeEvaluation()
@@ -1013,8 +1059,10 @@ enum Qwen4ExpGatheredQSA {
             } else {
                 preconditionFailure("gathered QSA verify produced an empty row set")
             }
+            validTok = nil
         } else if geom.tailLength > 0 {
             tok = int32Range(geom.tailStart, keyTokens)
+            validTok = nil
         } else {
             preconditionFailure("gathered QSA verify produced an empty row set")
         }
@@ -1029,7 +1077,9 @@ enum Qwen4ExpGatheredQSA {
         let tokRow = tokInt.reshaped([1, gatheredRows])
         let tailvis = tokRow .>= rowTailStart
         let causal = tokRow .<= pos
-        let vis = (member .|| tailvis) .&& causal
+        let gatedMember =
+            validTok.map { member .&& $0.reshaped([1, gatheredRows]) } ?? member
+        let vis = (gatedMember .|| tailvis) .&& causal
         return (tokInt, vis)
     }
 }

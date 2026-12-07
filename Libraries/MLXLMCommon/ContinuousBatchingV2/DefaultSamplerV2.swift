@@ -448,11 +448,74 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         tokens[0..., ..<draftIDs.dim(1)] .== draftIDs
     }
 
+    /// Build a single-launch `[B, width]` constrained verify sample using purely
+    /// simulated speculative grammar masks. Returns `nil` when any row cannot
+    /// simulate its draft prefix purely on CPU or uses transforms outside the
+    /// window pipeline (caller falls back to serial column-by-column sampling).
+    /// Never mutates committed constraint or incremental sampler state.
+    func mtpVerifyConstrainedWindow(
+        logits: MLXArray,
+        rows: [CBv2SamplerRow],
+        drafts: [[Int]],
+        width: Int
+    ) -> (tokens: MLXArray, failures: [[String?]], simulatedColumns: [Int])? {
+        guard width > 0, !rows.isEmpty,
+            logits.ndim == 3, logits.dim(0) == rows.count, logits.dim(1) >= width
+        else { return nil }
+        guard !rows.contains(where: { $0.reasoningBudget != nil || !$0.params.logitBias.isEmpty })
+        else { return nil }
+        let vocab = logits.dim(2)
+        guard
+            let spec = constraintSampler.speculativeVerifyMasks(
+                rows: rows, drafts: drafts, width: width, vocab: vocab)
+        else { return nil }
+
+        let windowLogits =
+            logits.dim(1) == width ? logits : logits[0..., 0 ..< width, 0...]
+        let params = rows.map(\.params)
+        let requestIDs = rows.map(\.id)
+        let stepBases = rows.map(\.outputTokens.count)
+        let needsPenalties = params.contains { CBv2MTPVerifyPenalties.appliesAny($0) }
+        let penalties: CBv2MTPVerifyPenalties?
+        if needsPenalties {
+            let draftArray: MLXArray?
+            if width > 1 {
+                let flatDrafts = drafts.flatMap { rowDrafts in
+                    (0 ..< (width - 1)).map { idx in
+                        idx < rowDrafts.count ? Int32(rowDrafts[idx]) : Int32(0)
+                    }
+                }
+                draftArray = MLXArray(flatDrafts).reshaped([rows.count, width - 1])
+            } else {
+                draftArray = nil
+            }
+            let needsPrompts = params.contains { CBv2MTPVerifyPenalties.appliesRepetition($0) }
+            penalties = CBv2MTPVerifyPenalties(
+                outputTokens: rows.map { $0.outputTokens[...] },
+                drafts: draftArray,
+                columnOffset: 0,
+                promptTokens: needsPrompts ? rows.map { $0.promptTokens[...] } : [])
+        } else {
+            penalties = nil
+        }
+
+        let sampled = verifyWindow(
+            logits: windowLogits, params: params, requestIDs: requestIDs,
+            stepBases: stepBases, typical: nil, penalties: penalties,
+            hardMasks: spec.masks)
+        return (sampled.tokens, spec.failures, spec.simulatedColumns)
+    }
+
+    func latchTokenConstraintFailure(_ failure: String, for id: CBv2RequestID) {
+        constraintSampler.latchFailure(failure, for: id)
+    }
+
     private func verifyWindow(
         logits: MLXArray, params: [CBv2SamplingParams],
         requestIDs: [CBv2RequestID], stepBases: [Int],
         typical: (draftIDs: MLXArray, delta: Float)?,
-        penalties: CBv2MTPVerifyPenalties?
+        penalties: CBv2MTPVerifyPenalties?,
+        hardMasks: MLXArray? = nil
     ) -> (tokens: MLXArray, accept: MLXArray?) {
         precondition(logits.ndim == 3, "MTP verify logits must be [B, W, vocab]")
         let b = logits.dim(0)
@@ -486,6 +549,11 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 penaltyRows: countRows, b: b, w: w, vocab: vocab)
         }
         let penaltyRows = params.map(CBv2MTPVerifyPenalties.appliesAny)
+        if let hardMasks {
+            flat = which(
+                hardMasks.reshaped([b * w, vocab]), flat,
+                MLXArray(-Float.infinity).asType(flat.dtype))
+        }
         let greedyTokens = argMax(flat, axis: -1).asType(.int32)
         let anyStochastic = params.contains {
             $0.temperature >= LogitsPipelineV2.greedyEpsilon

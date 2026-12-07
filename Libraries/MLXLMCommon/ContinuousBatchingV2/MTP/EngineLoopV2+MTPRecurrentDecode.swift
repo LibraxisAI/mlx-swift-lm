@@ -25,12 +25,15 @@ extension EngineLoopV2 {
         recurrentEvaluations: inout [CBv2RequestID: CBv2RecurrentStateEvaluation]
     ) throws -> (logits: MLXArray, lastHidden: MLXArray) {
         let ids = rows.map(\.rec.id)
-        let forward = try mtpRecurrentForwardWithHidden(
-            ids: ids, tokens: tokens, caches: caches,
-            positionIds: CBv2PositionState.decodePositionIds(
-                states: rows.map(\.rec.request.positionState),
-                cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) }),
-            phase: Self.mtpDecodePhase(rows), model: recurrentModel)
+        let forward = try CBv2PositionState.withCanonicalDecodePositions(
+            states: rows.map(\.rec.request.positionState),
+            cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) }
+        ) { positionIds in
+            try mtpRecurrentForwardWithHidden(
+                ids: ids, tokens: tokens, caches: caches,
+                positionIds: positionIds,
+                phase: Self.mtpDecodePhase(rows), model: recurrentModel)
+        }
         cacheInnerState.append(contentsOf: forward.innerState)
         for (id, evaluation) in zip(ids, forward.evaluations) {
             recurrentEvaluations[id] = evaluation
@@ -82,12 +85,14 @@ extension EngineLoopV2 {
         cacheInnerState: inout [MLXArray],
         recurrentEvaluations: inout [CBv2RequestID: CBv2RecurrentStateEvaluation]
     ) throws -> MLXArray {
-        let positionIds = CBv2PositionState.decodePositionIds(
+        let forward = try CBv2PositionState.withCanonicalDecodePositions(
             states: rows.map(\.rec.request.positionState),
-            cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) })
-        let forward = try targetForward(
-            tokens: tokens, caches: caches, ids: rows.map(\.rec.id),
-            positionIds: positionIds, phase: Self.mtpDecodePhase(rows))
+            cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) }
+        ) { positionIds in
+            try targetForward(
+                tokens: tokens, caches: caches, ids: rows.map(\.rec.id),
+                positionIds: positionIds, phase: Self.mtpDecodePhase(rows))
+        }
         cacheInnerState.append(contentsOf: forward.innerState)
         recurrentEvaluations.merge(forward.recurrent) { _, _ in
             preconditionFailure("duplicate recurrent evaluation")

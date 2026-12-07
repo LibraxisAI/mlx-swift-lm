@@ -29,6 +29,7 @@ public struct Qwen4ExpFlags: Sendable, Equatable {
     public let layerAsyncDiagnostics: Bool
     public let pleVerifyDeferred: Bool
     public let mtpEarlySubmit: Bool
+    public let qsaStaticUnion: Bool
 
     public let fineProfile: Qwen4ExpFineProfileMode?
     public let coarseProfile: Bool
@@ -90,6 +91,7 @@ public struct Qwen4ExpFlags: Sendable, Equatable {
         layerAsyncDiagnostics = raw("LAYER_ASYNC_DIAGNOSTICS") == "1"
         pleVerifyDeferred = enabled("PLE_VERIFY_DEFERRED")
         mtpEarlySubmit = enabled("MTP_EARLY_SUBMIT")
+        qsaStaticUnion = enabled("QSA_STATIC_UNION")
     }
 }
 

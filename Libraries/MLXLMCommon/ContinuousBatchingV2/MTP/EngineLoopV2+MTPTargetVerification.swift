@@ -219,7 +219,7 @@ extension EngineLoopV2 {
         if useRectangular, recurrentModel != nil,
             recurrentModel?.supportsCapturedVerifyWindow != true
         {
-            if mtp.usesRequestStatefulDrafter {
+            if mtp.usesRequestStatefulDrafter && mtp.usesMarginalPolicy {
                 preconditionFailure(
                     "CBv2 production request-stateful MTP requires captured rectangular verification"
                 )
@@ -293,16 +293,19 @@ extension EngineLoopV2 {
                                     "CBv2 recurrent MTP bind failed for \(row.rec.id): \(error)")
                             }
                         }
-                        let positionIds = CBv2PositionState.decodePositionIds(
+                        output = try CBv2PositionState.withCanonicalDecodePositions(
                             states: rows.map(\.rec.request.positionState),
-                            cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) })
-                        output = try withQwen4PositionScope(
-                            ids: rows.map(\.rec.id), positionIds: positionIds
-                        ) {
-                            try checkedModelForward(phase: .mtpVerification) {
-                                recurrentModel.forwardWithHidden(
-                                    tokens: column, caches: caches, recurrentState: evaluations,
-                                    positionIds: positionIds)
+                            cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) }
+                        ) { positionIds in
+                            try withQwen4PositionScope(
+                                ids: rows.map(\.rec.id), positionIds: positionIds
+                            ) {
+                                try checkedModelForward(phase: .mtpVerification) {
+                                    recurrentModel.forwardWithHidden(
+                                        tokens: column, caches: caches,
+                                        recurrentState: evaluations,
+                                        positionIds: positionIds)
+                                }
                             }
                         }
                         for (row, evaluation) in zip(rows, evaluations) {
@@ -413,17 +416,19 @@ extension EngineLoopV2 {
                             "CBv2 recurrent MTP bind failed for \(row.rec.id): \(error)")
                     }
                 }
-                let positionIds = CBv2PositionState.decodePositionIds(
+                output = try CBv2PositionState.withCanonicalDecodePositions(
                     states: rows.map(\.rec.request.positionState),
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
-                    length: tokens.dim(1))
-                output = try withQwen4PositionScope(
-                    ids: rows.map(\.rec.id), positionIds: positionIds
-                ) {
-                    try checkedModelForward(phase: .mtpVerification) {
-                        recurrentModel.forwardWithHiddenCaptured(
-                            tokens: tokens, caches: caches, recurrentState: evaluations,
-                            positionIds: positionIds)
+                    length: tokens.dim(1)
+                ) { positionIds in
+                    try withQwen4PositionScope(
+                        ids: rows.map(\.rec.id), positionIds: positionIds
+                    ) {
+                        try checkedModelForward(phase: .mtpVerification) {
+                            recurrentModel.forwardWithHiddenCaptured(
+                                tokens: tokens, caches: caches, recurrentState: evaluations,
+                                positionIds: positionIds)
+                        }
                     }
                 }
                 for (row, evaluation) in zip(rows, evaluations) {
@@ -450,7 +455,7 @@ extension EngineLoopV2 {
             if logprobK > 0 { windowLogits = output.logits }
             // Flag the model's logits before a host sampler sees them.
             nonFinite = CBv2NonFiniteLogits.flags(output.logits, keptAxes: 2)
-            if mtp.usesRequestStatefulDrafter {
+            if mtp.usesRequestStatefulDrafter && mtp.usesMarginalPolicy {
                 guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
                     preconditionFailure(
                         "CBv2 request-stateful rectangular MTP target lacks top-two provider")

@@ -20,6 +20,18 @@
 
 import MLX
 
+/// Opt-in read-only transition inspection for 1-launch batched constrained MTP
+/// verification. Implementations MUST be pure and side-effect free: calling
+/// `peekNextState` for a speculative draft token that is later rejected MUST
+/// NOT intern states, mutate caches, or alter subsequent `nextState` or
+/// `allowedTokenIDs` results.
+public protocol CBv2SpeculativePeekableTokenConstraint: CBv2TokenConstraint {
+    /// Pure, non-interning transition preview. Returns the next state ID if
+    /// `tokenID` is a valid transition from `state` and can be simulated on
+    /// CPU without mutating or interning state, or `nil` otherwise.
+    func peekNextState(state: Int, tokenID: Int) -> Int?
+}
+
 final class CBv2TokenConstraintSampler {
     /// The mask an in-flight chained successor was sampled under.
     private struct Speculation {
@@ -243,6 +255,144 @@ final class CBv2TokenConstraintSampler {
 
     func failure(for id: CBv2RequestID) -> String? {
         rows[id]?.failure
+    }
+
+    func latchFailure(_ failure: String, for id: CBv2RequestID) {
+        guard var row = rows[id] else { return }
+        if row.failure == nil {
+            row.failure = failure
+            rows[id] = row
+        }
+    }
+
+    /// Build `[B, width, vocab]` bool masks for constrained MTP verification
+    /// without advancing or interning committed FSM state.
+    ///
+    /// Column `0` uses each row's confirmed `(state, consumed)`. Columns
+    /// `c > 0` simulate transitions over `drafts[row][0 ..< c]` purely via
+    /// `CBv2SpeculativePeekableTokenConstraint` or `CBv2FreeSpanTokenConstraint`.
+    /// Returns `nil` when any constrained row cannot be simulated purely on CPU
+    /// (caller falls back to serial column-by-column verification).
+    func speculativeVerifyMasks(
+        rows descriptions: [CBv2SamplerRow],
+        drafts: [[Int]],
+        width: Int,
+        vocab: Int
+    ) -> (masks: MLXArray, failures: [[String?]], simulatedColumns: [Int])? {
+        guard width > 0, descriptions.count == drafts.count else { return nil }
+        configure(descriptions)
+
+        var batchMasks: [MLXArray] = []
+        batchMasks.reserveCapacity(descriptions.count)
+        var allFailures: [[String?]] = []
+        allFailures.reserveCapacity(descriptions.count)
+        var simulatedColumns: [Int] = []
+        simulatedColumns.reserveCapacity(descriptions.count)
+
+        for (rowIndex, description) in descriptions.enumerated() {
+            let id = description.id
+            guard var row = rows[id] else {
+                let openRowMask = broadcast(open(vocab: vocab), to: [width, vocab])
+                    .reshaped([1, width, vocab])
+                batchMasks.append(openRowMask)
+                allFailures.append([String?](repeating: nil, count: width))
+                simulatedColumns.append(width)
+                continue
+            }
+
+            let peekable = row.constraint as? any CBv2SpeculativePeekableTokenConstraint
+            let freeSpan = row.constraint as? any CBv2FreeSpanTokenConstraint
+            if width > 1 && peekable == nil && freeSpan == nil {
+                return nil
+            }
+
+            var simState = row.state
+            var simConsumed = row.consumed
+            var simFailure = row.failure
+            var diverged = false
+            var simulated = 0
+            var columnMasks: [MLXArray] = []
+            columnMasks.reserveCapacity(width)
+            var columnFailures: [String?] = []
+            columnFailures.reserveCapacity(width)
+
+            for column in 0 ..< width {
+                if column > 0 && !diverged {
+                    guard column - 1 < drafts[rowIndex].count else { return nil }
+                    let draftToken = drafts[rowIndex][column - 1]
+                    if simFailure != nil {
+                        diverged = true
+                    } else if let peekable {
+                        if let next = peekable.peekNextState(state: simState, tokenID: draftToken) {
+                            simState = next
+                            simConsumed += 1
+                        } else {
+                            // Draft is either invalid (masked out at `column - 1`) or
+                            // unpeekable without interning. Keep column 0..<column
+                            // valid; if the walk ever reaches `column`, caller falls back.
+                            diverged = true
+                        }
+                    } else if let freeSpan,
+                        freeSpan.isFreeSpan(state: simState),
+                        freeSpan.isFreeSpanContinuation(state: simState, tokenID: draftToken)
+                    {
+                        simConsumed += 1
+                    } else {
+                        return nil
+                    }
+                }
+
+                if diverged {
+                    columnMasks.append(open(vocab: vocab))
+                    columnFailures.append(nil)
+                    continue
+                }
+
+                let remaining = max(0, row.constraint.maxTokens - simConsumed)
+                let key =
+                    simFailure == nil
+                    ? row.constraint.maskCacheKey(state: simState, remainingTokens: remaining)
+                    : nil
+                var colFailure = simFailure
+                if let key, let cached = row.masks.lookup(key, vocab: vocab) {
+                    maskCacheHitCount += 1
+                    columnMasks.append(cached)
+                } else {
+                    var allowed =
+                        simFailure == nil
+                        ? row.constraint.allowedTokenIDs(
+                            state: simState, remainingTokens: remaining)
+                        : []
+                    if allowed.isEmpty || allowed.contains(where: { $0 < 0 || $0 >= vocab }) {
+                        colFailure = CBv2TokenConstraintFailure.impossibleState
+                        allowed = [row.constraint.fallbackTokenID]
+                    }
+                    let mask = Self.deviceMask(allowed: allowed, vocab: vocab)
+                    maskBuildCount += 1
+                    if let key, colFailure == nil { row.masks.insert(key, mask) }
+                    columnMasks.append(mask)
+                }
+                if let colFailure { simFailure = colFailure }
+                columnFailures.append(colFailure)
+                simulated = column + 1
+            }
+
+            // Persist only pure device-mask LRU updates; committed state is untouched.
+            if var stored = rows[id] {
+                stored.masks = row.masks
+                rows[id] = stored
+            }
+            let stackedRow =
+                columnMasks.count == 1
+                ? columnMasks[0].reshaped([1, 1, vocab])
+                : concatenated(columnMasks, axis: 0).reshaped([1, width, vocab])
+            batchMasks.append(stackedRow)
+            allFailures.append(columnFailures)
+            simulatedColumns.append(simulated)
+        }
+
+        let masks = batchMasks.count == 1 ? batchMasks[0] : concatenated(batchMasks, axis: 0)
+        return (masks, allFailures, simulatedColumns)
     }
 
     func confirmedState(for id: CBv2RequestID, outputTokenCount: Int) -> Int? {
