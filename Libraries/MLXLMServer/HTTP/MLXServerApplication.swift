@@ -86,10 +86,15 @@ public struct ServerPropsResponse: Codable, Sendable, Equatable {
 public enum MLXServerApplication {
     public static func buildRouter(
         service: MLXOpenAIService,
-        engineCapabilities: ServerEngineCapabilities? = nil
+        engineCapabilities: ServerEngineCapabilities? = nil,
+        telemetry: MLXServerTelemetrySampler? = nil
     ) -> Router<BasicRequestContext> {
         let router = Router()
         router.middlewares.add(ServerErrorMiddleware())
+        let sampler =
+            telemetry
+            ?? MLXServerTelemetrySampler(
+                servedModel: "", provider: service.telemetryProvider, memoryGuard: nil)
 
         router.get("/health") { _, _ async throws -> Response in
             try jsonResponse(ServerHealthResponse())
@@ -108,6 +113,14 @@ public enum MLXServerApplication {
         }
         router.get("/metrics") { _, _ async -> Response in
             textResponse(await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")
+        }
+        router.get("/metrics/json") { _, _ async throws -> Response in
+            textResponse(try sampler.snapshot().encodedLine(), contentType: "application/json")
+        }
+        router.get("/v1/internal/telemetry") { request, _ async -> Response in
+            let interval = MLXServerTelemetrySampler.intervalMs(
+                fromQuery: request.uri.queryParameters.get("interval_ms"))
+            return sseResponse(sampler.frames(intervalMs: interval))
         }
         router.get("/models") { _, _ async throws -> Response in
             try jsonResponse(try await service.availableModels())
@@ -130,9 +143,11 @@ public enum MLXServerApplication {
         service: MLXOpenAIService,
         host: String,
         port: Int,
-        engineCapabilities: ServerEngineCapabilities? = nil
+        engineCapabilities: ServerEngineCapabilities? = nil,
+        telemetry: MLXServerTelemetrySampler? = nil
     ) -> Application<RouterResponder<BasicRequestContext>> {
-        let router = buildRouter(service: service, engineCapabilities: engineCapabilities)
+        let router = buildRouter(
+            service: service, engineCapabilities: engineCapabilities, telemetry: telemetry)
         return Application(
             router: router,
             configuration: .init(

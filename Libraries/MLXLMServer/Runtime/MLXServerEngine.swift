@@ -156,3 +156,47 @@ extension GenerateStopReason {
         }
     }
 }
+
+/// Cheap engine liveness for `/health`: lock reads only, no MLX calls.
+public struct MLXServerEngineHealthProbe: Sendable, Equatable {
+    /// False while a step exceeds the engine's own step timeout.
+    public var isHealthy: Bool
+    public var activeRequests: Int
+    /// `DispatchTime` uptime of the last step launch or finalize; 0 if none yet.
+    public var lastStepProgressUptimeNanos: UInt64
+
+    public init(isHealthy: Bool = true, activeRequests: Int = 0, lastStepProgressUptimeNanos: UInt64 = 0)
+    {
+        self.isHealthy = isHealthy
+        self.activeRequests = activeRequests
+        self.lastStepProgressUptimeNanos = lastStepProgressUptimeNanos
+    }
+}
+
+/// Engine sections of `mlx.telemetry.v1`.
+public struct MLXServerEngineTelemetry: Sendable, Equatable {
+    public var stepTimings: MLXTelemetryV1.StepTimings
+    public var mtp: MLXTelemetryV1.MTP
+    public var kvCache: MLXTelemetryV1.KVCache
+    public var prefixCache: MLXTelemetryV1.PrefixCache
+    public var qwen4Witness: Qwen4WitnessWire
+
+    public init(
+        stepTimings: MLXTelemetryV1.StepTimings = .init(), mtp: MLXTelemetryV1.MTP = .init(),
+        kvCache: MLXTelemetryV1.KVCache = .init(), prefixCache: MLXTelemetryV1.PrefixCache = .init(),
+        qwen4Witness: Qwen4WitnessWire = .init()
+    ) {
+        self.stepTimings = stepTimings
+        self.mtp = mtp
+        self.kvCache = kvCache
+        self.prefixCache = prefixCache
+        self.qwen4Witness = qwen4Witness
+    }
+}
+
+/// Engines that publish live telemetry. Implementations must not evaluate
+/// MLX arrays or synchronize a stream.
+public protocol MLXServerTelemetryProviding: Sendable {
+    func telemetryHealthProbe() -> MLXServerEngineHealthProbe
+    func engineTelemetry() -> MLXServerEngineTelemetry
+}

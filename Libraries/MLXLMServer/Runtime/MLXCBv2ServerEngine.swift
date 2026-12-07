@@ -16,6 +16,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     private let supportsCausalVision: Bool
     private let outputLimitEnvironment: [String: String]
     private let requestIDs = RequestIDs()
+    private let qwen4Witness: @Sendable () -> Qwen4WitnessWire
     public let engineCapabilities: ServerEngineCapabilities?
 
     /// `false` means this loaded model is intentionally served by the generic engine.
@@ -30,9 +31,12 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         mtpMaxDraft: Int? = nil,
         qwen4BatchedQSA: Bool? = nil,
         metrics: ServerMetrics? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        qwen4Witness: @escaping @Sendable () -> Qwen4WitnessWire =
+            MLXCBv2ServerEngine.defaultQwen4Witness
     ) async throws {
         self.fallback = fallback
+        self.qwen4Witness = qwen4Witness
         self.prefixCacheEnabled = enablePrefixCache
         self.outputLimitEnvironment = environment.filter {
             $0.key == "MLX_SERVER_DEFAULT_MAX_OUTPUT_TOKENS"
@@ -1150,5 +1154,86 @@ enum MLXCBv2ServerEngineError: LocalizedError, Equatable {
         case .missingTerminalEvent: "The batching stream ended without a terminal event."
         case .engine(let message): message
         }
+    }
+}
+
+// MARK: - mlx.telemetry.v1
+
+extension MLXCBv2ServerEngine: MLXServerTelemetryProviding {
+    /// Reads the process-wide Qwen4 witnesses. GDN has no public witness yet, so
+    /// `compiledGDNHits` stays 0 until Band 1 publishes one.
+    public static let defaultQwen4Witness: @Sendable () -> Qwen4WitnessWire = {
+        let feedforward = Qwen4ExpCompiledFeedforwardInvocation.snapshot()
+        let ple = Qwen4ExpPLEDeferredInvocation.snapshot()
+        return Qwen4WitnessWire(
+            compiledFFHits: feedforward.compiled,
+            compiledFFBypasses: feedforward.bypassProfile + feedforward.bypassObservation
+                + feedforward.bypassShape + feedforward.bypassState + feedforward.bypassFlag,
+            compiledGDNHits: 0,
+            compiledHCHits: Qwen4ExpHyperConnectionCompile.snapshot().compiled,
+            pleDeferredHits: ple.deferred,
+            pleEagerFallbacks: ple.eager,
+            layerAsyncSubmits: Qwen4ExpLayerSubmissionInvocation.snapshot())
+    }
+
+    public func telemetryHealthProbe() -> MLXServerEngineHealthProbe {
+        guard let engine else { return MLXServerEngineHealthProbe() }
+        return MLXServerEngineHealthProbe(
+            isHealthy: engine.isHealthy,
+            activeRequests: engine.capacity().activeRequests,
+            lastStepProgressUptimeNanos: engine.stepTelemetry().lastStepProgressUptimeNanos)
+    }
+
+    public func engineTelemetry() -> MLXServerEngineTelemetry {
+        guard let engine else { return MLXServerEngineTelemetry(qwen4Witness: qwen4Witness()) }
+        let steps = engine.stepTelemetry()
+        let capacity = engine.capacity()
+        let runtime = engine.runtimeTelemetrySnapshot()
+        let residency = engine.prefixCacheResidency()
+        let mtp = engine.mtpMetricsSnapshot()
+        return MLXServerEngineTelemetry(
+            stepTimings: .init(
+                graphBuildMs: steps.graphBuildMs,
+                gpuEvalWaitMs: steps.gpuEvalWaitMs,
+                stepWallMs: steps.stepWallMs,
+                decodeTokPerS: steps.decodeTokPerS,
+                prefillTokPerS: steps.prefillTokPerS,
+                ttftMsLast: steps.ttftMsLast,
+                ttftMsP50: steps.ttftMsP50,
+                ttftMsP95: steps.ttftMsP95,
+                stepsExecuted: steps.stepsExecuted,
+                chainedDecodeSteps: steps.chainedDecodeSteps),
+            mtp: .init(
+                enabled: mtp != nil,
+                mode: engineCapabilities?.mtpMode ?? "off",
+                selectedDepth: mtp?.selectedDepth ?? 0,
+                rounds: mtp?.rounds ?? 0,
+                draftedTokens: mtp?.draftedTokens ?? 0,
+                acceptedTokens: mtp?.acceptedTokens ?? 0,
+                acceptRate: (mtp?.draftedTokens ?? 0) > 0
+                    ? Double(mtp?.acceptedTokens ?? 0) / Double(mtp?.draftedTokens ?? 1) : 0,
+                perDepthAccepted: mtp?.perPositionAccepted ?? [],
+                rectangularRounds: mtp?.rectangularVerificationRounds ?? 0,
+                serialRounds: mtp?.serialVerificationRounds ?? 0,
+                conditionalAcceptance: mtp?.conditionalAcceptance),
+            kvCache: .init(
+                activeRequests: capacity.activeRequests,
+                waitingRequests: capacity.waitingRequests,
+                activeTokens: capacity.activeTokens,
+                kvBytesInUse: capacity.kvBytesInUse,
+                kvBytesReserved: capacity.kvBytesReserved,
+                kvBytesCapacity: capacity.kvBytesCapacity,
+                kvUtilization: capacity.kvBytesCapacity > 0
+                    ? Double(capacity.kvBytesInUse) / Double(capacity.kvBytesCapacity) : 0),
+            prefixCache: .init(
+                residentBytes: residency.residentBytes,
+                budgetBytes: residency.budgetBytes,
+                entries: residency.entries,
+                checkpoints: residency.checkpoints,
+                hits: runtime.prefixCacheHits,
+                misses: runtime.prefixCacheMisses,
+                savedTokens: runtime.prefixCacheSavedTokens,
+                evictions: residency.evictions),
+            qwen4Witness: qwen4Witness())
     }
 }

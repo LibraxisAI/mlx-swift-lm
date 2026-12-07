@@ -112,11 +112,19 @@ public enum MLXServer {
             defaultReasoningParser: configuration.reasoningParser,
             servedModelName: configuration.servedModelName
         )
+        let telemetry = MLXServerTelemetrySampler(
+            servedModel: configuration.servedModelName
+                ?? advertisedModelID(for: configuration.model),
+            provider: service.telemetryProvider,
+            memoryGuard: memoryGuard,
+            stallThresholdSeconds: MLXServerTelemetrySampler.stallThresholdSeconds()
+        )
         let app = MLXServerApplication.buildApplication(
             service: service,
             host: configuration.host,
             port: configuration.port,
-            engineCapabilities: batchEngine?.engineCapabilities
+            engineCapabilities: batchEngine?.engineCapabilities,
+            telemetry: telemetry
         )
 
         do {

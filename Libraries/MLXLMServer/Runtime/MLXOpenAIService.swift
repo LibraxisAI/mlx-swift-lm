@@ -613,6 +613,11 @@ public struct MLXOpenAIService: Sendable {
         }
     }
 
+    /// The generation engine's live telemetry, when it publishes one.
+    public var telemetryProvider: (any MLXServerTelemetryProviding)? {
+        engine as? any MLXServerTelemetryProviding
+    }
+
     public func metricsSnapshot() async -> ServerMetricsSnapshot {
         await metrics.snapshot()
     }

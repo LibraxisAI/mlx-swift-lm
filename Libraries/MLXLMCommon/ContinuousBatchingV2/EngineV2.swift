@@ -236,6 +236,25 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// Rolling step timings, throughput and TTFT, published by the engine
     /// thread after every step. Lock read only; no device work.
     public func stepTelemetry() -> CBv2StepTelemetrySnapshot { gauges.readStepTelemetry() }
+    /// Prefix-cache byte residency across the hybrid and attention banks. Lock reads only.
+    public func prefixCacheResidency() -> CBv2PrefixCacheResidency {
+        var residency = CBv2PrefixCacheResidency()
+        if let hybrid = hybridPrefixCache {
+            let stats = hybrid.stats
+            residency.residentBytes += stats.retainedBytes
+            residency.budgetBytes += hybrid.byteBudget
+            residency.entries += stats.entries
+            residency.checkpoints += stats.checkpoints
+            residency.evictions += stats.evictions
+        }
+        if let attention = prefixCache as? PrefixCacheV2 {
+            let stats = attention.stats()
+            residency.residentBytes += stats.bytesInUse
+            residency.budgetBytes += attention.config.maxBytes ?? 0
+            residency.entries += stats.entryCount
+        }
+        return residency
+    }
     /// Telemetry/test hooks.
     public var stepCount: Int { loop.stepCount }
     public var chainedStepCount: Int { loop.chainedStepCount }

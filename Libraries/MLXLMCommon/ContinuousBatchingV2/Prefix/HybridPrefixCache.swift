@@ -73,6 +73,13 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         return result
     }
 
+    /// Current byte limit, after any runtime reservation resize.
+    public var byteBudget: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return byteLimit
+    }
+
     func telemetrySnapshot() -> CBv2RuntimeTelemetrySnapshot {
         telemetryCounters.snapshot()
     }

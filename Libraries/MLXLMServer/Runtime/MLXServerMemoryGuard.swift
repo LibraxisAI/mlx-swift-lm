@@ -103,6 +103,36 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         case ok
         case warn(String)
         case critical(String)
+
+        /// `mlx.telemetry.v1` spelling.
+        public var wireName: String {
+            switch self {
+            case .ok: return "ok"
+            case .warn: return "warn"
+            case .critical: return "critical"
+            }
+        }
+    }
+
+    /// Latest guard verdict for `/health` and telemetry. `warnCount` counts
+    /// fired (not throttled) warn purges; `criticalCount` counts critical verdicts.
+    public struct Observation: Sendable, Equatable {
+        public var verdict: Verdict
+        public var snapshot: Snapshot?
+        public var warnCount: Int
+        public var criticalCount: Int
+        public var observedUptimeNanos: UInt64
+
+        public init(
+            verdict: Verdict = .ok, snapshot: Snapshot? = nil, warnCount: Int = 0,
+            criticalCount: Int = 0, observedUptimeNanos: UInt64 = 0
+        ) {
+            self.verdict = verdict
+            self.snapshot = snapshot
+            self.warnCount = warnCount
+            self.criticalCount = criticalCount
+            self.observedUptimeNanos = observedUptimeNanos
+        }
     }
 
     private let queue = DispatchQueue(
@@ -116,6 +146,15 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
     #endif
     private var stopped = false
     private var lastWarnUptime: TimeInterval = -.infinity
+    // Guard-owned lock; never an engine or MLX lock.
+    private let observationLock = NSLock()
+    private var observation = Observation()
+
+    public var configuration: Config { config }
+
+    public var lastObservation: Observation {
+        observationLock.withLock { observation }
+    }
 
     public static func hostPhysicalMemoryBytes() -> Int {
         Int(ProcessInfo.processInfo.physicalMemory)
@@ -351,7 +390,26 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastWarnUptime >= config.warnCooldownSeconds else { return }
         lastWarnUptime = now
+        observationLock.withLock { observation.warnCount += 1 }
         onWarn(reason)
+    }
+
+    private func record(_ verdict: Verdict, snapshot: Snapshot?) {
+        observationLock.withLock { store(verdict, snapshot: snapshot) }
+    }
+
+    /// Critical path: never waits. A busy lock skips the record; the process exits anyway.
+    private func recordCritical(_ reason: String, snapshot: Snapshot?) {
+        guard observationLock.try() else { return }
+        store(.critical(reason), snapshot: snapshot)
+        observationLock.unlock()
+    }
+
+    private func store(_ verdict: Verdict, snapshot: Snapshot?) {
+        observation.verdict = verdict
+        if let snapshot { observation.snapshot = snapshot }
+        if case .critical = verdict { observation.criticalCount += 1 }
+        observation.observedUptimeNanos = DispatchTime.now().uptimeNanoseconds
     }
 
     /// Evaluates one poll step: checks pure kernel syscalls FIRST so `.critical`
@@ -364,10 +422,12 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         let kernelVerdict = Self.classify(snapshot: kernelSnap, config: config)
         switch kernelVerdict {
         case .critical(let reason):
+            recordCritical(reason, snapshot: kernelSnap)
             onCritical(reason)
             return kernelVerdict
         case .warn(let reason):
             emitThrottledWarn(reason)
+            record(kernelVerdict, snapshot: kernelSnap)
             return kernelVerdict
         case .ok:
             break
@@ -375,10 +435,16 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
 
         if config.footprintCeilingBytes > 0 {
             let metalBytes = metalBytesSample()
+            let snap = Snapshot(
+                metalBytes: metalBytes, physFootprintBytes: kernelSnap.physFootprintBytes,
+                vmPressureLevel: kernelSnap.vmPressureLevel,
+                compressorSegmentTotal: kernelSnap.compressorSegmentTotal,
+                compressorSegmentLimit: kernelSnap.compressorSegmentLimit)
             if metalBytes > config.footprintCeilingBytes {
                 let usedMB = metalBytes / (1 << 20)
                 let capMB = config.footprintCeilingBytes / (1 << 20)
                 let reason = "metal_footprint=\(usedMB)MB > ceiling=\(capMB)MB"
+                recordCritical(reason, snapshot: snap)
                 onCritical(reason)
                 return .critical(reason)
             }
@@ -389,10 +455,14 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
                     let warnMB = warnBytes / (1 << 20)
                     let reason = "metal_footprint=\(usedMB)MB >= warn=\(warnMB)MB"
                     emitThrottledWarn(reason)
+                    record(.warn(reason), snapshot: snap)
                     return .warn(reason)
                 }
             }
+            record(.ok, snapshot: snap)
+            return .ok
         }
+        record(.ok, snapshot: kernelSnap)
         return .ok
     }
 
@@ -408,9 +478,11 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
                     if event.contains(.critical) {
                         // Lock-free: never call onWarn (which touches MLX/prefix cache locks)
                         // before onCritical on a kernel critical memory pressure event.
+                        self.recordCritical("dispatch_memory_pressure=critical", snapshot: nil)
                         self.onCritical("dispatch_memory_pressure=critical")
                     } else if event.contains(.warning) {
                         self.emitThrottledWarn("dispatch_memory_pressure=warning")
+                        self.record(.warn("dispatch_memory_pressure=warning"), snapshot: nil)
                     }
                 }
                 source.resume()
