@@ -100,7 +100,8 @@ public enum MLXServer {
                 containerEngine.clearPromptCache()
                 if let released = batchEngine?.clearPromptCache(reason: "memory_guard_warn") {
                     let purged =
-                        "mlx-server: memory_guard purged CBv2 prefix caches releasedMB=\(released / (1 << 20)).\n"
+                        "mlx-server: memory_guard purged CBv2 prefix caches "
+                        + "releasedMB=\(released / (1 << 20)).\n"
                     FileHandle.standardError.write(Data(purged.utf8))
                 }
                 MLX.Memory.clearCache()
