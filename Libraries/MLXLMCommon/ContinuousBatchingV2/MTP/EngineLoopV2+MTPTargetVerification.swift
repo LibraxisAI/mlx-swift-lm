@@ -219,7 +219,7 @@ extension EngineLoopV2 {
         if useRectangular, recurrentModel != nil,
             recurrentModel?.supportsCapturedVerifyWindow != true
         {
-            if mtp.usesRequestStatefulDrafter && mtp.usesMarginalPolicy {
+            if mtp.usesRequestStatefulDrafter {
                 preconditionFailure(
                     "CBv2 production request-stateful MTP requires captured rectangular verification"
                 )

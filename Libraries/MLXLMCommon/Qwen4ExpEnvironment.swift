@@ -32,6 +32,10 @@ public struct Qwen4ExpFlags: Sendable, Equatable {
     public let qsaStaticUnion: Bool
     public let fastRMSNorm: Bool
     public let compiledGDN: Bool
+    public let mtpCompiledHead: Bool
+    public let mtpFRSpec: Bool
+    public let mtpHistoryCacheOnly: Bool
+    public let bufferDonation: Bool
 
     public let fineProfile: Qwen4ExpFineProfileMode?
     public let coarseProfile: Bool
@@ -96,6 +100,10 @@ public struct Qwen4ExpFlags: Sendable, Equatable {
         qsaStaticUnion = enabled("QSA_STATIC_UNION")
         fastRMSNorm = enabled("FAST_RMSNORM")
         compiledGDN = enabled("COMPILED_GDN")
+        mtpCompiledHead = enabled("MTP_COMPILED_HEAD")
+        mtpFRSpec = enabled("MTP_FRSPEC")
+        mtpHistoryCacheOnly = enabled("MTP_HISTORY_CACHE_ONLY")
+        bufferDonation = enabled("BUFFER_DONATION")
     }
 }
 

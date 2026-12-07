@@ -73,8 +73,12 @@ enum Qwen4ExpMTPPriming {
     /// Join only enough fragments for one chunk, preserving every observation
     /// and the final seed in order. The caller keeps the original fragments for
     /// discard/retry. Materialization is mandatory before the next chunk starts.
+    /// When `populateHistoryChunk` is provided, every chunk before the final
+    /// seed token populates KV + indexer history without dead attention/MoE work.
     static func forward(
         hidden: [MLXArray], tokens: [MLXArray], chunkTokens: Int,
+        populateHistoryChunk: ((MLXArray, MLXArray) -> Void)? = nil,
+        materializeHistory: (() -> Void)? = nil,
         forward: (MLXArray, MLXArray) -> (mixed: MLXArray, residual: MLXArray),
         materialize: ((mixed: MLXArray, residual: MLXArray)) -> Void
     ) -> (mixed: MLXArray, residual: MLXArray) {
@@ -100,10 +104,31 @@ enum Qwen4ExpMTPPriming {
                     offset = 0
                 }
             }
+            let isLastChunk = fragment == tokens.count
             // Release the previous output before allocating another chunk.
             result = nil
             let h = hiddenParts.count == 1 ? hiddenParts[0] : concatenated(hiddenParts, axis: 1)
             let t = tokenParts.count == 1 ? tokenParts[0] : concatenated(tokenParts, axis: 1)
+            if let populateHistoryChunk {
+                if !isLastChunk {
+                    populateHistoryChunk(h, t)
+                    materializeHistory?()
+                    continue
+                }
+                let width = t.dim(1)
+                if width > 1 {
+                    populateHistoryChunk(
+                        h[0..., 0 ..< (width - 1), 0...],
+                        t[0..., 0 ..< (width - 1)])
+                    materializeHistory?()
+                    let output = forward(
+                        h[0..., (width - 1) ..< width, 0...],
+                        t[0..., (width - 1) ..< width])
+                    materialize(output)
+                    result = output
+                    continue
+                }
+            }
             let output = forward(h, t)
             materialize(output)
             result = output

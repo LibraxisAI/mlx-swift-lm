@@ -129,13 +129,236 @@ final class Qwen4ExpMTPModule: Module {
         super.init()
     }
 
+    /// Optional static FR-Spec pruned head (`mtp_frspec_ids.safetensors`).
+    /// Not a `@ModuleInfo` child so checkpoint weight updates never expect it.
+    private var frspecHead: Linear?
+    private var frspecIds: MLXArray?
+    private weak var targetHeadOwner: Qwen4ExpTextModel?
+
+    var hasFRSpecHead: Bool { frspecHead != nil && frspecIds != nil }
+    var frspecVocabSize: Int? { frspecIds?.dim(0) }
+    var canPopulateHistoryOnly: Bool {
+        layers.count == 1 && !layers[0].isLinear && layers[0].ple == nil
+    }
+
     /// Compiled projections and norms of `fuseInputs`. The body reads only the
     /// four modules named here; the trace is per shape and never retains the
     /// module. `Module.invalidateCompiledTraces()` finds it on this module.
     private let compiledFuse = CompiledTrace<Qwen4ExpMTPModule>(
         state: { [$0.preFcNormEmbedding, $0.preFcNormHidden, $0.fcEmbedding, $0.fcHidden] }
     ) { module, arguments in
-        [module.fuseProjection(tokenEmbeddings: arguments[0], hidden: arguments[1])]
+        Qwen4ExpRMSNorm.$isTracingCompiled.withValue(true) {
+            [module.fuseProjection(tokenEmbeddings: arguments[0], hidden: arguments[1])]
+        }
+    }
+
+    /// Compiled `(hyperConnectionMixer.mix + frspecHead + argMax + global remap)`.
+    private let compiledMixAndFRSpec = CompiledTrace<Qwen4ExpMTPModule>(
+        state: { module in
+            var modules: [Module] = [module.hyperConnectionMixer]
+            if let head = module.frspecHead { modules.append(head) }
+            return modules
+        }
+    ) { module, arguments in
+        Qwen4ExpRMSNorm.$isTracingCompiled.withValue(true) {
+            let residual = arguments[0]
+            let ids = arguments[1]
+            let mixed = module.hyperConnectionMixer.projectCanonical(residual).mixed
+            let logits = module.frspecHead!(mixed)
+            let localBest = argMax(logits[0..., -1, 0...], axis: -1)
+            let globalToken = ids[localBest].asType(.int32)
+            return [globalToken, mixed]
+        }
+    }
+
+    /// Compiled `(hyperConnectionMixer.mix + dynamic shortlistLogits + argMax + global remap)`.
+    private let compiledMixAndShortlist = CompiledTrace<Qwen4ExpMTPModule>(
+        state: { module in
+            var modules: [Module] = [module.hyperConnectionMixer]
+            if let target = module.targetHeadOwner {
+                if target.configuration.tieWordEmbeddings {
+                    modules.append(target.model.embedTokens)
+                } else if let lmHead = target.lmHead {
+                    modules.append(lmHead)
+                }
+            }
+            return modules
+        }
+    ) { module, arguments in
+        Qwen4ExpRMSNorm.$isTracingCompiled.withValue(true) {
+            let residual = arguments[0]
+            let shortlistIds = arguments[1]
+            let mixed = module.hyperConnectionMixer.projectCanonical(residual).mixed
+            let logits = Self.computeShortlistLogits(
+                hidden: mixed, ids: shortlistIds, target: module.targetHeadOwner!)
+            let localBest = argMax(logits[0..., -1, 0...], axis: -1)
+            let globalToken = shortlistIds[localBest].asType(.int32)
+            return [globalToken, mixed]
+        }
+    }
+
+    func bindTargetHead(_ target: Qwen4ExpTextModel) {
+        targetHeadOwner = target
+        compiledMixAndShortlist.invalidate()
+    }
+
+    func installFRSpecHead(ids: MLXArray, target: Qwen4ExpTextModel) {
+        let pruned: Linear
+        if target.configuration.tieWordEmbeddings {
+            let embed = target.model.embedTokens
+            if let quantized = embed as? QuantizedEmbedding {
+                let head = QuantizedLinear(
+                    weight: quantized.weight[ids], bias: nil,
+                    scales: quantized.scales[ids],
+                    biases: quantized.biases.map { $0[ids] },
+                    groupSize: quantized.groupSize, bits: quantized.bits,
+                    mode: quantized.mode)
+                head.freeze()
+                pruned = head
+            } else {
+                let head = Linear(weight: embed.weight[ids], bias: nil)
+                head.freeze()
+                pruned = head
+            }
+        } else {
+            let head = target.lmHead!
+            if let quantized = head as? QuantizedLinear {
+                let slice = QuantizedLinear(
+                    weight: quantized.weight[ids],
+                    bias: quantized.bias.map { $0[ids] },
+                    scales: quantized.scales[ids],
+                    biases: quantized.biases.map { $0[ids] },
+                    groupSize: quantized.groupSize, bits: quantized.bits,
+                    mode: quantized.mode)
+                slice.freeze()
+                pruned = slice
+            } else {
+                let slice = Linear(
+                    weight: head.weight[ids],
+                    bias: head.bias.map { $0[ids] })
+                slice.freeze()
+                pruned = slice
+            }
+        }
+        eval(pruned)
+        self.frspecHead = pruned
+        self.frspecIds = ids
+        compiledMixAndFRSpec.invalidate()
+    }
+
+    static func computeShortlistLogits(
+        hidden: MLXArray, ids: MLXArray, target: Qwen4ExpTextModel
+    ) -> MLXArray {
+        if target.configuration.tieWordEmbeddings {
+            let embed = target.model.embedTokens
+            if let quantized = embed as? QuantizedEmbedding {
+                return quantizedMM(
+                    hidden, quantized.weight[ids],
+                    scales: quantized.scales[ids],
+                    biases: quantized.biases.map { $0[ids] },
+                    transpose: true,
+                    groupSize: quantized.groupSize, bits: quantized.bits,
+                    mode: quantized.mode)
+            }
+            return matmul(hidden, embed.weight[ids].transposed(1, 0))
+        }
+        let head = target.lmHead!
+        if let quantized = head as? QuantizedLinear {
+            var logits = quantizedMM(
+                hidden, quantized.weight[ids],
+                scales: quantized.scales[ids],
+                biases: quantized.biases.map { $0[ids] },
+                transpose: true,
+                groupSize: quantized.groupSize, bits: quantized.bits,
+                mode: quantized.mode)
+            if let bias = quantized.bias { logits = logits + bias[ids] }
+            return logits
+        }
+        var logits = matmul(hidden, head.weight[ids].transposed(1, 0))
+        if let bias = head.bias { logits = logits + bias[ids] }
+        return logits
+    }
+
+    private func compilesDraftHead(residual: MLXArray) -> Bool {
+        let flags = Qwen4ExpEnvironment.flags
+        guard flags.mtpCompiledHead, flags.fineProfile == nil,
+            MLXHardwareInfo.isCompiledDecodeSupported, !training,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            !CBv2ForwardShapeObservation.isActive,
+            Device.defaultDevice().deviceType == .gpu,
+            residual.ndim == 3, residual.dtype == .bfloat16,
+            residual.dim(0) == 1, residual.dim(1) == 1,
+            residual.dim(2) == hcCount * hiddenSize
+        else { return false }
+        return true
+    }
+
+    func mixAndDraftShortlist(
+        residual: MLXArray, shortlist: MLXArray, target: Qwen4ExpTextModel
+    ) -> (token: MLXArray, mixed: MLXArray) {
+        if targetHeadOwner !== target { bindTargetHead(target) }
+        if compilesDraftHead(residual: residual) {
+            let out = compiledMixAndShortlist(self, [residual, shortlist])
+            return (out[0], out[1])
+        }
+        let mixed = hyperConnectionMixer.mix(residual)
+        let logits = Self.computeShortlistLogits(hidden: mixed, ids: shortlist, target: target)
+        let token = shortlist[argMax(logits[0..., -1, 0...], axis: -1)].asType(.int32)
+        return (token, mixed)
+    }
+
+    func mixAndDraftFRSpec(residual: MLXArray) -> (token: MLXArray, mixed: MLXArray)? {
+        guard let frspecHead, let frspecIds else { return nil }
+        if compilesDraftHead(residual: residual) {
+            let out = compiledMixAndFRSpec(self, [residual, frspecIds])
+            return (out[0], out[1])
+        }
+        let mixed = hyperConnectionMixer.mix(residual)
+        let logits = frspecHead(mixed)
+        let token = frspecIds[argMax(logits[0..., -1, 0...], axis: -1)].asType(.int32)
+        return (token, mixed)
+    }
+
+    func forwardResidualOnly(
+        hidden: MLXArray,
+        nextTokenIds: MLXArray,
+        embedTokens: Embedding,
+        cache: [any CBv2AttendingLayerCache]
+    ) -> MLXArray {
+        var residual = fuseInputs(
+            tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
+        precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
+        for (layer, layerCache) in zip(layers, cache) {
+            residual = layer.cbv2Forward(
+                residual,
+                inputIds: nextTokenIds,
+                modelLayerIndex: 0,
+                attentionCache: layerCache,
+                recurrentState: [],
+                positionIds: nil)
+        }
+        return residual
+    }
+
+    /// Cache-only history prefill: writes raw keys, pooled blocks, and KV
+    /// without computing dead attention/MoE outputs.
+    func populateHistoryOnly(
+        hidden: MLXArray,
+        nextTokenIds: MLXArray,
+        embedTokens: Embedding,
+        cache: [any CBv2AttendingLayerCache]
+    ) {
+        precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
+        guard canPopulateHistoryOnly else {
+            _ = forwardResidualOnly(
+                hidden: hidden, nextTokenIds: nextTokenIds,
+                embedTokens: embedTokens, cache: cache)
+            return
+        }
+        let residual = fuseInputs(
+            tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
+        layers[0].cbv2PopulateHistoryOnly(
+            residual, attentionCache: cache[0], positionIds: nil)
     }
 
     func fuseInputs(tokenEmbeddings: MLXArray, hiddenStates: MLXArray) -> MLXArray {
@@ -258,7 +481,11 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             requested: verificationMode,
             forceSerialEnvironment: Self.forceSerialVerification)
         super.init()
+        self.mtp.bindTargetHead(target)
     }
+
+    /// Active FR-Spec shortlist size if `mtp_frspec_ids.safetensors` was loaded.
+    public var frspecVocabSize: Int? { mtp.frspecVocabSize }
 
     static func resolvedVerificationMode(
         requested: CBv2MTPVerificationMode?, forceSerialEnvironment: Bool
@@ -316,34 +543,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 
     func shortlistLogits(hidden: MLXArray, ids: MLXArray) -> MLXArray {
-        if target.configuration.tieWordEmbeddings {
-            let embed = target.model.embedTokens
-            if let quantized = embed as? QuantizedEmbedding {
-                return quantizedMM(
-                    hidden, quantized.weight[ids],
-                    scales: quantized.scales[ids],
-                    biases: quantized.biases.map { $0[ids] },
-                    transpose: true,
-                    groupSize: quantized.groupSize, bits: quantized.bits,
-                    mode: quantized.mode)
-            }
-            return matmul(hidden, embed.weight[ids].transposed(1, 0))
-        }
-        let head = target.lmHead!
-        if let quantized = head as? QuantizedLinear {
-            var logits = quantizedMM(
-                hidden, quantized.weight[ids],
-                scales: quantized.scales[ids],
-                biases: quantized.biases.map { $0[ids] },
-                transpose: true,
-                groupSize: quantized.groupSize, bits: quantized.bits,
-                mode: quantized.mode)
-            if let bias = quantized.bias { logits = logits + bias[ids] }
-            return logits
-        }
-        var logits = matmul(hidden, head.weight[ids].transposed(1, 0))
-        if let bias = head.bias { logits = logits + bias[ids] }
-        return logits
+        Qwen4ExpMTPModule.computeShortlistLogits(hidden: hidden, ids: ids, target: target)
     }
 
     public static func load(
@@ -354,6 +554,9 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         let target = try qwen4TextTarget(target)
         let metadata = try loadMetadata(from: modelDirectory)
         try validate(metadata.textConfiguration, against: target.configuration)
+        let foundrySidecar = try Qwen4ExpFoundrySidecar.load(from: modelDirectory)
+        let frspecIds = try Qwen4ExpFoundrySidecar.loadFRSpecVocabIDs(
+            from: modelDirectory, sidecar: foundrySidecar, vocabSize: target.vocabularySize)
 
         var indexed: [String: MLXArray]
         if let sidecar = metadata.sidecar {
@@ -376,12 +579,26 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             target: target,
             verificationMode: verificationMode)
         let logicalInputDims = QwenMTPSidecar.logicalInputDimensions(in: assistant.mtp)
+        var effectiveMetadata = metadata
+        if let foundrySidecar {
+            var explicitQuantization = metadata.quantization
+            indexed = try foundrySidecar.apply(
+                weights: indexed,
+                perLayerQuantization: &explicitQuantization,
+                configuration: metadata.textConfiguration)
+            effectiveMetadata = Qwen4ExpInlineMTPMetadata(
+                textConfiguration: metadata.textConfiguration,
+                prefix: metadata.prefix,
+                blockSize: metadata.blockSize,
+                quantization: explicitQuantization,
+                sidecar: metadata.sidecar)
+        }
         let sidecarScaledPaths = Set(indexed.keys.compactMap { key -> String? in
             guard key.hasSuffix(".scales") else { return nil }
             return String(key.dropLast(".scales".count))
         })
         let sourceQuantization = try resolvedQuantization(
-            metadata: metadata, weights: indexed, scaledPaths: sidecarScaledPaths,
+            metadata: effectiveMetadata, weights: indexed, scaledPaths: sidecarScaledPaths,
             logicalInputDims: logicalInputDims)
 
         // Prefix-stripped official Q4 assistant experts retain their stacked
@@ -399,7 +616,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             return String(key.dropLast(".scales".count))
         })
         let quantization = try resolvedQuantization(
-            metadata: metadata, weights: indexed, scaledPaths: scaledPaths,
+            metadata: effectiveMetadata, weights: indexed, scaledPaths: scaledPaths,
             logicalInputDims: logicalInputDims)
         for path in scaledPaths where quantization?.quantization(layer: path) == nil {
             throw Qwen4ExpInlineMTPError.missingQuantization(path)
@@ -414,6 +631,9 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
         eval(assistant.mtp)
+        if let frspecIds {
+            assistant.mtp.installFRSpecHead(ids: frspecIds, target: target)
+        }
         return assistant
     }
 
@@ -1234,7 +1454,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
 
         let isFirstStep = !state.roundInFlight
-        let output: (mixed: MLXArray, residual: MLXArray)
+        let useCacheOnlyHistory =
+            mtp.canPopulateHistoryOnly && Qwen4ExpEnvironment.flags.mtpHistoryCacheOnly
+        let lastResidual: MLXArray
         if isFirstStep {
             let skipsColdHistory = shouldSkipColdPromptReplay(state)
             if !skipsColdHistory && Qwen4ExpMTPPriming.needsChunking(
@@ -1243,38 +1465,80 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 prepareRound(
                     tokens: tokens, hidden: hidden, state: state,
                     skippedColdInputCount: 0)
-                output = Qwen4ExpMTPPriming.forward(
+                let output = Qwen4ExpMTPPriming.forward(
                     hidden: state.roundTrustedHidden, tokens: state.roundTrustedTokens,
                     chunkTokens: primeChunkTokens,
+                    populateHistoryChunk: useCacheOnlyHistory
+                        ? { hidden, tokens in
+                            self.mtp.populateHistoryOnly(
+                                hidden: hidden,
+                                nextTokenIds: tokens,
+                                embedTokens: self.target.model.embedTokens,
+                                cache: self.attendingCaches(state.caches))
+                        } : nil,
+                    materializeHistory: useCacheOnlyHistory
+                        ? {
+                            CBv2DeferredHostFill.resolveBeforeEvaluation()
+                            eval(state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars)
+                        } : nil,
                     forward: { hidden, tokens in
-                        self.moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+                        let residual = self.mtp.forwardResidualOnly(
+                            hidden: hidden,
+                            nextTokenIds: tokens,
+                            embedTokens: self.target.model.embedTokens,
+                            cache: self.attendingCaches(state.caches))
+                        return (residual, residual)
                     },
                     materialize: { output in
                         // A chunk boundary must drain the graph, including the
                         // sidecars omitted by CBv2LayerCache.innerState(). Original
                         // trusted observations stay owned until round settlement.
                         CBv2DeferredHostFill.resolveBeforeEvaluation()
-                        eval([output.mixed, output.residual]
+                        eval([output.residual]
                             + state.caches.flatMap { $0.innerState() }
                             + state.qwen4Sidecars)
                     })
+                lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
             } else {
                 let feed = beginRound(
                     tokens: tokens, hidden: hidden, state: state,
                     skipColdPromptReplay: skipsColdHistory)
-                output = moduleForward(
-                    hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
+                let feedWidth = feed.tokens.dim(1)
+                if useCacheOnlyHistory && feedWidth > 1 {
+                    mtp.populateHistoryOnly(
+                        hidden: feed.hidden[0..., 0 ..< (feedWidth - 1), 0...],
+                        nextTokenIds: feed.tokens[0..., 0 ..< (feedWidth - 1)],
+                        embedTokens: target.model.embedTokens,
+                        cache: attendingCaches(state.caches))
+                    lastResidual = mtp.forwardResidualOnly(
+                        hidden: feed.hidden[0..., (feedWidth - 1) ..< feedWidth, 0...],
+                        nextTokenIds: feed.tokens[0..., (feedWidth - 1) ..< feedWidth],
+                        embedTokens: target.model.embedTokens,
+                        cache: attendingCaches(state.caches))
+                } else {
+                    let residual = mtp.forwardResidualOnly(
+                        hidden: feed.hidden,
+                        nextTokenIds: feed.tokens,
+                        embedTokens: target.model.embedTokens,
+                        cache: attendingCaches(state.caches))
+                    lastResidual = residual[0..., (residual.dim(1) - 1)..., 0...]
+                }
             }
         } else {
             precondition(
                 state.roundDraftSteps < Self.maximumChainedDraftTokens,
                 "Lightning MTP exceeded its five-step draft chain")
-            output = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+            let residual = mtp.forwardResidualOnly(
+                hidden: hidden,
+                nextTokenIds: tokens,
+                embedTokens: target.model.embedTokens,
+                cache: attendingCaches(state.caches))
+            lastResidual = residual[0..., (residual.dim(1) - 1)..., 0...]
         }
-        let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
-        let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
-        let draft = draftToken(hidden: lastMixed, shortlist: shortlist)
-        state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
+        let draft = draftTokenFromResidual(lastResidual, shortlist: shortlist)
+        // Retain only the active step's frontier outputs so previous draft
+        // intermediates release before `asyncEval` (enabling buffer donation).
+        state.roundRoots = [lastResidual, draft]
         state.roundDraftSteps += 1
 
         if isFirstStep {
@@ -1332,6 +1596,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             && state.coldPromptReplayEligible
             && state.cacheOffset == 0
             && state.backlogInputCount > 0
+    }
+
+    private func draftTokenFromResidual(
+        _ residual: MLXArray, shortlist: MLXArray?
+    ) -> MLXArray {
+        if let shortlist {
+            return mtp.mixAndDraftShortlist(
+                residual: residual, shortlist: shortlist, target: target).token
+        }
+        if Qwen4ExpEnvironment.flags.mtpFRSpec,
+            let frspec = mtp.mixAndDraftFRSpec(residual: residual)
+        {
+            return frspec.token
+        }
+        let mixed = mtp.hyperConnectionMixer.mix(residual)
+        return argMax(headLogits(mixed)[0..., -1, 0...], axis: -1)
+            .asType(.int32)
     }
 
     private func draftToken(hidden: MLXArray, shortlist: MLXArray?) -> MLXArray {

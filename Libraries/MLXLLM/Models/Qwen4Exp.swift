@@ -58,6 +58,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
     public var eosTokenId: [Int] = []
     public var mtpNumHiddenLayers: Int = 0
     public var seed: Int = Qwen4ExpNGramGeometry.defaultSeed
+    public var lbrxPrefused: Qwen4ExpFoundrySidecar? = nil
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -103,6 +104,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         case eosTokenId = "eos_token_id"
         case mtpNumHiddenLayers = "mtp_num_hidden_layers"
         case seed
+        case lbrxPrefused = "lbrx_prefused"
     }
 
     public init() {}
@@ -168,6 +170,8 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         seed =
             try container.decodeIfPresent(Int.self, forKey: .seed)
             ?? Qwen4ExpNGramGeometry.defaultSeed
+        lbrxPrefused = try container.decodeIfPresent(
+            Qwen4ExpFoundrySidecar.self, forKey: .lbrxPrefused)
 
         if let rope = try container.decodeIfPresent(
             [String: StringOrNumber].self, forKey: .ropeParameters)
@@ -243,6 +247,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         try container.encode(eosTokenId, forKey: .eosTokenId)
         try container.encode(mtpNumHiddenLayers, forKey: .mtpNumHiddenLayers)
         try container.encode(seed, forKey: .seed)
+        try container.encodeIfPresent(lbrxPrefused, forKey: .lbrxPrefused)
     }
 
     /// QSA / full-attention rows only. GDN stays in recurrent state.
@@ -872,6 +877,68 @@ final class Qwen4ExpAttention: Module {
         return qwen4Linear(oProj, output * sigmoid(gate))
     }
 
+    /// Cache-only MTP history prefill (`MTPLX` `qwen4_exp.py:6962-6994`):
+    /// writes KV, raw indexer keys, positions, and pooled blocks without
+    /// running dead `q_proj`, SDPA, or `o_proj` work.
+    func cbv2PopulateHistoryOnly(
+        _ x: MLXArray,
+        cache: any CBv2AttendingLayerCache,
+        positionIds: MLXArray? = nil
+    ) {
+        let B = x.dim(0)
+        let L = x.dim(1)
+        precondition(B == 1, "Qwen4 cache-only history prefill requires B == 1")
+        guard let gatheredCache = cache as? CBv2Qwen4GatheredCache else {
+            _ = cbv2Forward(x, cache: cache, positionIds: positionIds)
+            return
+        }
+        if gatheredCache.qwen4HasWriteFault { return }
+
+        let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
+        var keys = kNorm(qwen4Linear(kProj, x).reshaped(B, L, kvHeads, -1))
+            .transposed(0, 2, 1, 3)
+            .asType(qsaType)
+        let values = qwen4Linear(vProj, x).reshaped(B, L, kvHeads, -1)
+            .transposed(0, 2, 1, 3)
+            .asType(qsaType)
+        guard gatheredCache.qwen4ValidateProjectedKV(keys: keys, values: values) else { return }
+
+        let textPositions = Qwen4ExpTextPositions.canonicalText(positionIds, length: L)
+        if let positionIds {
+            keys = mrope.apply(queries: keys, keys: keys, positionIds: positionIds).1
+        } else {
+            let offsets = cache.positionOffsets + 0
+            keys = rope(keys, offset: offsets)
+        }
+        let offset = (cache as? KVCache)?.offset ?? 0
+        defer {
+            if !gatheredCache.qwen4HasWriteFault {
+                if let layer = cache as? CBv2LayerCache, layer.rows.count == 1 {
+                    CBv2Qwen4IndexerBind.harvest(gatheredCache, into: layer.rows[0])
+                } else if let layer = cache as? PagedLayerCache, layer.rows.count == 1 {
+                    CBv2Qwen4IndexerBind.harvest(gatheredCache, into: layer.rows[0])
+                }
+            }
+        }
+        let indexerReady = updateIndexerHistoryOnly(
+            hidden: x, cache: gatheredCache, offset: offset,
+            positionIds: positionIds, textPositions: textPositions, length: L)
+        let views = gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values)
+        if gatheredCache.qwen4HasWriteFault { return }
+        if indexerReady, let view = views.first,
+            view.keys.dim(2) > indexer.tokenBudget || Qwen4ExpPooledIndex.isEnabled()
+        {
+            _ = Qwen4ExpPooledIndex.reuseOrCompute(
+                cache: gatheredCache,
+                compressRatio: indexer.compressRatio,
+                logicalTokens: view.keys.dim(2),
+                indexKeyNorm: { self.indexer.kLayerNorm($0) },
+                applyIndexRope: { states, positions in
+                    self.applyIndexRope(states, positions: positions)
+                })
+        }
+    }
+
     /// The original singleton attention arithmetic, after projection. A
     /// multirow caller supplies its own cache/positions and rejoins the
     /// output before the batched output projection.
@@ -1264,6 +1331,9 @@ final class Qwen4ExpAttention: Module {
                 }
                 let aligned = Qwen4ExpIndexCapacity.alignPositionRanks(
                     stored: storedPos, rows: positions)
+                if Qwen4ExpEnvironment.flags.bufferDonation {
+                    releaseIndexerSlotRefsForDonation(cache: cache)
+                }
                 cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
                     buffer: stored, offset: offset, rows: rawKeys)
                 cache.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.appendPositions(
@@ -1315,6 +1385,113 @@ final class Qwen4ExpAttention: Module {
             cache.qwen4IndexTokenCount = end
         }
         return (keysReady, indexQueries)
+    }
+
+    private func releaseIndexerSlotRefsForDonation(cache: CBv2Qwen4GatheredCache) {
+        cache.qwen4IndexKeys = nil
+        cache.qwen4IndexPositionIds = nil
+        if let layer = cache as? CBv2LayerCache, layer.rows.count == 1,
+            let row = layer.rows[0] as? CBv2Qwen4IndexerRow
+        {
+            row.qwen4IndexKeys = nil
+            row.qwen4IndexPositionIds = nil
+        } else if let layer = cache as? PagedLayerCache, layer.rows.count == 1,
+            let row = layer.rows[0] as? CBv2Qwen4IndexerRow
+        {
+            row.qwen4IndexKeys = nil
+            row.qwen4IndexPositionIds = nil
+        }
+    }
+
+    private func updateIndexerHistoryOnly(
+        hidden: MLXArray, cache: CBv2Qwen4GatheredCache, offset: Int,
+        positionIds: MLXArray?, textPositions: MLXArray?, length: Int
+    ) -> Bool {
+        let B = hidden.dim(0)
+        precondition(B == 1, "Qwen4 index state must be updated per request")
+        if cache.qwen4IndexKeys == nil {
+            if let layer = cache as? CBv2LayerCache, layer.rows.count == 1 {
+                _ = CBv2Qwen4IndexerBind.restore(cache, from: layer.rows[0])
+            } else if let layer = cache as? PagedLayerCache, layer.rows.count == 1 {
+                _ = CBv2Qwen4IndexerBind.restore(cache, from: layer.rows[0])
+            }
+        }
+        guard
+            CBv2Qwen4IndexerFrontier.covers(
+                offset, count: cache.qwen4IndexTokenCount,
+                keys: cache.qwen4IndexKeys, positions: cache.qwen4IndexPositionIds)
+        else {
+            cache.clearQwen4IndexerState()
+            return false
+        }
+        Qwen4ExpPooledIndex.reconcileCommittedFrontier(
+            cache: cache,
+            committedTokens: offset,
+            compressRatio: indexer.compressRatio)
+        let projected = qwen4Linear(indexer.indexQKProj, hidden).reshaped(
+            B, length, indexer.nHeads + indexer.kvHeads, indexer.headDim)
+        let rawKeys = projected[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2)
+        let positions = Qwen4ExpTextPositions.indexerPositions(
+            positionIds: positionIds, textPositions: textPositions,
+            offset: offset, length: length)
+        let end = offset + length
+        if Qwen4ExpIndexCapacity.isEnabled() {
+            if let stored = cache.qwen4IndexKeys, let storedPos = cache.qwen4IndexPositionIds {
+                guard stored.dim(1) >= offset, storedPos.dim(-1) >= offset else {
+                    cache.clearQwen4IndexerState()
+                    return false
+                }
+                let aligned = Qwen4ExpIndexCapacity.alignPositionRanks(
+                    stored: storedPos, rows: positions)
+                if Qwen4ExpEnvironment.flags.bufferDonation {
+                    releaseIndexerSlotRefsForDonation(cache: cache)
+                }
+                cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
+                    buffer: stored, offset: offset, rows: rawKeys)
+                cache.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.appendPositions(
+                    buffer: aligned.stored, offset: offset, rows: aligned.rows)
+            } else if offset == 0 {
+                cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
+                    buffer: nil, offset: 0, rows: rawKeys)
+                cache.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.appendPositions(
+                    buffer: nil, offset: 0, rows: positions)
+            } else {
+                cache.clearQwen4IndexerState()
+                return false
+            }
+        } else if let stored = cache.qwen4IndexKeys, let storedPos = cache.qwen4IndexPositionIds {
+            guard stored.dim(1) >= offset, storedPos.dim(-1) >= offset else {
+                cache.clearQwen4IndexerState()
+                return false
+            }
+            let prefixKeys = stored.dim(1) == offset ? stored : stored[0..., 0 ..< offset, 0...]
+            let prefixPos =
+                storedPos.dim(-1) == offset
+                ? storedPos : Qwen4ExpIndexCapacity.logicalPositions(storedPos, length: offset)
+            guard let prefixPos else {
+                cache.clearQwen4IndexerState()
+                return false
+            }
+            let aligned = Qwen4ExpIndexCapacity.alignPositionRanks(
+                stored: prefixPos, rows: positions)
+            cache.qwen4IndexKeys = concatenated([prefixKeys, rawKeys], axis: 1)
+            cache.qwen4IndexPositionIds = concatenated(
+                [aligned.stored, aligned.rows], axis: -1)
+        } else if offset == 0 {
+            cache.qwen4IndexKeys = rawKeys
+            cache.qwen4IndexPositionIds = positions
+        } else {
+            cache.clearQwen4IndexerState()
+            return false
+        }
+        let keysReady =
+            Qwen4ExpIndexCapacity.logicalTokens(cache.qwen4IndexKeys, length: end) != nil
+            && Qwen4ExpIndexCapacity.logicalPositions(cache.qwen4IndexPositionIds, length: end)
+                != nil
+        if keysReady {
+            cache.qwen4IndexTokenCount = end
+        }
+        return keysReady
     }
 }
 
@@ -1505,6 +1682,20 @@ final class Qwen4ExpDecoderLayer: Module {
         let nextHidden = applyHyperInjectionInline(
             branch: attnBranch, hyper: attnHyper, injection: attnInject)
         return [nextHidden, convStack, ssmStack]
+    }
+
+    /// Cache-only MTP history prefill for a QSA decoder layer without PLE.
+    func cbv2PopulateHistoryOnly(
+        _ x: MLXArray,
+        attentionCache: any CBv2AttendingLayerCache,
+        positionIds: MLXArray? = nil
+    ) {
+        precondition(
+            !isLinear && ple == nil, "Qwen4 cache-only history requires QSA layer without PLE")
+        let hiddenStates = Qwen4ExpActivation.keep(x)
+        let attnMixed = attnHyperConnection.mix(hiddenStates)
+        selfAttn!.cbv2PopulateHistoryOnly(
+            attnMixed, cache: attentionCache, positionIds: positionIds)
     }
 
     func prepareNormScales() {
@@ -1704,6 +1895,13 @@ public class Qwen4ExpTextModel:
     /// `switch_mlp.{gate,up}_proj` halves fuse only when they share a policy.
     public var checkpointPerLayerQuantization: BaseConfiguration.PerLayerQuantization?
 
+    /// Optional `libraxis.foundry.v1` layout manifest loaded during `prepareCheckpoint`.
+    public var foundrySidecar: Qwen4ExpFoundrySidecar?
+
+    var resolvedFoundrySidecar: Qwen4ExpFoundrySidecar? {
+        foundrySidecar ?? configuration.lbrxPrefused
+    }
+
     public init(_ args: Qwen4ExpTextConfiguration) {
         self.configuration = args
         self.vocabularySize = args.vocabularySize
@@ -1779,6 +1977,34 @@ public class Qwen4ExpTextModel:
         try cbv2LayerKinds.enumerated().map { storageIndex, kind in
             try makeLayerCache(kind.modelLayerIndex ?? storageIndex, kind)
         }
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        var perLayer = checkpoint.perLayerQuantization ?? checkpointPerLayerQuantization
+        let sidecar: Qwen4ExpFoundrySidecar?
+        if let explicit = foundrySidecar {
+            try explicit.validate()
+            sidecar = explicit
+        } else if let embedded = configuration.lbrxPrefused {
+            try embedded.validate()
+            sidecar = embedded
+        } else if let directory = Qwen4ExpPLEResidency.resolvedModelDirectory {
+            sidecar = try Qwen4ExpFoundrySidecar.load(from: directory)
+        } else {
+            sidecar = nil
+        }
+        if let sidecar {
+            foundrySidecar = sidecar
+            checkpoint.weights = try sidecar.apply(
+                weights: checkpoint.weights,
+                perLayerQuantization: &perLayer,
+                configuration: configuration)
+            checkpoint.perLayerQuantization = perLayer
+            checkpointPerLayerQuantization = perLayer
+        }
+        checkpoint.weights = sanitize(weights: checkpoint.weights)
+        return checkpoint
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -1863,6 +2089,39 @@ public class Qwen4ExpModel:
         try languageModel.newCacheV2(makeLayerCache: makeLayerCache)
     }
 
+    public var foundrySidecar: Qwen4ExpFoundrySidecar? {
+        get { languageModel.foundrySidecar }
+        set { languageModel.foundrySidecar = newValue }
+    }
+
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+        var perLayer = checkpoint.perLayerQuantization ?? checkpointPerLayerQuantization
+        let sidecar: Qwen4ExpFoundrySidecar?
+        if let explicit = languageModel.foundrySidecar {
+            try explicit.validate()
+            sidecar = explicit
+        } else if let embedded = languageModel.configuration.lbrxPrefused {
+            try embedded.validate()
+            sidecar = embedded
+        } else if let directory = Qwen4ExpPLEResidency.resolvedModelDirectory {
+            sidecar = try Qwen4ExpFoundrySidecar.load(from: directory)
+        } else {
+            sidecar = nil
+        }
+        if let sidecar {
+            languageModel.foundrySidecar = sidecar
+            checkpoint.weights = try sidecar.apply(
+                weights: checkpoint.weights,
+                perLayerQuantization: &perLayer,
+                configuration: languageModel.configuration)
+            checkpoint.perLayerQuantization = perLayer
+            checkpointPerLayerQuantization = perLayer
+        }
+        checkpoint.weights = sanitize(weights: checkpoint.weights)
+        return checkpoint
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var sanitized: [String: MLXArray] = [:]
         for (key, value) in weights {
@@ -1891,6 +2150,7 @@ public class Qwen4ExpModel:
 extension Qwen4ExpTextModel: QuantizationPathAliasing {
     public func quantizationPathAliases(for path: String) -> [String] {
         qwen35GateUpQuantizationAliases(for: path)
+            + Qwen4ExpFoundrySidecar.quantizationPathAliases(for: path)
     }
 }
 
@@ -1925,6 +2185,7 @@ extension Qwen4ExpTextModel: Qwen4ExpExternalPLEValidating {
 extension Qwen4ExpModel: QuantizationPathAliasing {
     public func quantizationPathAliases(for path: String) -> [String] {
         qwen35GateUpQuantizationAliases(for: path)
+            + Qwen4ExpFoundrySidecar.quantizationPathAliases(for: path)
     }
 }
 

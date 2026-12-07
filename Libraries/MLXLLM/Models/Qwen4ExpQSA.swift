@@ -1200,14 +1200,22 @@ enum Qwen4ExpPooledIndex: Sendable {
             let positions = Qwen4ExpIndexCapacity.logicalPositions(
                 cache.qwen4IndexPositionIds, length: logicalTokens)
         else { return nil }
+        var stored = cache.qwen4PooledIndexKeys
+        let storedBlocks = cache.qwen4PooledIndexBlocks
+        if Qwen4ExpEnvironment.flags.bufferDonation {
+            // Release the cache property reference before slice-assign so MLX
+            // can donate the pooled buffer in-place.
+            cache.qwen4PooledIndexKeys = nil
+        }
         let (keys, blocks) = extend(
-            stored: cache.qwen4PooledIndexKeys,
-            storedBlocks: cache.qwen4PooledIndexBlocks,
+            stored: stored,
+            storedBlocks: storedBlocks,
             indexKeys: indexKeys,
             indexPositionIds: positions,
             compressRatio: compressRatio,
             indexKeyNorm: indexKeyNorm,
             applyIndexRope: applyIndexRope)
+        stored = nil
         cache.qwen4PooledIndexKeys = keys
         cache.qwen4PooledIndexBlocks = blocks
         if let keys {
@@ -1412,23 +1420,26 @@ enum Qwen4ExpIndexCapacity: Sendable {
         return nil
     }
 
-    static func appendTokens(buffer: MLXArray?, offset: Int, rows: MLXArray) -> MLXArray {
+    static func appendTokens(buffer: consuming MLXArray?, offset: Int, rows: MLXArray) -> MLXArray {
         precondition(rows.ndim == 3 && offset >= 0)
         let length = rows.dim(1)
         let end = offset + length
+        var owned = consume buffer
         var bank: MLXArray
-        if let buffer, buffer.dim(1) >= end {
-            bank = buffer
+        if let existing = owned, existing.dim(1) >= end {
+            owned = nil
+            bank = existing
         } else {
             let grown = growthCapacity(
-                current: buffer?.dim(1) ?? 0, needed: end,
+                current: owned?.dim(1) ?? 0, needed: end,
                 step: Qwen4ExpPooledIndex.tokenStep)
             Qwen4ExpQSAIndexGrowthMetrics.record(needed: end, capacity: grown)
             bank = MLXArray.zeros(
                 [rows.dim(0), grown, rows.dim(-1)], dtype: rows.dtype)
-            if let buffer, offset > 0 {
-                bank[0..., 0 ..< offset, 0...] = buffer[0..., 0 ..< offset, 0...]
+            if let existing = owned, offset > 0 {
+                bank[0..., 0 ..< offset, 0...] = existing[0..., 0 ..< offset, 0...]
             }
+            owned = nil
         }
         bank[0..., offset ..< end, 0...] = rows
         return bank
@@ -1460,30 +1471,33 @@ enum Qwen4ExpIndexCapacity: Sendable {
         return (stored, rows)
     }
 
-    static func appendPositions(buffer: MLXArray?, offset: Int, rows: MLXArray) -> MLXArray {
+    static func appendPositions(buffer: consuming MLXArray?, offset: Int, rows: MLXArray) -> MLXArray {
         precondition(offset >= 0)
         let length = rows.dim(-1)
         let end = offset + length
+        var owned = consume buffer
         var bank: MLXArray
-        if let buffer, buffer.dim(-1) >= end {
-            bank = buffer
+        if let existing = owned, existing.dim(-1) >= end {
+            owned = nil
+            bank = existing
         } else {
             let grown = growthCapacity(
-                current: buffer?.dim(-1) ?? 0, needed: end,
+                current: owned?.dim(-1) ?? 0, needed: end,
                 step: Qwen4ExpPooledIndex.tokenStep)
             if rows.ndim == 2 {
                 bank = MLXArray.zeros([rows.dim(0), grown], dtype: rows.dtype)
-                if let buffer, offset > 0 {
-                    bank[0..., 0 ..< offset] = buffer[0..., 0 ..< offset]
+                if let existing = owned, offset > 0 {
+                    bank[0..., 0 ..< offset] = existing[0..., 0 ..< offset]
                 }
             } else {
                 precondition(rows.ndim == 3)
                 bank = MLXArray.zeros(
                     [rows.dim(0), rows.dim(1), grown], dtype: rows.dtype)
-                if let buffer, offset > 0 {
-                    bank[0..., 0..., 0 ..< offset] = buffer[0..., 0..., 0 ..< offset]
+                if let existing = owned, offset > 0 {
+                    bank[0..., 0..., 0 ..< offset] = existing[0..., 0..., 0 ..< offset]
                 }
             }
+            owned = nil
         }
         if rows.ndim == 2 {
             bank[0..., offset ..< end] = rows
