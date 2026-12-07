@@ -1185,10 +1185,12 @@ extension MLXCBv2ServerEngine: MLXServerTelemetryProviding {
 
     public func telemetryHealthProbe() -> MLXServerEngineHealthProbe {
         guard let engine else { return MLXServerEngineHealthProbe() }
+        let steps = engine.stepTelemetry()
+        // Rows paused on a slow consumer are not a stall.
         return MLXServerEngineHealthProbe(
             isHealthy: engine.isHealthy,
-            activeRequests: engine.capacity().activeRequests,
-            lastStepProgressUptimeNanos: engine.stepTelemetry().lastStepProgressUptimeNanos)
+            activeRequests: steps.progressingRequests,
+            lastStepProgressUptimeNanos: steps.lastStepProgressUptimeNanos)
     }
 
     public func engineTelemetry() -> MLXServerEngineTelemetry {
