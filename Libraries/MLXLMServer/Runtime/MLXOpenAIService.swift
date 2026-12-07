@@ -36,7 +36,9 @@ public enum MLXOpenAIServiceError: Error, LocalizedError, Equatable, HTTPRespons
         case .responseNotFound:
             (status, code, message) = (.notFound, "response_not_found", "Response was not found.")
         case .modelNotFound(let requested):
-            (status, code, message) = (.notFound, "model_not_found", "Model '\(requested)' not found")
+            (status, code, message) = (
+                .notFound, "model_not_found", "Model '\(requested)' not found"
+            )
         case .responseFormatCutOffByMaxTokens:
             (status, code, message) = (
                 .unprocessableContent, "response_format_cut_off_by_max_tokens",

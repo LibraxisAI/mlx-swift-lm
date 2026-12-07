@@ -504,7 +504,6 @@ private struct ServerErrorMiddleware: RouterMiddleware {
 /// Requires `Authorization: Bearer <key>` or `x-api-key: <key>` on every route
 /// except OPTIONS and GET /health, /v1/health. Comparison is constant-time.
 struct ServerAPIKeyMiddleware: RouterMiddleware {
-    private static let apiKeyHeader = HTTPField.Name("x-api-key")!
     private let expected: [UInt8]
 
     init(apiKey: String) {
@@ -544,8 +543,9 @@ struct ServerAPIKeyMiddleware: RouterMiddleware {
                 matched = Self.constantTimeEquals(Array(token.utf8), expected) || matched
             }
         }
-        if let header = request.headers[Self.apiKeyHeader] {
-            let token = header.trimmingCharacters(in: .whitespaces)
+        // Hummingbird does not re-export HTTPField, so match the custom name by value.
+        for field in request.headers where field.name.canonicalName == "x-api-key" {
+            let token = field.value.trimmingCharacters(in: .whitespaces)
             matched = Self.constantTimeEquals(Array(token.utf8), expected) || matched
         }
         return matched
