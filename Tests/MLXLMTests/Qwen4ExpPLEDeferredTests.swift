@@ -7,6 +7,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 import XCTest
 
 @testable import MLXLLM
@@ -491,5 +492,46 @@ final class Qwen4ExpPLEDeferredTests: XCTestCase {
                 String(describing: error).contains("PLE shard 0 missing"),
                 "unexpected validation error: \(error)")
         }
+    }
+
+    func testResidentQuantizedDeferredGatherMatchesEagerBitForBit() throws {
+        var config = try flashNextTextConfig()
+        config.ngramVocabSizeBase = 64
+        config.makeNgramVocabSizeDivisibleBy = 32
+        config.splitNgramParts = 4
+        config.pleEmbedDim = 1024 // 16 heads * 64 headEmbedDim (groupSize=64)
+
+        let embedding = Qwen4ExpNGramEmbedding(
+            config, layerIndex: 1, pleIndex: 0, mmap: false)
+        // Quantize all resident shards to 4-bit bfloat16 affine QuantizedEmbedding (same as Qwen4 oQ4e).
+        embedding.ngramEmbedding.apply { $0.asType(.bfloat16) }
+        quantize(model: embedding.ngramEmbedding, groupSize: 64, bits: 4, mode: .affine)
+        eval(embedding.ngramEmbedding.parameters())
+
+        let tables = embedding.tables
+        let sampleIds: [[Int]] = [
+            (0 ..< tables.ngramHeads).map { h in
+                tables.headOffsets[h] + ((h * 13 + 5) % tables.headVocabSizes[h])
+            },
+            (0 ..< tables.ngramHeads).map { h in
+                tables.headOffsets[h] + ((h * 29 + 11) % tables.headVocabSizes[h])
+            },
+        ]
+        let flatIds = sampleIds.flatMap { $0 }
+
+        let eager = embedding.gather(ids: sampleIds)
+        eval(eager)
+
+        let deferred = try XCTUnwrap(
+            embedding.deferredGather(tokenRows: sampleIds.count),
+            "resident QuantizedEmbedding shards must activate zero-sync deferredGather")
+        deferred.fill(flatIds)
+        eval(deferred.values)
+
+        XCTAssertEqual(deferred.values.shape, eager.shape)
+        XCTAssertEqual(deferred.values.dtype, eager.dtype)
+        let eagerBits = eager.asType(.bfloat16).view(dtype: .uint16).asArray(UInt16.self)
+        let deferredBits = deferred.values.asType(.bfloat16).view(dtype: .uint16).asArray(UInt16.self)
+        XCTAssertEqual(deferredBits, eagerBits, "resident deferred PLE gather must be bit-identical to eager")
     }
 }
