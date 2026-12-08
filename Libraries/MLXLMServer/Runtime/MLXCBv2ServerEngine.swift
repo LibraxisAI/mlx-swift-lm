@@ -900,14 +900,27 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             let open = atomicTokenID(reasoning.startDelimiter, tokenizer: tokenizer),
             let close = atomicTokenID(reasoning.endDelimiter, tokenizer: tokenizer), open != close
         else { return nil }
+        let environment = ProcessInfo.processInfo.environment
         let requested: Int
         switch effort {
-        case "minimal": requested = 16
-        case "low": requested = 64
-        case "medium": requested = 256
-        case "high": requested = 1024
-        case "xhigh": requested = 2048
-        case "max": requested = 4096
+        case "minimal":
+            requested = Self.envBudget(
+                "MLX_SERVER_REASONING_BUDGET_MINIMAL", default: 64, environment: environment)
+        case "low":
+            requested = Self.envBudget(
+                "MLX_SERVER_REASONING_BUDGET_LOW", default: 256, environment: environment)
+        case "medium":
+            requested = Self.envBudget(
+                "MLX_SERVER_REASONING_BUDGET_MEDIUM", default: 512, environment: environment)
+        case "high":
+            requested = Self.envBudget(
+                "MLX_SERVER_REASONING_BUDGET_HIGH", default: 1024, environment: environment)
+        case "xhigh":
+            requested = Self.envBudget(
+                "MLX_SERVER_REASONING_BUDGET_XHIGH", default: 2048, environment: environment)
+        case "max":
+            requested = Self.envBudget(
+                "MLX_SERVER_REASONING_BUDGET_MAX", default: 4096, environment: environment)
         default: return nil
         }
         let tail = tokenizer.decode(
@@ -927,6 +940,16 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         if let configured { return configured }
         // Qwen4 uses these tags without declaring a hard-budget protocol.
         return model is any Qwen4ExpMTPTargeting ? QwenReasoningProtocol.tagged : nil
+    }
+
+    /// Env-overridable reasoning token budgets for CBv2 hard caps.
+    static func envBudget(
+        _ key: String, default defaultValue: Int, environment: [String: String]
+    ) -> Int {
+        guard let raw = environment[key], let value = Int(raw), value > 0 else {
+            return defaultValue
+        }
+        return value
     }
 
     private static func atomicTokenID(_ text: String, tokenizer: any Tokenizer) -> Int? {

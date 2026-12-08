@@ -67,7 +67,9 @@ struct ResponsesStreamWriter {
     }
 
     mutating func finish() throws -> OpenAIResponse {
-        let incomplete = toolCallCount == 0 && ["length", "content_filter"].contains(finishReason)
+        let incomplete =
+            toolCallCount == 0
+            && ["length", "content_filter", "repetition_loop"].contains(finishReason)
         if !incomplete, toolCallCount == 0 {
             try OpenAIResponseFormatSupport.validateStreamingContent(
                 response.outputText, for: request.text?.asResponseFormat())

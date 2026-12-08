@@ -254,6 +254,9 @@ public struct MLXOpenAIService: Sendable {
                 var reasoningParser = StreamingReasoningParser(
                     format: chatReasoningParser(for: request)
                 )
+                let reasoningBudget = Self.reasoningTokenBudget(
+                    effort: request.reasoning?.effort)
+                var streamedReasoning = ""
                 do {
                     continuation.yield(
                         try ServerSentEventEncoder.encode(
@@ -279,6 +282,14 @@ public struct MLXOpenAIService: Sendable {
                     )
 
                     func emitParsed(_ parsed: ParsedReasoning) throws {
+                        if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
+                            streamedReasoning += reasoning
+                            if Self.reasoningBudgetExceeded(
+                                text: streamedReasoning, budget: reasoningBudget)
+                            {
+                                generation.cancel()
+                            }
+                        }
                         let content = parsed.content.isEmpty ? nil : parsed.content
                         guard content != nil || parsed.reasoningContent != nil else { return }
                         if let content { structuredContent?.append(content) }
@@ -332,11 +343,12 @@ public struct MLXOpenAIService: Sendable {
                     }
                     for try await guardedEvent in generation.events {
                         try Task.checkCancellation()
-                        guard case .output(let event) = guardedEvent else {
-                            finishReason = "length"
+                        switch guardedEvent {
+                        case .limitReached(let reason):
+                            finishReason = Self.incompleteReason(for: reason).finishReason
                             continue
-                        }
-                        switch event {
+                        case .output(let event):
+                            switch event {
                         case .logprobs(let entries):
                             logprobs.append(entries)
                         case .content(let text):
@@ -396,6 +408,7 @@ public struct MLXOpenAIService: Sendable {
                             // engine's reason ("length"), as in OpenAI streams.
                             if finishReason != "tool_calls" || !openStreamedToolCalls.isEmpty {
                                 finishReason = info.stopReason
+                            }
                             }
                         }
                     }
@@ -494,11 +507,26 @@ public struct MLXOpenAIService: Sendable {
                 var parser = StreamingReasoningParser(format: reasoningParser)
                 var lastInfo: ServerGenerationInfo?
                 var guardStoppedGeneration = false
+                var guardStopReason: MLXServerGenerationGuard.StopReason?
+                var streamedReasoning = ""
                 var sentFrames = 0
+                let reasoningBudget = Self.reasoningTokenBudget(
+                    effort: request.reasoning?.effort)
 
                 func emit(_ frames: [String]) {
                     sentFrames += frames.count
                     for frame in frames { continuation.yield(frame) }
+                }
+
+                func note(_ parsed: ParsedReasoning) {
+                    if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
+                        streamedReasoning += reasoning
+                        if Self.reasoningBudgetExceeded(
+                            text: streamedReasoning, budget: reasoningBudget)
+                        {
+                            generation.cancel()
+                        }
+                    }
                 }
 
                 do {
@@ -506,49 +534,80 @@ public struct MLXOpenAIService: Sendable {
                     emit(writer.takeFrames())
                     for try await guardedEvent in generation.events {
                         try Task.checkCancellation()
-                        guard case .output(let event) = guardedEvent else {
+                        switch guardedEvent {
+                        case .limitReached(let reason):
                             guardStoppedGeneration = true
+                            guardStopReason = reason
                             continue
-                        }
-                        switch event {
-                        case .logprobs: break
-                        case .content(let text):
-                            for parsed in parser.parse(text) { try writer.append(parsed) }
-                        case .parsed(let parsed):
-                            try writer.append(parsed)
-                        case .toolCall(let call):
-                            for parsed in parser.finish() { try writer.append(parsed) }
-                            try writer.append(call)
-                        case .toolCallDelta(let delta):
-                            // Not requested on this surface; keep whole calls.
-                            if let call = delta.completed {
-                                for parsed in parser.finish() { try writer.append(parsed) }
+                        case .output(let event):
+                            switch event {
+                            case .logprobs: break
+                            case .content(let text):
+                                for parsed in parser.parse(text) {
+                                    note(parsed)
+                                    try writer.append(parsed)
+                                }
+                            case .parsed(let parsed):
+                                note(parsed)
+                                try writer.append(parsed)
+                            case .toolCall(let call):
+                                for parsed in parser.finish() {
+                                    note(parsed)
+                                    try writer.append(parsed)
+                                }
                                 try writer.append(call)
+                            case .toolCallDelta(let delta):
+                                // Not requested on this surface; keep whole calls.
+                                if let call = delta.completed {
+                                    for parsed in parser.finish() {
+                                        note(parsed)
+                                        try writer.append(parsed)
+                                    }
+                                    try writer.append(call)
+                                }
+                            case .info(let info):
+                                var resolved = info
+                                if (resolved.reasoningTokens ?? 0) == 0 {
+                                    resolved.reasoningTokens = Self.estimatedReasoningTokens(
+                                        from: streamedReasoning,
+                                        completionTokens: resolved.completionTokens)
+                                }
+                                lastInfo = resolved
+                                writer.update(resolved)
                             }
-                        case .info(let info):
-                            lastInfo = info
-                            writer.update(info)
+                            emit(writer.takeFrames())
                         }
-                        emit(writer.takeFrames())
                     }
                     try Task.checkCancellation()
-                    for parsed in parser.finish() { try writer.append(parsed) }
+                    for parsed in parser.finish() {
+                        note(parsed)
+                        try writer.append(parsed)
+                    }
+                    let incompleteReason = Self.incompleteReason(for: guardStopReason)
                     if guardStoppedGeneration {
                         var info =
                             lastInfo
                             ?? .init(
                                 promptTokens: 0, completionTokens: 0, promptTime: 0,
-                                generationTime: 0, stopReason: "length")
-                        info.stopReason = "length"
+                                generationTime: 0, stopReason: incompleteReason.finishReason)
+                        info.stopReason = incompleteReason.finishReason
+                        if (info.reasoningTokens ?? 0) == 0 {
+                            info.reasoningTokens = Self.estimatedReasoningTokens(
+                                from: streamedReasoning,
+                                completionTokens: info.completionTokens)
+                        }
                         writer.update(info)
                     }
                     var response = try writer.finish()
                     var frames = writer.takeFrames()
                     if guardStoppedGeneration {
                         // Keep item framing and finalize the response as incomplete even after a tool call.
+                        // Repetition must never surface as response.completed.
                         response.status = .incomplete
-                        response.incompleteDetails = .init(reason: "max_output_tokens")
-                        if lastInfo == nil { response.usage = nil }
+                        response.incompleteDetails = .init(reason: incompleteReason.detailReason)
+                        if lastInfo == nil, guardStopReason != .repetition {
+                            response.usage = nil
+                        }
                         let event = GuardedResponseTerminalEvent(
                             sequence_number: sentFrames + frames.count - 1, response: response)
                         frames[frames.count - 1] =
@@ -697,54 +756,74 @@ public struct MLXOpenAIService: Sendable {
             engine: activeEngine, request: generationRequest)
         defer { generation.cancel() }
         var output = CollectedChatOutput()
+        let reasoningBudget = Self.reasoningTokenBudget(effort: request.reasoning?.effort)
+        var budgetParser = StreamingReasoningParser(format: chatReasoningParser(for: request))
+        var budgetReasoning = ""
 
         for try await guardedEvent in generation.events {
             try Task.checkCancellation()
-            guard case .output(let event) = guardedEvent else {
+            switch guardedEvent {
+            case .limitReached(let reason):
                 output.guardStoppedGeneration = true
-                output.finishReason = "length"
+                output.finishReason = Self.incompleteReason(for: reason).finishReason
                 continue
-            }
-            switch event {
-            case .logprobs(let entries):
-                output.logprobs.append(entries)
-            case .content(let text):
-                output.content += text
-            case .parsed(let parsed):
-                output.hasNativeChannels = true
-                output.content += parsed.content
-                output.nativeReasoning += parsed.reasoningContent ?? ""
-            case .toolCall(let toolCall):
-                if request.parallelToolCalls == false,
-                    !output.toolCalls.isEmpty
-                {
-                    throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
-                }
-                output.toolCalls.append(
-                    try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
-                )
-                output.finishReason = "tool_calls"
-            case .toolCallDelta(let delta):
-                // Not requested on this surface; keep whole calls.
-                guard let toolCall = delta.completed else { continue }
-                if request.parallelToolCalls == false,
-                    !output.toolCalls.isEmpty
-                {
-                    throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
-                }
-                output.toolCalls.append(
-                    try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
-                )
-                output.finishReason = "tool_calls"
-            case .info(let info):
-                output.usage = .init(
-                    promptTokens: info.promptTokens,
-                    completionTokens: info.completionTokens,
-                    cachedPromptTokens: info.cachedPromptTokens
-                )
-                output.reasoningTokens = info.reasoningTokens
-                if output.finishReason != "tool_calls" {
-                    output.finishReason = info.stopReason
+            case .output(let event):
+                switch event {
+                case .logprobs(let entries):
+                    output.logprobs.append(entries)
+                case .content(let text):
+                    output.content += text
+                    for parsed in budgetParser.parse(text) {
+                        if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
+                            budgetReasoning += reasoning
+                        }
+                    }
+                    if Self.reasoningBudgetExceeded(
+                        text: budgetReasoning, budget: reasoningBudget)
+                    {
+                        generation.cancel()
+                    }
+                case .parsed(let parsed):
+                    output.hasNativeChannels = true
+                    output.content += parsed.content
+                    output.nativeReasoning += parsed.reasoningContent ?? ""
+                    if Self.reasoningBudgetExceeded(
+                        text: output.nativeReasoning, budget: reasoningBudget)
+                    {
+                        generation.cancel()
+                    }
+                case .toolCall(let toolCall):
+                    if request.parallelToolCalls == false,
+                        !output.toolCalls.isEmpty
+                    {
+                        throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
+                    }
+                    output.toolCalls.append(
+                        try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
+                    )
+                    output.finishReason = "tool_calls"
+                case .toolCallDelta(let delta):
+                    // Not requested on this surface; keep whole calls.
+                    guard let toolCall = delta.completed else { continue }
+                    if request.parallelToolCalls == false,
+                        !output.toolCalls.isEmpty
+                    {
+                        throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
+                    }
+                    output.toolCalls.append(
+                        try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
+                    )
+                    output.finishReason = "tool_calls"
+                case .info(let info):
+                    output.usage = .init(
+                        promptTokens: info.promptTokens,
+                        completionTokens: info.completionTokens,
+                        cachedPromptTokens: info.cachedPromptTokens
+                    )
+                    output.reasoningTokens = info.reasoningTokens
+                    if output.finishReason != "tool_calls" {
+                        output.finishReason = info.stopReason
+                    }
                 }
             }
         }
@@ -808,7 +887,7 @@ public struct MLXOpenAIService: Sendable {
         let incomplete =
             output.guardStoppedGeneration
             || (output.toolCalls.isEmpty
-                && ["length", "content_filter"].contains(output.finishReason))
+                && ["length", "content_filter", "repetition_loop"].contains(output.finishReason))
         let content: String
         if output.toolCalls.isEmpty, !incomplete {
             content = try OpenAIResponseFormatSupport.normalizedContent(
@@ -827,6 +906,21 @@ public struct MLXOpenAIService: Sendable {
             outputItems.append(.functionCall(id: idProvider("fc"), toolCall: toolCall))
         }
 
+        let completionTokens = output.usage?.completionTokens ?? 0
+        let reasoningTokens =
+            (output.reasoningTokens ?? 0) > 0
+            ? output.reasoningTokens
+            : Self.estimatedReasoningTokens(
+                from: parsed.reasoningContent ?? "",
+                completionTokens: completionTokens)
+        let incompleteDetailReason: String = {
+            switch output.finishReason {
+            case "length": return "max_output_tokens"
+            case "repetition_loop": return "repetition_loop"
+            default: return output.finishReason
+            }
+        }()
+
         var response = OpenAIResponse(
             id: idProvider("resp"),
             status: incomplete ? .incomplete : .completed,
@@ -838,14 +932,11 @@ public struct MLXOpenAIService: Sendable {
                     inputTokens: $0.promptTokens,
                     outputTokens: $0.completionTokens,
                     cachedInputTokens: $0.promptTokensDetails?.cachedTokens,
-                    reasoningTokens: output.reasoningTokens
+                    reasoningTokens: reasoningTokens
                 )
             },
             metadata: request.metadata,
-            incompleteDetails: incomplete
-                ? .init(
-                    reason: output.finishReason == "length"
-                        ? "max_output_tokens" : output.finishReason) : nil
+            incompleteDetails: incomplete ? .init(reason: incompleteDetailReason) : nil
         )
         response.setToolConfiguration(from: request)
         return response
@@ -903,5 +994,61 @@ public struct MLXOpenAIService: Sendable {
                 reasoningContent: output.nativeReasoning.isEmpty ? nil : output.nativeReasoning)
         }
         return ReasoningParser(format: responseReasoningParser(for: request)).parse(output.content)
+    }
+
+    struct IncompleteReasonMapping: Sendable {
+        let finishReason: String
+        let detailReason: String
+    }
+
+    /// Maps a generation-guard stop into chat `finish_reason` and Responses
+    /// `incomplete_details.reason`. Repetition must never look like a normal
+    /// length/deadline stop.
+    static func incompleteReason(
+        for stop: MLXServerGenerationGuard.StopReason?
+    ) -> IncompleteReasonMapping {
+        switch stop {
+        case .repetition:
+            return .init(finishReason: "repetition_loop", detailReason: "repetition_loop")
+        case .deadline, .none:
+            return .init(finishReason: "length", detailReason: "max_output_tokens")
+        }
+    }
+
+    /// Service-layer estimate when the engine did not report reasoning tokens.
+    /// Uses a conservative ~4 UTF-8 bytes/token heuristic, capped by completion.
+    static func estimatedReasoningTokens(from text: String, completionTokens: Int) -> Int? {
+        guard !text.isEmpty else { return nil }
+        let estimate = max(1, (text.utf8.count + 3) / 4)
+        if completionTokens > 0 {
+            return min(estimate, completionTokens)
+        }
+        return estimate
+    }
+
+    /// Soft reasoning token budget for `none` / `minimal` / `low`. Higher
+    /// efforts stay unbounded at this layer (engine hard budgets still apply).
+    static func reasoningTokenBudget(
+        effort: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int? {
+        switch effort?.lowercased() {
+        case "none":
+            return 0
+        case "minimal":
+            return MLXCBv2ServerEngine.envBudget(
+                "MLX_SERVER_REASONING_BUDGET_MINIMAL", default: 64, environment: environment)
+        case "low":
+            return MLXCBv2ServerEngine.envBudget(
+                "MLX_SERVER_REASONING_BUDGET_LOW", default: 256, environment: environment)
+        default:
+            return nil
+        }
+    }
+
+    static func reasoningBudgetExceeded(text: String, budget: Int?) -> Bool {
+        guard let budget else { return false }
+        let estimate = estimatedReasoningTokens(from: text, completionTokens: 0) ?? 0
+        return estimate > budget
     }
 }
