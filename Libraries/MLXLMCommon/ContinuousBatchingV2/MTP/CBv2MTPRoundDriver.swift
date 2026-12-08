@@ -539,7 +539,13 @@ final class CBv2MTPRoundDriver {
             controllerDecision, plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate)
         guard plannedDecodeRows > 0 else { return }
         metricsLock.lock()
-        metrics.selectedDepth = planDecision.depth
+        // Keep configured fixed speculative depth visible in telemetry even
+        // during seed/prefill steps where canSpeculate is false (depth 0).
+        if planDecision.depth > 0 || (config.fixedDraftTokens ?? 0) == 0 {
+            metrics.selectedDepth = planDecision.depth
+        } else if let fixed = config.fixedDraftTokens {
+            metrics.selectedDepth = fixed
+        }
         metrics.decodeRowBucket = planDecision.decodeRowBucket
         metrics.depthSelections[planDecision.depth, default: 0] += 1
         metrics.controllerFallbacks[planDecision.reason, default: 0] += 1
