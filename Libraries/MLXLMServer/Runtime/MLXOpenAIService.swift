@@ -284,11 +284,6 @@ public struct MLXOpenAIService: Sendable {
                     func emitParsed(_ parsed: ParsedReasoning) throws {
                         if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
                             streamedReasoning += reasoning
-                            if Self.reasoningBudgetExceeded(
-                                text: streamedReasoning, budget: reasoningBudget)
-                            {
-                                generation.cancel()
-                            }
                         }
                         let content = parsed.content.isEmpty ? nil : parsed.content
                         guard content != nil || parsed.reasoningContent != nil else { return }
@@ -521,11 +516,6 @@ public struct MLXOpenAIService: Sendable {
                 func note(_ parsed: ParsedReasoning) {
                     if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
                         streamedReasoning += reasoning
-                        if Self.reasoningBudgetExceeded(
-                            text: streamedReasoning, budget: reasoningBudget)
-                        {
-                            generation.cancel()
-                        }
                     }
                 }
 
@@ -778,20 +768,10 @@ public struct MLXOpenAIService: Sendable {
                             budgetReasoning += reasoning
                         }
                     }
-                    if Self.reasoningBudgetExceeded(
-                        text: budgetReasoning, budget: reasoningBudget)
-                    {
-                        generation.cancel()
-                    }
                 case .parsed(let parsed):
                     output.hasNativeChannels = true
                     output.content += parsed.content
                     output.nativeReasoning += parsed.reasoningContent ?? ""
-                    if Self.reasoningBudgetExceeded(
-                        text: output.nativeReasoning, budget: reasoningBudget)
-                    {
-                        generation.cancel()
-                    }
                 case .toolCall(let toolCall):
                     if request.parallelToolCalls == false,
                         !output.toolCalls.isEmpty
