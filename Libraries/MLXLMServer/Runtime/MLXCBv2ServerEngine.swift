@@ -687,6 +687,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
     private static func hooks(for model: any LanguageModel) -> Hooks? {
         if let model = model as? Gemma4TextModel { return Hooks(model) }
+        if let model = model as? MLXLLM.Gemma4Model { return Hooks(model.textModel) }
+        if let model = model as? MLXVLM.Gemma4 { return Hooks(model.textModel) }
         if let model = model as? Inkling2VLM { return Hooks(model) }
         if let model = model as? Inkling2Model { return Hooks(model) }
         if let model = model as? Qwen35Model { return Hooks(model) }
