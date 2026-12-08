@@ -673,7 +673,11 @@ final class CBv2MTPRoundDriver {
             depth: newDepth, decodeRowBucket: planDecision.decodeRowBucket,
             reason: reason, isExploration: false)
         metricsLock.lock()
-        metrics.selectedDepth = newDepth
+        // Keep configured fixed speculative depth visible in telemetry even
+        // when the final request-tail step clamps to depth 0.
+        if newDepth > 0 || (config.fixedDraftTokens ?? 0) == 0 {
+            metrics.selectedDepth = newDepth
+        }
         if let count = metrics.depthSelections[oldDepth], count > 0 {
             if count == 1 {
                 metrics.depthSelections.removeValue(forKey: oldDepth)
