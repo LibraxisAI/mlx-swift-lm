@@ -129,10 +129,7 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
             guard canCompile else { return (nil, retired) }
             if let entry { return (entry.forward, retired) }
             let weights = Gemma4WeakFeedforwardState(owner)
-            // Token-local MoE FFN: allow B (and small width) to vary so c=1…16
-            // decode reuses one trace instead of re-building graph_build_ms on
-            // every concurrency change. Numerics stay identical to eager.
-            let created = compile(inputs: [weights], shapeless: true) {
+            let created = compile(inputs: [weights], shapeless: false) {
                 [weak owner] (input: MLXArray) -> MLXArray in
                 guard let owner else {
                     preconditionFailure("Gemma feed-forward trace outlived its decoder")
