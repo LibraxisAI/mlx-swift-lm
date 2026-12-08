@@ -499,7 +499,6 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 tokenConstraint: nil,
                 reasoningBudget: Self.reasoningBudget(
                     effort: effort,
-                    reasoningParser: request.reasoningParser,
                     configuration: context.configuration,
                     tokenizer: context.tokenizer,
                     promptTokens: promptTokens,
@@ -891,27 +890,13 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
     private static func reasoningBudget(
         effort: String?,
-        reasoningParser: ReasoningParserFormat? = nil,
         configuration: ModelConfiguration,
         tokenizer: any Tokenizer,
         promptTokens: [Int],
         maxTokens: Int
     ) -> CBv2ReasoningBudget? {
-        let reasoning: ReasoningConfig?
-        if let configured = configuration.reasoningConfig {
-            reasoning = configured
-        } else if reasoningParser == .gemma4 {
-            reasoning = ReasoningConfig(
-                startDelimiter: "<|channel>",
-                endDelimiter: "<channel|>",
-                promptStrategy: .alwaysOn,
-                isSpecialToken: true
-            )
-        } else {
-            reasoning = nil
-        }
         guard let effort, effort != "none", maxTokens > 2,
-            let reasoning,
+            let reasoning = configuration.reasoningConfig,
             let open = atomicTokenID(reasoning.startDelimiter, tokenizer: tokenizer),
             let close = atomicTokenID(reasoning.endDelimiter, tokenizer: tokenizer), open != close
         else { return nil }
