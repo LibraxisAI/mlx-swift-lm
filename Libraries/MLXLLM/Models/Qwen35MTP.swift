@@ -717,6 +717,7 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
 
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
+        assistant.mtp.train(false)
         eval(assistant.mtp)
         return assistant
     }
@@ -771,6 +772,7 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
         }
         // format=mlx already contains converted RMSNorm weights; never add 1.
         try assistant.mtp.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+        assistant.mtp.train(false)
         eval(assistant.mtp)
         return assistant
     }
