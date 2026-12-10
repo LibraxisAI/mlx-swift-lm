@@ -81,9 +81,9 @@ let package = Package(
         // source compile of swift-syntax.
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "602.0.0" ..< "604.0.0"),
         .package(url: "https://github.com/hummingbird-project/hummingbird.git", from: "2.23.0"),
-        .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "0.9.0"),
+        .package(url: "https://github.com/huggingface/swift-huggingface.git", "0.9.0" ..< "2.0.0"),
         .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.2"),
-        .package(url: "https://github.com/huggingface/swift-jinja.git", exact: "2.3.6"),
+        .package(url: "https://github.com/huggingface/swift-jinja.git", exact: "2.4.2"),
     ],
     targets: [
         .target(
