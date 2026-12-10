@@ -15,16 +15,31 @@ public enum MLXWhisperServerEngineError: Error, LocalizedError, Equatable, HTTPR
     /// The uploaded bytes are not audio the decoder can read. Fixed text: it
     /// names no file path and no request content.
     case undecodableAudio
+    case diarizationNotConfigured
 
-    public var status: HTTPResponse.Status { .badRequest }
+    public var status: HTTPResponse.Status {
+        switch self {
+        case .undecodableAudio: .badRequest
+        case .diarizationNotConfigured: .notImplemented
+        }
+    }
 
     public var errorDescription: String? {
-        "The audio file could not be decoded. Send WAV, MP3, M4A, FLAC or CAF audio."
+        switch self {
+        case .undecodableAudio:
+            "The audio file could not be decoded. Send WAV, MP3, M4A, FLAC or CAF audio."
+        case .diarizationNotConfigured:
+            "Swift STT diarization requires a configured Sortformer model."
+        }
     }
 
     public func response(from request: Request, context: some RequestContext) throws -> Response {
         var response = try context.responseEncoder.encode(
-            OpenAIErrorResponse(message: localizedDescription, type: "invalid_request_error"),
+            OpenAIErrorResponse(
+                message: localizedDescription,
+                type: self == .undecodableAudio ? "invalid_request_error" : "unsupported_endpoint",
+                code: self == .diarizationNotConfigured ? "diarization_not_configured" : nil
+            ),
             from: request, context: context)
         response.status = status
         return response
@@ -34,10 +49,16 @@ public enum MLXWhisperServerEngineError: Error, LocalizedError, Equatable, HTTPR
 public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
     private let modelID: String
     private let engine: WhisperEngine
+    private let diarizer: MLXSortformerDiarizer?
 
     public init(modelID: String, engine: WhisperEngine) {
+        self.init(modelID: modelID, engine: engine, diarizer: nil)
+    }
+
+    init(modelID: String, engine: WhisperEngine, diarizer: MLXSortformerDiarizer?) {
         self.modelID = modelID
         self.engine = engine
+        self.diarizer = diarizer
     }
 
     public func availableModels() async throws -> [MLXServerModel] {
@@ -47,6 +68,16 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
     public func createTranscription(request: OpenAITranscriptionRequest) async throws
         -> OpenAITranscriptionResponse
     {
+        let requestDiarizer: MLXSortformerDiarizer?
+        if request.wantsDiarization {
+            guard let diarizer else {
+                throw MLXWhisperServerEngineError.diarizationNotConfigured
+            }
+            requestDiarizer = diarizer
+        } else {
+            requestDiarizer = nil
+        }
+
         let totalClock = ContinuousClock()
         let totalStart = totalClock.now
 
@@ -66,7 +97,7 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
         }
         let decodeMs = Self.milliseconds(totalClock.now - decodeStart)
 
-        let alignWords = request.timestampGranularities.contains("word")
+        let alignWords = request.wantsDiarization || request.timestampGranularities.contains("word")
         let hotwords = request.hotwords.map { WhisperHotword(term: $0, boost: 1.5) }
         let options = WhisperTranscriptionOptions(
             language: request.language,
@@ -81,6 +112,7 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
         let result = try await engine.transcribe(pcm16kMono: pcm, options: options)
         let inferMs = Self.milliseconds(totalClock.now - inferStart)
         await engine.releaseMetalCache()
+        let speakerTimeline = try await requestDiarizer?.diarize(pcm16kMono: pcm)
 
         let resolvedLanguage = result.detectedLanguage ?? request.language ?? ""
         let mappedSegments: [OpenAITranscriptionSegment] = result.segments.enumerated().map {
@@ -99,7 +131,8 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
                         startMs: Self.millis(fromSeconds: word.start),
                         endMs: Self.millis(fromSeconds: word.end),
                         probability: word.probability,
-                        timingSource: word.timingSource
+                        timingSource: word.timingSource,
+                        speaker: speakerTimeline?.speaker(start: wStart, end: wEnd)
                     )
                 }
                 : nil
@@ -116,7 +149,8 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
                 compressionRatio: segment.compressionRatio,
                 temperature: segment.temperature,
                 qualityFlags: segment.qualityFlags.isEmpty ? nil : segment.qualityFlags,
-                words: segmentWords
+                words: segmentWords,
+                speaker: speakerTimeline?.speaker(start: startRounded, end: endRounded)
             )
         }
 
@@ -185,7 +219,9 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
                 generationTokens: result.generationTokens,
                 peakMemoryBytes: result.peakMemoryBytes
             ),
-            meta: meta
+            meta: meta,
+            speakers: speakerTimeline?.speakers,
+            diarization: speakerTimeline?.diarization
         )
     }
 

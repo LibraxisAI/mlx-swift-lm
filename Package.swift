@@ -84,6 +84,9 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-huggingface.git", "0.9.0" ..< "2.0.0"),
         .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.2"),
         .package(url: "https://github.com/huggingface/swift-jinja.git", exact: "2.4.2"),
+        .package(
+            url: "https://github.com/LibraxisAI/mlx-audio-swift.git",
+            revision: "09ff3feeac7830d7b822a10fc7c1f30a891da4d7"),
     ],
     targets: [
         .target(
@@ -174,6 +177,7 @@ let package = Package(
                 "MLXHuggingFace",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
                 .product(name: "Jinja", package: "swift-jinja"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
                 .product(name: "Tokenizers", package: "swift-transformers"),

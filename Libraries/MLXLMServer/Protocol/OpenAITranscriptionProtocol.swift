@@ -4,6 +4,7 @@ import Foundation
 public enum OpenAITranscriptionResponseFormat: String, Codable, Sendable, Equatable {
     case json = "json"
     case verboseJSON = "verbose_json"
+    case diarizedJSON = "diarized_json"
     case text = "text"
 }
 
@@ -27,6 +28,9 @@ public struct OpenAITranscriptionRequest: Sendable, Equatable {
     public var timestampGranularities: [String]
     /// Optional hotword boost terms parsed from `hotwords`.
     public var hotwords: [String]
+    public var diarize: Bool
+
+    var wantsDiarization: Bool { diarize || responseFormat == .diarizedJSON }
 
     public init(
         fileData: Data,
@@ -37,7 +41,8 @@ public struct OpenAITranscriptionRequest: Sendable, Equatable {
         responseFormat: OpenAITranscriptionResponseFormat = .json,
         temperature: Float = 0.0,
         timestampGranularities: [String] = [],
-        hotwords: [String] = []
+        hotwords: [String] = [],
+        diarize: Bool = false
     ) {
         self.fileData = fileData
         self.filename = filename
@@ -48,6 +53,7 @@ public struct OpenAITranscriptionRequest: Sendable, Equatable {
         self.temperature = temperature
         self.timestampGranularities = timestampGranularities
         self.hotwords = hotwords
+        self.diarize = diarize
     }
 }
 
@@ -59,6 +65,7 @@ public struct OpenAITranscriptionWord: Codable, Sendable, Equatable {
     public var endMs: Int
     public var probability: Double?
     public var timingSource: String
+    public var speaker: String?
 
     private enum CodingKeys: String, CodingKey {
         case word
@@ -68,6 +75,7 @@ public struct OpenAITranscriptionWord: Codable, Sendable, Equatable {
         case endMs = "end_ms"
         case probability
         case timingSource = "timing_source"
+        case speaker
     }
 
     public init(
@@ -77,7 +85,8 @@ public struct OpenAITranscriptionWord: Codable, Sendable, Equatable {
         startMs: Int? = nil,
         endMs: Int? = nil,
         probability: Double? = nil,
-        timingSource: String
+        timingSource: String,
+        speaker: String? = nil
     ) {
         self.word = word
         self.start = start
@@ -86,6 +95,7 @@ public struct OpenAITranscriptionWord: Codable, Sendable, Equatable {
         self.endMs = endMs ?? max(self.startMs, Int((end * 1000.0).rounded()))
         self.probability = probability.flatMap { $0.isFinite ? $0 : nil }
         self.timingSource = timingSource
+        self.speaker = speaker
     }
 }
 
@@ -103,6 +113,7 @@ public struct OpenAITranscriptionSegment: Codable, Sendable, Equatable {
     public var temperature: Double?
     public var qualityFlags: [String]?
     public var words: [OpenAITranscriptionWord]?
+    public var speaker: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -118,6 +129,7 @@ public struct OpenAITranscriptionSegment: Codable, Sendable, Equatable {
         case temperature
         case qualityFlags = "quality_flags"
         case words
+        case speaker
     }
 
     public init(
@@ -133,7 +145,8 @@ public struct OpenAITranscriptionSegment: Codable, Sendable, Equatable {
         compressionRatio: Double? = nil,
         temperature: Double? = nil,
         qualityFlags: [String]? = nil,
-        words: [OpenAITranscriptionWord]? = nil
+        words: [OpenAITranscriptionWord]? = nil,
+        speaker: String? = nil
     ) {
         self.id = id
         self.start = start
@@ -148,6 +161,7 @@ public struct OpenAITranscriptionSegment: Codable, Sendable, Equatable {
         self.temperature = temperature.flatMap { $0.isFinite ? $0 : nil }
         self.qualityFlags = qualityFlags
         self.words = words
+        self.speaker = speaker
     }
 
     public func encode(to encoder: Swift.Encoder) throws {
@@ -167,6 +181,7 @@ public struct OpenAITranscriptionSegment: Codable, Sendable, Equatable {
             try c.encode(qualityFlags, forKey: .qualityFlags)
         }
         try c.encodeIfPresent(words, forKey: .words)
+        try c.encodeIfPresent(speaker, forKey: .speaker)
     }
 }
 
@@ -423,12 +438,31 @@ public struct OpenAITranscriptionUsage: Codable, Sendable, Equatable {
     }
 }
 
+public struct OpenAITranscriptionDiarization: Codable, Sendable, Equatable {
+    public struct Turn: Codable, Sendable, Equatable {
+        public var speaker: String
+        public var start: Double
+        public var end: Double
+    }
+
+    public var engine: String
+    public var turns: [Turn]
+}
+
 /// Body of a `response_format=json` transcription.
 public struct OpenAITranscriptionJSONResponse: Codable, Sendable, Equatable {
     public var text: String
+    public var speakers: [String]?
+    public var diarization: OpenAITranscriptionDiarization?
 
-    public init(text: String) {
+    public init(
+        text: String,
+        speakers: [String]? = nil,
+        diarization: OpenAITranscriptionDiarization? = nil
+    ) {
         self.text = text
+        self.speakers = speakers
+        self.diarization = diarization
     }
 }
 
@@ -442,6 +476,8 @@ public struct OpenAITranscriptionVerboseResponse: Codable, Sendable, Equatable {
     public var words: [OpenAITranscriptionWord]?
     public var usage: OpenAITranscriptionUsage
     public var meta: OpenAITranscriptionMeta?
+    public var speakers: [String]?
+    public var diarization: OpenAITranscriptionDiarization?
 
     public init(
         task: String = "transcribe",
@@ -451,7 +487,9 @@ public struct OpenAITranscriptionVerboseResponse: Codable, Sendable, Equatable {
         segments: [OpenAITranscriptionSegment],
         words: [OpenAITranscriptionWord]? = nil,
         usage: OpenAITranscriptionUsage,
-        meta: OpenAITranscriptionMeta? = nil
+        meta: OpenAITranscriptionMeta? = nil,
+        speakers: [String]? = nil,
+        diarization: OpenAITranscriptionDiarization? = nil
     ) {
         self.task = task
         self.language = language
@@ -461,6 +499,8 @@ public struct OpenAITranscriptionVerboseResponse: Codable, Sendable, Equatable {
         self.words = words
         self.usage = usage
         self.meta = meta
+        self.speakers = speakers
+        self.diarization = diarization
     }
 }
 
@@ -474,6 +514,8 @@ public struct OpenAITranscriptionResponse: Sendable, Equatable {
     public var words: [OpenAITranscriptionWord]?
     public var usage: OpenAITranscriptionUsage
     public var meta: OpenAITranscriptionMeta?
+    public var speakers: [String]?
+    public var diarization: OpenAITranscriptionDiarization?
 
     public init(
         responseFormat: OpenAITranscriptionResponseFormat,
@@ -483,7 +525,9 @@ public struct OpenAITranscriptionResponse: Sendable, Equatable {
         segments: [OpenAITranscriptionSegment],
         words: [OpenAITranscriptionWord]? = nil,
         usage: OpenAITranscriptionUsage,
-        meta: OpenAITranscriptionMeta? = nil
+        meta: OpenAITranscriptionMeta? = nil,
+        speakers: [String]? = nil,
+        diarization: OpenAITranscriptionDiarization? = nil
     ) {
         self.responseFormat = responseFormat
         self.text = text
@@ -493,10 +537,12 @@ public struct OpenAITranscriptionResponse: Sendable, Equatable {
         self.words = words
         self.usage = usage
         self.meta = meta
+        self.speakers = speakers
+        self.diarization = diarization
     }
 
     public func jsonResponse() -> OpenAITranscriptionJSONResponse {
-        .init(text: text)
+        .init(text: text, speakers: speakers, diarization: diarization)
     }
 
     public func verboseResponse() -> OpenAITranscriptionVerboseResponse {
@@ -507,7 +553,9 @@ public struct OpenAITranscriptionResponse: Sendable, Equatable {
             segments: segments,
             words: words,
             usage: usage,
-            meta: meta
+            meta: meta,
+            speakers: speakers,
+            diarization: diarization
         )
     }
 }

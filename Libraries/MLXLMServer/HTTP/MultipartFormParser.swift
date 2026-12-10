@@ -178,7 +178,8 @@ public enum MultipartFormParser {
         if let raw = try textField("response_format", in: parts) {
             guard let format = OpenAITranscriptionResponseFormat(rawValue: raw) else {
                 throw MultipartFormError.invalidField(
-                    name: "response_format", reason: "use json, verbose_json or text")
+                    name: "response_format", reason: "use json, verbose_json, diarized_json or text"
+                )
             }
             request.responseFormat = format
         }
@@ -194,6 +195,24 @@ public enum MultipartFormParser {
         if let raw = try textField("stream", in: parts), raw.lowercased() == "true" {
             throw MultipartFormError.invalidField(
                 name: "stream", reason: "streaming transcriptions are not supported")
+        }
+        if let raw = try textField("diarize", in: parts) {
+            switch raw.lowercased() {
+            case "true", "1":
+                request.diarize = true
+            case "false", "0":
+                break
+            default:
+                throw MultipartFormError.invalidField(
+                    name: "diarize", reason: "use true or false")
+            }
+        }
+        for field in [
+            "num_speakers", "min_speakers", "max_speakers",
+            "known_speaker_names", "known_speaker_references",
+        ] where parts.contains(where: { $0.name == field }) {
+            throw MultipartFormError.invalidField(
+                name: field, reason: "Sortformer supports automatic anonymous speaker detection")
         }
         request.timestampGranularities = try timestampGranularitiesField(in: parts)
         request.hotwords = try hotwordsField(in: parts)

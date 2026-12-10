@@ -40,6 +40,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var reasoningParser: ReasoningParserFormat?
     public var embeddingModel: String?
     public var whisperModel: String?
+    public var sortformerModelDirectory: String?
     public var servedModelName: String?
     public var batchV2: Bool
     public var maxConcurrency: Int?
@@ -63,6 +64,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         reasoningParser: ReasoningParserFormat? = nil,
         embeddingModel: String? = nil,
         whisperModel: String? = nil,
+        sortformerModelDirectory: String? = nil,
         servedModelName: String? = nil,
         batchV2: Bool = false,
         maxConcurrency: Int? = nil,
@@ -82,6 +84,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         self.reasoningParser = reasoningParser
         self.embeddingModel = embeddingModel
         self.whisperModel = whisperModel
+        self.sortformerModelDirectory = sortformerModelDirectory
         self.servedModelName = servedModelName
         self.batchV2 = batchV2
         self.maxConcurrency = maxConcurrency
@@ -110,6 +113,7 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
     case invalidMTPMode(String, String)
     case invalidMTPMaxDraft(String, String)
     case emptyServedModelName
+    case sortformerRequiresWhisper
 
     public var errorDescription: String? {
         switch self {
@@ -131,6 +135,8 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
             return "\(option) requires an integer in 1...5 (got '\(value)')"
         case .emptyServedModelName:
             return "The served model name must not be empty"
+        case .sortformerRequiresWhisper:
+            return "Sortformer requires a configured Whisper model"
         }
     }
 }
@@ -151,6 +157,7 @@ public enum MLXServerCLI {
         var modelType = environment["MLX_SERVER_MODEL_TYPE"]
         var toolCallParser = environment["MLX_SERVER_TOOL_CALL_PARSER"]
         var embeddingModel = environment["MLX_SERVER_EMBEDDING_MODEL"]
+        var sortformerModelDirectory = environment["MLX_SERVER_SORTFORMER_MODEL_DIR"]
         var whisperModel = environment["MLX_SERVER_WHISPER_MODEL"]
         var servedModelName = environment["MLX_SERVER_SERVED_MODEL_NAME"]
         var batchV2 = environment["MLX_SERVER_BATCH_V2"]
@@ -199,6 +206,9 @@ public enum MLXServerCLI {
                 embeddingModel = try value(after: option, arguments: arguments, index: &index)
             case "--whisper-model":
                 whisperModel = try value(after: option, arguments: arguments, index: &index)
+            case "--sortformer-model-dir":
+                sortformerModelDirectory = try value(
+                    after: option, arguments: arguments, index: &index)
             case "--served-model-name":
                 servedModelName = try value(after: option, arguments: arguments, index: &index)
             case "--batch-v2":
@@ -266,6 +276,7 @@ public enum MLXServerCLI {
                 reasoningParser: reasoningParser,
                 embeddingModel: embeddingModel,
                 whisperModel: whisperModel,
+                sortformerModelDirectory: sortformerModelDirectory,
                 servedModelName: servedModelName,
                 batchV2: enableBatchV2,
                 maxConcurrency: try positiveInteger(maxConcurrency, option: "--max-concurrency"),
@@ -306,6 +317,7 @@ public enum MLXServerCLI {
               --reasoning-parser <parser>  none, deepseek_r1, qwen3, harmony
               --embedding-model <id>       Optional embedding model id for /v1/embeddings
               --whisper-model <id-or-path> Whisper model for /v1/audio/transcriptions
+              --sortformer-model-dir <path> Local Sortformer weights for optional diarization
                                            (omit --model to run whisper-only mode)
               --batch-v2                   Enable continuous batching on supported text models
               --max-concurrency <N>        Maximum active continuous-batching requests

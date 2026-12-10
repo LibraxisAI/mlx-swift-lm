@@ -4,6 +4,7 @@ import Foundation
 import Hummingbird
 import MLX
 import MLXLMCommon
+import MLXWhisper
 
 public enum MLXServer {
     public static func run(configuration: MLXServerConfiguration) async throws {
@@ -88,6 +89,20 @@ public enum MLXServer {
         let engine: (any MLXServerEngine)? =
             batchEngine.map { $0 as any MLXServerEngine } ?? containerEngine
 
+        let sortformer = try configuration.sortformerModelDirectory.map { directory in
+            guard
+                configuration.whisperModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty == false
+            else {
+                throw MLXServerCLIError.sortformerRequiresWhisper
+            }
+            guard !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw MLXServerCLIError.missingValue("--sortformer-model-dir")
+            }
+            return try MLXSortformerDiarizer(
+                directory: URL(fileURLWithPath: directory, isDirectory: true),
+                sampleRate: WhisperAudioConfig.sampleRate)
+        }
         let whisperEngine: MLXWhisperContainerEngine?
         if let whisperModelID = configuration.whisperModel {
             let whisperModel = try await MLXServerWhisperLoader.load(
@@ -99,7 +114,8 @@ public enum MLXServer {
                 : advertisedModelID(for: whisperModelID)
             whisperEngine = MLXWhisperContainerEngine(
                 modelID: whisperAdvertisedID,
-                engine: whisperModel
+                engine: whisperModel,
+                diarizer: sortformer
             )
         } else {
             whisperEngine = nil

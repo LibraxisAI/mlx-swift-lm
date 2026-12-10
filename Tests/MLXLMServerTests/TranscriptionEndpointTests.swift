@@ -39,6 +39,38 @@ struct TranscriptionEndpointTests {
         #expect(flagConfig.whisperModel == "/tmp/whisper-local")
     }
 
+    @Test("diarized_json and diarize opt in to speaker attribution")
+    func multipartParsesDiarizationRequests() throws {
+        for (field, value) in [("response_format", "diarized_json"), ("diarize", "true")] {
+            let req = try MultipartFormParser.transcriptionRequest(from: [
+                .init(name: "file", filename: "clip.wav", contentType: nil, data: Data([1])),
+                .init(name: field, filename: nil, contentType: nil, data: Data(value.utf8)),
+            ])
+            #expect(req.wantsDiarization)
+        }
+    }
+
+    @Test("speaker timeline merges chunks, clips padding and preserves overlap")
+    func speakerTimelineMergesChunksAndPreservesOverlap() {
+        let timeline = SpeakerTimeline(
+            turns: [
+                .init(speaker: "speaker_1", start: 2, end: 7),
+                .init(speaker: "speaker_0", start: -0.02, end: 2),
+                .init(speaker: "speaker_0", start: 2, end: 3),
+                .init(speaker: "speaker_0", start: 7, end: 9),
+            ], duration: 6)
+
+        #expect(timeline.speakers == ["speaker_0", "speaker_1"])
+        #expect(
+            timeline.diarization.turns == [
+                .init(speaker: "speaker_0", start: 0, end: 3),
+                .init(speaker: "speaker_1", start: 2, end: 6),
+            ])
+        #expect(timeline.speaker(start: 0, end: 1) == "speaker_0")
+        #expect(timeline.speaker(start: 2.5, end: 4) == "speaker_1")
+        #expect(timeline.speaker(start: 6, end: 7) == nil)
+    }
+
     @Test("multipart parser handles binary file, audio alias, and prefers file over audio")
     func multipartParserHandlesFileAudioAliasAndBinaryBytes() throws {
         let boundary = "----x9busBoundary7MA4YWxkTrZu0gW"

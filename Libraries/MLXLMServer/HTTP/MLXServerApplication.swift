@@ -339,7 +339,7 @@ public enum MLXServerApplication {
                             transcription.text, contentType: "text/plain; charset=utf-8")
                     case .json:
                         return try jsonResponse(transcription.jsonResponse())
-                    case .verboseJSON:
+                    case .verboseJSON, .diarizedJSON:
                         return try jsonResponse(transcription.verboseResponse())
                     }
                 } catch MLXOpenAIServiceError.transcriptionsNotConfigured {
