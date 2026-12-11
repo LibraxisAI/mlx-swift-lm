@@ -48,7 +48,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         if let mtpMaxDraft, !MLXServerMTPMode.supportedDepthRange.contains(mtpMaxDraft) {
             throw MLXServerCLIError.invalidMTPMaxDraft("--mtp-max-draft", String(mtpMaxDraft))
         }
-        if case .fixed(let depth)? = mtpMode, !MLXServerMTPMode.supportedDepthRange.contains(depth) {
+        if case .fixed(let depth)? = mtpMode, !MLXServerMTPMode.supportedDepthRange.contains(depth)
+        {
             throw MLXServerCLIError.invalidMTPMode("--mtp-mode", "fixed:\(depth)")
         }
         let requestedBatchedQSA: Bool
@@ -136,8 +137,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 } catch {
                     return (nil, false, nil)
                 }
-                guard EngineV2.backendCapabilityViolation(
-                    capabilities: capabilities, backend: paged) == nil
+                guard
+                    EngineV2.backendCapabilityViolation(
+                        capabilities: capabilities, backend: paged) == nil
                 else { return (nil, false, nil) }
                 backend = paged
                 caches = paged.makeLayerCaches()
@@ -145,14 +147,17 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             } else {
                 let contiguous = CBv2ContiguousKVBackend(
                     config: .init(bytesCapacity: residentCapacity))
-                guard EngineV2.backendCapabilityViolation(
-                    capabilities: capabilities, backend: contiguous) == nil
+                guard
+                    EngineV2.backendCapabilityViolation(
+                        capabilities: capabilities, backend: contiguous) == nil
                 else { return (nil, false, nil) }
                 do {
                     caches = try hooks.makeCaches { layerIndex, kind in
                         CBv2LayerCache(layerIndex: layerIndex, kind: kind)
                     }
-                } catch Gemma4TextModel.CBv2CompatibilityError.fullyBidirectionalAttentionUnsupported {
+                } catch Gemma4TextModel.CBv2CompatibilityError
+                    .fullyBidirectionalAttentionUnsupported
+                {
                     return (nil, false, nil)
                 }
                 backend = contiguous
@@ -188,8 +193,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
             let attentionPrefixCache: PrefixCacheV2? =
                 (enablePrefixCache && !isHybridRecurrent)
-                ? PrefixCacheV2(config: .init(
-                    scopeID: "mlx-server-loopback", maxBytes: cacheCapacity))
+                ? PrefixCacheV2(
+                    config: .init(
+                        scopeID: "mlx-server-loopback", maxBytes: cacheCapacity))
                 : nil
             let hybridPrefixCache: CBv2HybridPrefixCacheConfig? =
                 (enablePrefixCache && isHybridRecurrent)
@@ -418,7 +424,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let modelLimits = fallback.modelLimits
         let environment = outputLimitEnvironment
         // A hybrid request reserves its output KV budget up front.
-        let slots = engineCapabilities?.prefixCacheMode == "hybrid"
+        let slots =
+            engineCapabilities?.prefixCacheMode == "hybrid"
             ? engineCapabilities?.maxConcurrency ?? 1 : 1
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
@@ -434,7 +441,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     concurrentRequests: concurrentRequests)) != nil
             }
             // Let a long prompt use the full pool when it cannot fit one slot.
-            let capacitySlots = request.maxTokens == nil && slots > 1 && fits(1, slots)
+            let capacitySlots =
+                request.maxTokens == nil && slots > 1 && fits(1, slots)
                 ? slots : 1
             let sampling = Self.sampling(
                 for: request, defaults: context.configuration.generationSampling)
@@ -535,7 +543,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 promptTokens: prepared.promptTokens.count, maxTokens: prepared.maxTokens,
                 capacityBytes: available)
         }
-        let toolHandler = prepared.tokenConstraint == nil && request.tools?.isEmpty == false
+        let toolHandler =
+            prepared.tokenConstraint == nil && request.tools?.isEmpty == false
             ? BatchedToolStreamHandler(
                 format: prepared.toolFormat,
                 tools: request.tools?.map { $0.toolSpec() },
@@ -583,7 +592,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
 
                 func beginToolFrame() {
                     flushReasoning()
-                    reasoning = prepared.reasoningConfig.map { .init(config: $0, primedInside: false) }
+                    reasoning = prepared.reasoningConfig.map {
+                        .init(config: $0, primedInside: false)
+                    }
                 }
 
                 func emitToolSegment(_ segment: ToolCallStreamSegment) {
@@ -598,12 +609,15 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                         continuation.yield(.toolCallDelta(.init(index: index, name: name)))
                     case .callArguments(let arguments):
                         if let index = activeToolCallIndex, !arguments.isEmpty {
-                            continuation.yield(.toolCallDelta(.init(index: index, arguments: arguments)))
+                            continuation.yield(
+                                .toolCallDelta(.init(index: index, arguments: arguments)))
                         }
                     case .callCompleted(let call, let remaining):
                         if let index = activeToolCallIndex {
-                            continuation.yield(.toolCallDelta(.init(
-                                index: index, arguments: remaining, completed: call)))
+                            continuation.yield(
+                                .toolCallDelta(
+                                    .init(
+                                        index: index, arguments: remaining, completed: call)))
                         } else {
                             continuation.yield(.toolCall(call))
                         }
@@ -625,8 +639,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     case .delta(let text, let tokens, let logprobs):
                         reasoningTokens?.ingest(tokens)
                         if let logprobs {
-                            continuation.yield(.logprobs(
-                                Self.logprobs(logprobs, tokenizer: prepared.tokenizer)))
+                            continuation.yield(
+                                .logprobs(
+                                    Self.logprobs(logprobs, tokenizer: prepared.tokenizer)))
                         }
                         if let toolHandler {
                             if toolHandler.streamsCalls {
@@ -664,8 +679,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                             continuation.finish()
                         case .cancelled:
                             continuation.finish(throwing: CancellationError())
-                        case .error(let message), .terminal(_, let message):
+                        case .error(let message):
                             continuation.finish(throwing: MLXCBv2ServerEngineError.engine(message))
+                        case .terminal(let cause, let message):
+                            continuation.finish(
+                                throwing: MLXCBv2ServerEngineError.terminal(cause, message))
                         }
                         return
                     }
@@ -754,7 +772,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             }
             guard !spans.isEmpty, spans.count == embeddings.count else {
                 throw MLXCBv2ServerEngineError.engine(
-                    "Vision placeholder spans (\(spans.count)) did not match vision features (\(embeddings.count)).")
+                    "Vision placeholder spans (\(spans.count)) did not match vision features (\(embeddings.count))."
+                )
             }
             eval(embeddings)
             return CBv2MultimodalInput(
@@ -803,7 +822,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let embeddings = vision.ordered.map(\.features)
         guard !spans.isEmpty, spans.count == embeddings.count else {
             throw MLXCBv2ServerEngineError.engine(
-                "Vision placeholder spans (\(spans.count)) did not match vision features (\(embeddings.count)).")
+                "Vision placeholder spans (\(spans.count)) did not match vision features (\(embeddings.count))."
+            )
         }
         eval([posResult.promptPositionIds] + embeddings)
         let positions = CBv2PositionState(
@@ -825,10 +845,12 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             guard let data = try? Data(contentsOf: configURL),
                 let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return false }
-            if let inline = root["mtplx_mtp"] as? [String: Any], inline["included"] as? Bool == true {
+            if let inline = root["mtplx_mtp"] as? [String: Any], inline["included"] as? Bool == true
+            {
                 return true
             }
-            if let extra = root["mlx_lm_extra_tensors"] as? [String: Any], extra["mtp_file"] != nil {
+            if let extra = root["mlx_lm_extra_tensors"] as? [String: Any], extra["mtp_file"] != nil
+            {
                 return true
             }
             if let text = root["text_config"] as? [String: Any],
@@ -963,9 +985,12 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     ) -> [OpenAITokenLogprob] {
         logprobs.map { metadata in
             .init(
-                token: tokenizer.decode(tokenIds: [metadata.token]), logprob: metadata.logprob, bytes: nil,
+                token: tokenizer.decode(tokenIds: [metadata.token]), logprob: metadata.logprob,
+                bytes: nil,
                 topLogprobs: metadata.topLogprobs.map {
-                    .init(token: tokenizer.decode(tokenIds: [$0.token]), logprob: $0.logprob, bytes: nil)
+                    .init(
+                        token: tokenizer.decode(tokenIds: [$0.token]), logprob: $0.logprob,
+                        bytes: nil)
                 })
         }
     }
@@ -973,11 +998,13 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     static func info(
         _ usage: CBv2Usage, reason: CBv2FinishReason, reasoningTokens: Int?
     ) -> ServerGenerationInfo {
-        let promptNanos = usage.timing.promptComputedNanos >= usage.timing.prefillFirstLaunchNanos
+        let promptNanos =
+            usage.timing.promptComputedNanos >= usage.timing.prefillFirstLaunchNanos
             ? usage.timing.promptComputedNanos - usage.timing.prefillFirstLaunchNanos
             : 0
         let finished = usage.timing.finishedNanos
-        let generationNanos = finished >= usage.timing.promptComputedNanos
+        let generationNanos =
+            finished >= usage.timing.promptComputedNanos
             ? finished - usage.timing.promptComputedNanos
             : 0
         return .init(
@@ -1048,8 +1075,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
         let defaultCacheBytes = totalCapacity / 8
         let residentBytes = totalCapacity - defaultCacheBytes
-        guard let raw = environment["MLX_SERVER_PREFIX_CACHE_MB"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
+        guard
+            let raw = environment["MLX_SERVER_PREFIX_CACHE_MB"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
             !raw.isEmpty
         else {
             return (residentBytes, defaultCacheBytes, "default")
@@ -1077,8 +1105,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     }
 }
 
-private extension MLXCBv2ServerEngine {
-    struct Hooks {
+extension MLXCBv2ServerEngine {
+    fileprivate struct Hooks {
         let model: any LanguageModel
         let layerKinds: [CBv2LayerKind]
         let makeCaches:
@@ -1134,7 +1162,7 @@ private extension MLXCBv2ServerEngine {
         }
     }
 
-    struct PreparedRequest: Sendable {
+    fileprivate struct PreparedRequest: Sendable {
         let promptTokens: [Int]
         let maxTokens: Int
         let sampling: CBv2SamplingParams
@@ -1149,7 +1177,7 @@ private extension MLXCBv2ServerEngine {
         let tokenizer: any Tokenizer
     }
 
-    final class RequestIDs: @unchecked Sendable {
+    fileprivate final class RequestIDs: @unchecked Sendable {
         private let lock = NSLock()
         private var value: UInt64 = 0
 
@@ -1169,6 +1197,18 @@ enum MLXCBv2ServerEngineError: LocalizedError, Equatable {
     case missingEOSToken
     case missingTerminalEvent
     case engine(String)
+    /// Typed CBv2 platform terminal. Keep the cause; HTTP maps only
+    /// `.admissionTimeout` onto the retryable busy contract.
+    case terminal(CBv2TerminalCause, String)
+
+    static let retryableBusyCode = "server_busy"
+    static let retryableBusyMessage = "The batching engine is busy. Please retry."
+
+    /// Queue/admission timeout: the request never began engine work.
+    var isRetryableBusy: Bool {
+        if case .terminal(.admissionTimeout, _) = self { return true }
+        return false
+    }
 
     static func isTemporaryCapacityRejection(needed: Int, available: Int) -> Bool {
         // EngineV2 uses this sentinel for submit refusals outside the fit check.
@@ -1184,12 +1224,13 @@ enum MLXCBv2ServerEngineError: LocalizedError, Equatable {
         case .contextLengthExceeded(let promptTokens, let maxTokens, let capacityBytes):
             "The prompt uses \(promptTokens) tokens with an output budget of \(maxTokens) tokens. "
                 + "Together they exceed the KV admission capacity of \(Self.capacityInMiB(capacityBytes))."
-        case .invalidKVCacheMB(let value): "kvCacheMB must be a positive number of MiB, got \(value)."
+        case .invalidKVCacheMB(let value):
+            "kvCacheMB must be a positive number of MiB, got \(value)."
         case .invalidPrefixCacheMB(let value):
             "MLX_SERVER_PREFIX_CACHE_MB must be a positive integer MiB within 2x KV capacity, got '\(value)'."
         case .missingEOSToken: "The loaded model does not define an EOS token."
         case .missingTerminalEvent: "The batching stream ended without a terminal event."
-        case .engine(let message): message
+        case .engine(let message), .terminal(_, let message): message
         }
     }
 }

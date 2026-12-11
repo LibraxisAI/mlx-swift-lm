@@ -95,10 +95,8 @@ struct ResponsesStreamWriter {
             openItem = nil
         }
         response.status = .failed
-        response.error = .init(
-            code: error as? MLXOpenAIServiceError == .multipleToolCallsNotAllowed
-                ? "tool_noncompliance" : "server_error",
-            message: "Response generation failed")
+        let (code, message) = ChatStreamFailure.publicFailure(for: error)
+        response.error = .init(code: code, message: message)
         try emit("response.failed", ["response": encoded(response)])
         return response
     }

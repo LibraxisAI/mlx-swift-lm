@@ -125,7 +125,8 @@ public enum MLXServerApplication {
             return try jsonResponse(ServerPropsResponse(engine: caps))
         }
         router.get("/metrics") { _, _ async -> Response in
-            textResponse(await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")
+            textResponse(
+                await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")
         }
         router.get("/metrics/json") { _, _ async throws -> Response in
             textResponse(try sampler.snapshot().encodedLine(), contentType: "application/json")
@@ -176,8 +177,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let chatRequest = try await request.decodeJSONBody(
                     as: OpenAIChatCompletionRequest.self,
@@ -188,7 +188,8 @@ public enum MLXServerApplication {
                         request: chatRequest, frameGenerationErrors: true)
                     return sseResponse(frames)
                 }
-                return try jsonResponse(try await service.createChatCompletion(request: chatRequest))
+                return try jsonResponse(
+                    try await service.createChatCompletion(request: chatRequest))
             }
 
         router.post("/v1/chat/completions", use: handler)
@@ -210,8 +211,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let completionRequest = try await request.decodeJSONBody(
                     as: OpenAICompletionRequest.self,
@@ -236,8 +236,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let create:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let create: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let responseRequest = try await request.decodeJSONBody(
                     as: OpenAIResponseRequest.self,
@@ -291,8 +290,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let embeddingRequest = try await request.decodeJSONBody(
                     as: OpenAIEmbeddingRequest.self,
@@ -305,7 +303,8 @@ public enum MLXServerApplication {
                 } catch MLXOpenAIServiceError.embeddingsNotConfigured {
                     return try jsonResponse(
                         OpenAIErrorResponse(
-                            message: MLXOpenAIServiceError.embeddingsNotConfigured.localizedDescription,
+                            message: MLXOpenAIServiceError.embeddingsNotConfigured
+                                .localizedDescription,
                             type: "unsupported_endpoint",
                             code: "embeddings_not_configured"
                         ),
@@ -322,8 +321,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, _ in
                 let boundary = try MultipartFormParser.boundary(
                     fromContentType: request.headers[.contentType])
@@ -435,13 +433,7 @@ private struct ServerErrorMiddleware: RouterMiddleware {
             if MLXCBv2ServerEngineError.isTemporaryCapacityRejection(
                 needed: needed, available: available)
             {
-                var response = try jsonResponse(
-                    OpenAIErrorResponse(
-                        message: "The batching engine is busy. Please retry.",
-                        code: "server_busy"),
-                    status: .serviceUnavailable)
-                response.headers[.retryAfter] = "5"
-                return response
+                return try retryableBusyResponse()
             }
             return try contextLengthResponse(
                 "The request exceeds the KV admission capacity of "
@@ -449,6 +441,9 @@ private struct ServerErrorMiddleware: RouterMiddleware {
         } catch let error as MLXCBv2ServerEngineError {
             if case .contextLengthExceeded = error {
                 return try contextLengthResponse(error.localizedDescription)
+            }
+            if error.isRetryableBusy {
+                return try retryableBusyResponse()
             }
             return try jsonResponse(
                 OpenAIErrorResponse(message: error.localizedDescription),
@@ -484,6 +479,16 @@ private struct ServerErrorMiddleware: RouterMiddleware {
             OpenAIErrorResponse(
                 message: message, type: "invalid_request_error", code: "context_length_exceeded"),
             status: .badRequest)
+    }
+
+    private func retryableBusyResponse() throws -> Response {
+        var response = try jsonResponse(
+            OpenAIErrorResponse(
+                message: MLXCBv2ServerEngineError.retryableBusyMessage,
+                code: MLXCBv2ServerEngineError.retryableBusyCode),
+            status: .serviceUnavailable)
+        response.headers[.retryAfter] = "5"
+        return response
     }
 
     private func logUnhandled(_ error: any Error, request: Request, context: BasicRequestContext) {
