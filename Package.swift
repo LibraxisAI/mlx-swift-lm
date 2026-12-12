@@ -211,6 +211,7 @@ let package = Package(
                 "MLXHuggingFace",
                 "MLXGuidedGeneration",
                 .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXAudioCore", package: "mlx-audio-swift"),
                 .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
                 .product(name: "MLXAudioTTS", package: "mlx-audio-swift"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),

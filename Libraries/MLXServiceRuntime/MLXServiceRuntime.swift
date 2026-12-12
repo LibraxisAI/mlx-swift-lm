@@ -1,13 +1,15 @@
 // MLXServiceRuntime: transport-neutral model runners for desktop hosts.
 //
 // One resident model at a time, loaded on demand and evicted on request or on
-// cancellation. Hosts own scheduling, transport and process lifecycle; this
-// actor owns model loading, input validation and inference.
+// cancellation. Hosts own scheduling, transport and process lifecycle; the
+// runtime owns model loading, input validation, inference and MLX memory.
 
+import AVFoundation
 import CoreImage
 import Foundation
 import HuggingFace
 import MLX
+import MLXAudioCore
 import MLXAudioTTS
 import MLXAudioVAD
 import MLXEmbedders
@@ -20,51 +22,102 @@ import MLXVLM
 import MLXWhisper
 import Tokenizers
 
+#if canImport(Darwin)
+    import Darwin
+#endif
+
 public struct MLXServiceRuntimeConfiguration: Sendable {
     /// Download missing model files from the Hugging Face Hub. Off for hosts
     /// that run offline and ship or pre-stage their weights.
     public var allowsDownloads: Bool
     public var hubCache: HubCache
+    /// MLX buffer-cache limit applied when the runtime is created. `nil` keeps
+    /// the process-wide value the host already set.
+    public var cacheLimitBytes: Int?
     /// Called before every model load. Throw to refuse the load.
     public var memoryGate: @Sendable () throws -> Void
 
     public init(
         allowsDownloads: Bool = true,
         hubCache: HubCache = .default,
+        cacheLimitBytes: Int? = 64 * 1024 * 1024,
         memoryGate: @escaping @Sendable () throws -> Void = MLXMemoryGate.requireFreeMemory(
             percent: 15)
     ) {
         self.allowsDownloads = allowsDownloads
         self.hubCache = hubCache
+        self.cacheLimitBytes = cacheLimitBytes
         self.memoryGate = memoryGate
     }
 }
 
 public enum MLXMemoryGate {
-    /// Refuses a load when system-wide free memory is under `percent`, as
-    /// reported by `/usr/bin/memory_pressure -Q`.
+    /// Refuses a load when reclaimable system memory is under `percent` of
+    /// physical memory. Reads Mach VM statistics in-process, without blocking
+    /// on a child process.
     public static func requireFreeMemory(percent minimum: Int) -> @Sendable () throws -> Void {
         {
-            let probe = Process()
-            probe.executableURL = URL(fileURLWithPath: "/usr/bin/memory_pressure")
-            probe.arguments = ["-Q"]
-            let output = Pipe()
-            probe.standardOutput = output
-            probe.standardError = FileHandle.nullDevice
-            do { try probe.run() } catch { throw MLXServiceError.memoryPressure }
-            let report = output.fileHandleForReading.readDataToEndOfFile()
-            probe.waitUntilExit()
-            guard probe.terminationStatus == 0,
-                let percentLine = String(decoding: report, as: UTF8.self).split(separator: "\n")
-                    .first(where: { $0.hasPrefix("System-wide memory free percentage: ") }),
-                let percent = Int(percentLine.split(separator: " ").last?.dropLast() ?? ""),
-                percent >= minimum
-            else { throw MLXServiceError.memoryPressure }
+            guard let percent = availableMemoryPercent(), percent >= minimum else {
+                throw MLXServiceError.memoryPressure
+            }
         }
+    }
+
+    /// Free, inactive, purgeable and speculative pages as a percentage of
+    /// physical memory, or `nil` when the statistics are unavailable.
+    public static func availableMemoryPercent() -> Int? {
+        #if canImport(Darwin)
+            var statistics = vm_statistics64_data_t()
+            var count = mach_msg_type_number_t(
+                MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+            let result = withUnsafeMutablePointer(to: &statistics) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                }
+            }
+            let total = ProcessInfo.processInfo.physicalMemory
+            let pageSize = UInt64(max(0, sysconf(_SC_PAGESIZE)))
+            guard result == KERN_SUCCESS, total > 0, pageSize > 0 else { return nil }
+            let pages =
+                UInt64(statistics.free_count) + UInt64(statistics.inactive_count)
+                + UInt64(statistics.purgeable_count) + UInt64(statistics.speculative_count)
+            return Int(min(100, pages * pageSize * 100 / total))
+        #else
+            return nil
+        #endif
     }
 }
 
-public actor MLXServiceRuntime {
+/// Runs service requests one at a time. Concurrent callers queue: a request
+/// never starts, loads or evicts while another one is still on the GPU.
+public final class MLXServiceRuntime: Sendable {
+    /// Operations this runtime serves, reported by `.capabilities`.
+    public static let operations = [
+        "transcribe", "generate", "embed", "detectSpeech", "diarize", "synthesize",
+        "capabilities", "ping",
+    ]
+
+    private let engine: SerialAccessContainer<Engine>
+
+    public init(configuration: MLXServiceRuntimeConfiguration = .init()) {
+        if let limit = configuration.cacheLimitBytes { Memory.cacheLimit = limit }
+        engine = SerialAccessContainer(Engine(configuration: configuration))
+    }
+
+    /// Drops the resident model and the MLX buffer cache once the GPU is idle.
+    public func evict() async {
+        await engine.read { $0.evict() }
+    }
+
+    /// Runs one request, emitting its events in order. Throws `MLXServiceError`
+    /// or `CancellationError`; the host turns either into its terminal event.
+    public func run(_ request: MLXRequest, emit: @Sendable (MLXEvent) -> Void) async throws {
+        try await engine.read { engine in try await engine.run(request, emit: emit) }
+    }
+}
+
+/// Mutable runtime state. Only ever touched inside the runtime's serial container.
+private final class Engine {
     private enum Kind: Equatable { case whisper, language, vision, embedding, vad, diarizer, tts }
 
     private enum Model {
@@ -76,28 +129,28 @@ public actor MLXServiceRuntime {
         case tts(SerialAccessContainer<any SpeechGenerationModel>)
     }
 
-    /// Operations this runtime serves, reported by `.capabilities`.
-    public static let operations = [
-        "transcribe", "generate", "embed", "detectSpeech", "diarize", "synthesize",
-        "capabilities", "ping",
-    ]
+    /// Weight files a cached model directory may hold, matching what a download fetches.
+    private static let weightExtensions: Set<String> = ["safetensors", "npz", "pt"]
 
     private let configuration: MLXServiceRuntimeConfiguration
     private var resident: (id: String, kind: Kind, model: Model)?
 
-    public init(configuration: MLXServiceRuntimeConfiguration = .init()) {
+    init(configuration: MLXServiceRuntimeConfiguration) {
         self.configuration = configuration
     }
 
-    /// Drops the resident model and the MLX buffer cache.
-    public func evict() {
+    func evict() {
         resident = nil
+        Self.releaseBuffers()
+    }
+
+    /// Waits for queued GPU work, then frees the MLX buffer cache.
+    private static func releaseBuffers() {
+        Stream.defaultStream.synchronize()
         Memory.clearCache()
     }
 
-    /// Runs one request, emitting its events in order. Throws `MLXServiceError`
-    /// or `CancellationError`; the host turns either into its terminal event.
-    public func run(_ request: MLXRequest, emit: @Sendable (MLXEvent) -> Void) async throws {
+    func run(_ request: MLXRequest, emit: @Sendable (MLXEvent) -> Void) async throws {
         try Task.checkCancellation()
         guard request.contractVersion == MLXServiceContract.version else {
             throw MLXServiceError.unsupportedContract
@@ -105,17 +158,49 @@ public actor MLXServiceRuntime {
         guard request.operation.isModelFree
             || (!request.model.isEmpty && request.model.utf8.count <= MLXServiceLimits.maxModelBytes)
         else { throw MLXServiceError.invalidRequest }
-        defer {
-            if request.residencyHint == .evictAfter || Task.isCancelled { evict() }
-        }
-        switch request.operation {
-        case .ping:
+        if request.operation.isModelFree {
+            try perform(request.operation, emit: emit)
             return
+        }
+        defer {
+            if request.residencyHint == .evictAfter || Task.isCancelled {
+                evict()
+            } else {
+                // Keep the weights warm, drop the per-request temporaries.
+                Self.releaseBuffers()
+            }
+        }
+        do {
+            try await infer(request, emit: emit)
+        } catch let error as MLXServiceError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw MLXServiceError.inferenceFailed
+        }
+    }
+
+    private func perform(_ operation: MLXOperation, emit: @Sendable (MLXEvent) -> Void) throws {
+        switch operation {
         case .capabilities:
             emit(
                 .capabilities(
                     MLXCapabilities(
-                        contractVersion: MLXServiceContract.version, operations: Self.operations)))
+                        contractVersion: MLXServiceContract.version,
+                        operations: MLXServiceRuntime.operations)))
+        case .ping:
+            return
+        default:
+            throw MLXServiceError.invalidRequest
+        }
+    }
+
+    private func infer(_ request: MLXRequest, emit: @Sendable (MLXEvent) -> Void) async throws {
+        switch request.operation {
+        case .ping, .capabilities:
+            throw MLXServiceError.invalidRequest
         case .transcribe(let pcm, let language, let hotwords):
             try validate(pcm)
             guard hotwords.count <= MLXServiceLimits.maxHotwords,
@@ -187,21 +272,25 @@ public actor MLXServiceRuntime {
             }
             try Task.checkCancellation()
             emit(.embedding(vector))
-        case .detectSpeech(let pcm):
-            try validate(pcm)
+        case .detectSpeech(let audio):
+            let pcm = try Self.analysisSamples(audio)
             guard case .vad(let model) = try await load(request.model, kind: .vad) else {
                 throw MLXServiceError.modelUnavailable
             }
-            let rate = MLXServiceLimits.sampleRate
-            let ranges = try model.getSpeechTimestamps(MLXArray(pcm), sampleRate: rate)
+            let rate = Double(MLXServiceLimits.sampleRate)
+            let ranges = try model.getSpeechTimestamps(
+                MLXArray(pcm), sampleRate: MLXServiceLimits.sampleRate)
             try Task.checkCancellation()
-            emit(.speechRanges(ranges.map { Double($0.start) / Double(rate)..<Double($0.end) / Double(rate) }))
-        case .diarize(let pcm):
-            try validate(pcm)
+            emit(.speechRanges(ranges.map { Double($0.start) / rate..<Double($0.end) / rate }))
+        case .diarize(let audio, let options):
+            guard options.chunkSeconds.map({ $0.isFinite && (0.5...60).contains($0) }) ?? true,
+                options.threshold.map({ $0.isFinite && (0...1).contains($0) }) ?? true
+            else { throw MLXServiceError.invalidRequest }
+            let pcm = try Self.analysisSamples(audio)
             guard case .diarizer(let model) = try await load(request.model, kind: .diarizer) else {
                 throw MLXServiceError.modelUnavailable
             }
-            let turns = try await Self.diarize(pcm, with: model)
+            let turns = try await Self.diarize(pcm, options: options, with: model)
             try Task.checkCancellation()
             emit(.speakerTurns(turns))
         case .synthesize(let text, let voice, let language):
@@ -221,6 +310,11 @@ public actor MLXServiceRuntime {
                 return (audio.asArray(Float.self), model.sampleRate)
             }
             try Task.checkCancellation()
+            // Non-finite samples would break every host's encoder; an overlong
+            // render is a runaway decode, not speech.
+            guard rate > 0, samples.count <= rate * MLXServiceLimits.maxSpeechOutputSeconds,
+                samples.allSatisfy(\.isFinite)
+            else { throw MLXServiceError.inferenceFailed }
             for start in stride(from: 0, to: samples.count, by: rate) {
                 try Task.checkCancellation()
                 emit(
@@ -238,6 +332,47 @@ public actor MLXServiceRuntime {
         }
     }
 
+    /// Resolves analysis audio to 16 kHz mono samples within the analysis limits.
+    private static func analysisSamples(_ source: MLXAudioSource) throws -> [Float] {
+        let rate = MLXServiceLimits.sampleRate
+        let samples: [Float]
+        switch source {
+        case .pcm16kMono(let pcm):
+            guard pcm.count <= MLXServiceLimits.maxAnalysisPCMSeconds * rate else {
+                throw MLXServiceError.invalidRequest
+            }
+            samples = pcm
+        case .file(let path):
+            let url = try localURL(path, maxBytes: MLXServiceLimits.maxAudioPathBytes)
+            let file: AVAudioFile
+            do { file = try AVAudioFile(forReading: url) } catch {
+                throw MLXServiceError.invalidRequest
+            }
+            let sourceRate = file.processingFormat.sampleRate
+            guard sourceRate > 0,
+                Double(file.length) / sourceRate <= Double(MLXServiceLimits.maxAnalysisFileSeconds)
+            else { throw MLXServiceError.invalidRequest }
+            do {
+                samples = try loadAudioArray(from: url, sampleRate: rate).1.asArray(Float.self)
+            } catch {
+                throw MLXServiceError.invalidRequest
+            }
+        }
+        guard !samples.isEmpty, samples.allSatisfy(\.isFinite) else {
+            throw MLXServiceError.invalidRequest
+        }
+        return samples
+    }
+
+    /// An absolute path without parent references or NUL, with symlinks resolved
+    /// (Hub snapshots link into the blob store).
+    private static func localURL(_ path: String, maxBytes: Int) throws -> URL {
+        guard path.hasPrefix("/"), path.utf8.count <= maxBytes, !path.contains("\0"),
+            !path.split(separator: "/").contains("..")
+        else { throw MLXServiceError.invalidRequest }
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    }
+
     private func validate(_ pcm: [Float]) throws {
         guard !pcm.isEmpty,
             pcm.count <= MLXServiceLimits.maxAudioSeconds * MLXServiceLimits.sampleRate,
@@ -246,7 +381,8 @@ public actor MLXServiceRuntime {
     }
 
     private static func diarize(
-        _ pcm: [Float], with model: SerialAccessContainer<SortformerModel>
+        _ pcm: [Float], options: MLXDiarizationOptions,
+        with model: SerialAccessContainer<SortformerModel>
     ) async throws -> [MLXSpeakerTurn] {
         let rate = MLXServiceLimits.sampleRate
         let duration = Double(pcm.count) / Double(rate)
@@ -256,7 +392,11 @@ public actor MLXServiceRuntime {
             let padding = max(0, model.config.processorConfig.nFft - pcm.count)
             let samples = padding > 0 ? pcm + [Float](repeating: 0, count: padding) : pcm
             var turns: [(speaker: Int, start: Double, end: Double)] = []
-            for try await chunk in model.generateStream(audio: MLXArray(samples), sampleRate: rate) {
+            let stream = model.generateStream(
+                audio: MLXArray(samples), sampleRate: rate,
+                chunkDuration: options.chunkSeconds ?? 5, threshold: options.threshold ?? 0.5)
+            for try await chunk in stream {
+                try Task.checkCancellation()
                 turns.append(
                     contentsOf: chunk.segments.map {
                         (speaker: $0.speaker, start: Double($0.start), end: Double($0.end))
@@ -298,9 +438,7 @@ public actor MLXServiceRuntime {
                 else { throw MLXServiceError.modelUnavailable }
                 model = .diarizer(SerialAccessContainer(sortformer))
             case .tts:
-                let speech = try await TTS.loadModel(
-                    modelRepo: directory.path, modelType: nil, cache: configuration.hubCache)
-                model = .tts(SerialAccessContainer(speech))
+                model = .tts(SerialAccessContainer(try await loadSpeechModel(id, from: directory)))
             }
         } catch let error as MLXServiceError {
             throw error
@@ -312,6 +450,28 @@ public actor MLXServiceRuntime {
         try Task.checkCancellation()
         resident = (id, kind, model)
         return model
+    }
+
+    /// OmniVoice has no local-directory loader in `TTS.loadModel`, and its
+    /// checkpoint name selects BF16 or row-wise INT8 storage, so it loads here
+    /// with the requested id as that name. Every other family goes through
+    /// `TTS.loadModel`, which reads the model type from the directory.
+    private func loadSpeechModel(_ id: String, from directory: URL) async throws
+        -> any SpeechGenerationModel
+    {
+        if Self.modelType(in: directory) == "omnivoice" {
+            return try await OmniVoiceModel.fromModelDirectory(directory, checkpointName: id)
+        }
+        return try await TTS.loadModel(
+            modelRepo: directory.path, modelType: nil, cache: configuration.hubCache)
+    }
+
+    private static func modelType(in directory: URL) -> String? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("config.json")),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let type = object["model_type"] as? String
+        else { return nil }
+        return type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private func generate(
@@ -371,9 +531,12 @@ public actor MLXServiceRuntime {
     /// Hub repository from the cache, downloading only when allowed.
     private func modelDirectory(_ id: String, requiresTokenizer: Bool) async throws -> URL {
         if id.hasPrefix("/") {
-            let directory = URL(fileURLWithPath: id, isDirectory: true).standardizedFileURL
+            let directory = try Self.localURL(id, maxBytes: MLXServiceLimits.maxModelBytes)
             try Self.probe(directory.appendingPathComponent("config.json"))
             if requiresTokenizer { try Self.probe(directory.appendingPathComponent("tokenizer.json")) }
+            let weights = try Self.weightFiles(in: directory)
+            guard !weights.isEmpty else { throw MLXServiceError.modelUnavailable }
+            for file in weights { try Self.probe(file) }
             return directory
         }
         guard let repo = Repo.ID(rawValue: id) else { throw MLXServiceError.invalidRequest }
@@ -383,13 +546,11 @@ public actor MLXServiceRuntime {
         if let cached {
             try Self.probe(cached)
             let directory = cached.deletingLastPathComponent()
-            let files = try FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: nil)
-            let hasTokenizer = files.contains { $0.lastPathComponent == "tokenizer.json" }
-            if !requiresTokenizer || hasTokenizer,
-                files.contains(where: { $0.pathExtension == "safetensors" })
-            {
-                for file in files where file.pathExtension == "safetensors" { try Self.probe(file) }
+            let weights = try Self.weightFiles(in: directory)
+            let hasTokenizer = FileManager.default.fileExists(
+                atPath: directory.appendingPathComponent("tokenizer.json").path)
+            if !weights.isEmpty, !requiresTokenizer || hasTokenizer {
+                for file in weights { try Self.probe(file) }
                 return directory
             }
         }
@@ -399,7 +560,8 @@ public actor MLXServiceRuntime {
         do {
             snapshot = try await hub.downloadSnapshot(
                 of: repo,
-                matching: ["*.json", "*.safetensors", "*.npz", "*.txt", "*.model", "*.pt"])
+                matching: ["*.json", "*.txt", "*.model"]
+                    + Self.weightExtensions.sorted().map { "*.\($0)" })
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -408,6 +570,14 @@ public actor MLXServiceRuntime {
         try Self.probe(snapshot.appendingPathComponent("config.json"))
         if requiresTokenizer { try Self.probe(snapshot.appendingPathComponent("tokenizer.json")) }
         return snapshot
+    }
+
+    private static func weightFiles(in directory: URL) throws -> [URL] {
+        guard
+            let files = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil)
+        else { throw MLXServiceError.modelUnavailable }
+        return files.filter { weightExtensions.contains($0.pathExtension) }
     }
 
     /// Reads one byte, so an evicted iCloud or not-yet-materialized file fails here

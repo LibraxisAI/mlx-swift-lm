@@ -65,6 +65,22 @@ import Testing
         #expect(try encoder.encode(decoded) == data)
     }
 
+    @Test func analysisAudioSourceRoundTrips() throws {
+        let request = MLXRequest(
+            operation: .diarize(
+                audio: .file(path: "/Users/tester/visit.m4a"),
+                options: MLXDiarizationOptions(chunkSeconds: 5, threshold: 0.5)),
+            model: "/models/sortformer")
+        let decoded = try JSONDecoder().decode(
+            MLXRequest.self, from: try JSONEncoder().encode(request))
+        guard case .diarize(.file(let path), let options) = decoded.operation else {
+            Issue.record("diarize operation changed in round trip")
+            return
+        }
+        #expect(path == "/Users/tester/visit.m4a")
+        #expect(options == MLXDiarizationOptions(chunkSeconds: 5, threshold: 0.5))
+    }
+
     @Test func failurePhaseSeparatesLaunchFromRuntime() {
         #expect(MLXServiceError.modelUnavailable.phase == .launch)
         #expect(MLXServiceError.memoryPressure.phase == .launch)
@@ -74,8 +90,8 @@ import Testing
     }
 
     @Test func operationPriorities() {
-        #expect(MLXOperation.diarize(pcm16kMono: []).priority == .audio)
-        #expect(MLXOperation.detectSpeech(pcm16kMono: []).priority == .audio)
+        #expect(MLXOperation.diarize(audio: .pcm16kMono([])).priority == .audio)
+        #expect(MLXOperation.detectSpeech(audio: .file(path: "/tmp/a.wav")).priority == .audio)
         #expect(MLXOperation.embed(text: "x").priority == .text)
         #expect(MLXOperation.capabilities.isModelFree)
         #expect(!MLXOperation.embed(text: "x").isModelFree)

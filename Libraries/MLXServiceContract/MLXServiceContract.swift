@@ -16,8 +16,15 @@ public enum MLXServiceContract {
 /// Input limits the runtime enforces. Hosts may reject earlier with the same values.
 public enum MLXServiceLimits {
     public static let sampleRate = 16_000
-    /// Longest single PCM request, in seconds.
+    /// Longest transcription request, in seconds: one Whisper window.
     public static let maxAudioSeconds = 28
+    /// Longest inline PCM for speech detection and diarization, in seconds.
+    public static let maxAnalysisPCMSeconds = 600
+    /// Longest audio file for speech detection and diarization, in seconds.
+    public static let maxAnalysisFileSeconds = 4 * 3600
+    public static let maxAudioPathBytes = 4096
+    /// Longest synthesized output, in seconds.
+    public static let maxSpeechOutputSeconds = 300
     public static let maxHotwords = 64
     public static let maxHotwordBytes = 256
     public static let maxPromptBytes = 512_000
@@ -27,7 +34,7 @@ public enum MLXServiceLimits {
     public static let maxJSONSchemaBytes = 32_000
     public static let maxEmbedBytes = 32_000
     public static let maxEmbedTokens = 512
-    public static let maxSpeechTextBytes = 4000
+    public static let maxSpeechTextBytes = 8192
     public static let maxVoiceBytes = 256
     public static let maxLanguageBytes = 16
     public static let maxModelBytes = 1024
@@ -88,12 +95,31 @@ public struct MLXLanguage: RawRepresentable, Codable, Sendable, Hashable {
     }
 }
 
+/// Audio for analysis operations: inline 16 kHz mono PCM, or a file the
+/// service process can read (decoded, downmixed and resampled to 16 kHz).
+/// A sandboxed service can only read files its sandbox grants.
+public enum MLXAudioSource: Codable, Sendable {
+    case pcm16kMono([Float])
+    case file(path: String)
+}
+
+/// Sortformer streaming parameters. `nil` keeps the model defaults.
+public struct MLXDiarizationOptions: Codable, Sendable, Equatable {
+    public var chunkSeconds: Float?
+    public var threshold: Float?
+
+    public init(chunkSeconds: Float? = nil, threshold: Float? = nil) {
+        self.chunkSeconds = chunkSeconds
+        self.threshold = threshold
+    }
+}
+
 public enum MLXOperation: Codable, Sendable {
     case transcribe(pcm16kMono: [Float], language: MLXLanguage, hotwords: [String])
     case generate(prompt: String, images: [Data], maxTokens: Int, jsonSchema: String? = nil)
     case embed(text: String)
-    case detectSpeech(pcm16kMono: [Float])
-    case diarize(pcm16kMono: [Float])
+    case detectSpeech(audio: MLXAudioSource)
+    case diarize(audio: MLXAudioSource, options: MLXDiarizationOptions = .init())
     case synthesize(text: String, voice: String?, language: String?)
     case capabilities
     case ping
