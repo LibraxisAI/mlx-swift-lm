@@ -34,6 +34,10 @@ public struct MLXServiceRuntimeConfiguration: Sendable {
     /// MLX buffer-cache limit applied when the runtime is created. `nil` keeps
     /// the process-wide value the host already set.
     public var cacheLimitBytes: Int?
+    /// Metal library to load MLX kernels from, applied when the runtime is
+    /// created. Bundled hosts (an XPC service, a helper tool) pass their
+    /// `default.metallib`; `nil` keeps MLX's own lookup.
+    public var metalLibrary: URL?
     /// Called before every model load. Throw to refuse the load.
     public var memoryGate: @Sendable () throws -> Void
 
@@ -41,12 +45,14 @@ public struct MLXServiceRuntimeConfiguration: Sendable {
         allowsDownloads: Bool = true,
         hubCache: HubCache = .default,
         cacheLimitBytes: Int? = 64 * 1024 * 1024,
+        metalLibrary: URL? = nil,
         memoryGate: @escaping @Sendable () throws -> Void = MLXMemoryGate.requireFreeMemory(
             percent: 15)
     ) {
         self.allowsDownloads = allowsDownloads
         self.hubCache = hubCache
         self.cacheLimitBytes = cacheLimitBytes
+        self.metalLibrary = metalLibrary
         self.memoryGate = memoryGate
     }
 }
@@ -100,6 +106,7 @@ public final class MLXServiceRuntime: Sendable {
     private let engine: SerialAccessContainer<Engine>
 
     public init(configuration: MLXServiceRuntimeConfiguration = .init()) {
+        if let library = configuration.metalLibrary { GPU.metallib = library }
         if let limit = configuration.cacheLimitBytes { Memory.cacheLimit = limit }
         engine = SerialAccessContainer(Engine(configuration: configuration))
     }
@@ -107,6 +114,12 @@ public final class MLXServiceRuntime: Sendable {
     /// Drops the resident model and the MLX buffer cache once the GPU is idle.
     public func evict() async {
         await engine.read { $0.evict() }
+    }
+
+    /// Frees the MLX buffer cache once the GPU is idle, keeping the resident
+    /// model. For a memory-pressure warning; use `evict()` when critical.
+    public func clearCache() async {
+        await engine.read { _ in Engine.releaseBuffers() }
     }
 
     /// Runs one request, emitting its events in order. Throws `MLXServiceError`
@@ -147,7 +160,7 @@ private final class Engine {
     }
 
     /// Waits for queued GPU work, then frees the MLX buffer cache.
-    private static func releaseBuffers() {
+    static func releaseBuffers() {
         Stream.defaultStream.synchronize()
         Memory.clearCache()
     }
