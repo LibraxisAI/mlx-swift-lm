@@ -327,7 +327,8 @@ private final class Engine {
             try Task.checkCancellation()
             // Non-finite samples would break every host's encoder; an overlong
             // render is a runaway decode, not speech.
-            guard rate > 0, samples.count <= rate * MLXServiceLimits.maxSpeechOutputSeconds,
+            guard rate > 0, !samples.isEmpty,
+                samples.count <= rate * MLXServiceLimits.maxSpeechOutputSeconds,
                 samples.allSatisfy(\.isFinite)
             else { throw MLXServiceError.inferenceFailed }
             for start in stride(from: 0, to: samples.count, by: rate) {
