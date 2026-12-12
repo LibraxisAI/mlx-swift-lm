@@ -55,6 +55,12 @@ let package = Package(
         .library(
             name: "MLXScriptedLM",
             targets: ["MLXScriptedLM"]),
+        .library(
+            name: "MLXServiceContract",
+            targets: ["MLXServiceContract"]),
+        .library(
+            name: "MLXServiceRuntime",
+            targets: ["MLXServiceRuntime"]),
     ],
     traits: [
         // Gates the MLXLanguageModel adapter for Apple's FoundationModels
@@ -86,7 +92,7 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-jinja.git", exact: "2.4.2"),
         .package(
             url: "https://github.com/LibraxisAI/mlx-audio-swift.git",
-            revision: "09ff3feeac7830d7b822a10fc7c1f30a891da4d7"),
+            revision: "949f72020ba97ecba3fe28d1139f9e34c0699cca"),
     ],
     targets: [
         .target(
@@ -183,6 +189,40 @@ let package = Package(
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ],
             path: "Libraries/MLXLMServer"
+        ),
+        // Desktop service runtime shared by Pensieve, ClipDo and x9bus. The
+        // contract is Foundation-only so hosts can speak it without MLX; the
+        // runtime carries no transport. Both build warning-free under Swift 6
+        // strict concurrency.
+        .target(
+            name: "MLXServiceContract",
+            path: "Libraries/MLXServiceContract",
+            swiftSettings: [.treatAllWarnings(as: .error)]
+        ),
+        .target(
+            name: "MLXServiceRuntime",
+            dependencies: [
+                "MLXServiceContract",
+                "MLXLLM",
+                "MLXVLM",
+                "MLXLMCommon",
+                "MLXEmbedders",
+                "MLXWhisper",
+                "MLXHuggingFace",
+                "MLXGuidedGeneration",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
+                .product(name: "MLXAudioTTS", package: "mlx-audio-swift"),
+                .product(name: "HuggingFace", package: "swift-huggingface"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ],
+            path: "Libraries/MLXServiceRuntime",
+            swiftSettings: [.treatAllWarnings(as: .error)]
+        ),
+        .testTarget(
+            name: "MLXServiceContractTests",
+            dependencies: ["MLXServiceContract"],
+            path: "Tests/MLXServiceContractTests"
         ),
         .executableTarget(
             name: "mlx-server",
