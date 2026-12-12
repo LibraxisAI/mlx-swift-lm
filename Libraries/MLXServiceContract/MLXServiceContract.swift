@@ -9,8 +9,9 @@ import Foundation
 
 /// Version of this contract. Bump on any change that an older peer would decode
 /// differently. Additive optional fields do not require a bump.
-public enum MLXServiceContract {
-    public static let version = 1
+/// Named apart from the module, so `MLXServiceContract.MLXRequest` still resolves.
+public enum MLXServiceContractVersion {
+    public static let current = 1
 }
 
 /// Input limits the runtime enforces. Hosts may reject earlier with the same values.
@@ -155,7 +156,7 @@ public struct MLXRequest: Codable, Sendable {
 
     public init(
         operation: MLXOperation, model: String, residencyHint: MLXResidency = .keepWarm,
-        contractVersion: Int = MLXServiceContract.version
+        contractVersion: Int = MLXServiceContractVersion.current
     ) {
         self.contractVersion = contractVersion
         self.operation = operation

@@ -167,7 +167,7 @@ private final class Engine {
 
     func run(_ request: MLXRequest, emit: @Sendable (MLXEvent) -> Void) async throws {
         try Task.checkCancellation()
-        guard request.contractVersion == MLXServiceContract.version else {
+        guard request.contractVersion == MLXServiceContractVersion.current else {
             throw MLXServiceError.unsupportedContract
         }
         guard request.operation.isModelFree
@@ -203,7 +203,7 @@ private final class Engine {
             emit(
                 .capabilities(
                     MLXCapabilities(
-                        contractVersion: MLXServiceContract.version,
+                        contractVersion: MLXServiceContractVersion.current,
                         operations: MLXServiceRuntime.operations)))
         case .ping:
             return

@@ -9,7 +9,7 @@ import Testing
             model: "org/whisper", residencyHint: .evictAfter)
         for (encode, decode) in codecs() {
             let decoded = try decode(try encode(request))
-            #expect(decoded.contractVersion == MLXServiceContract.version)
+            #expect(decoded.contractVersion == MLXServiceContractVersion.current)
             #expect(decoded.model == "org/whisper")
             #expect(decoded.residencyHint == .evictAfter)
             guard case .transcribe(let pcm, let language, let hotwords) = decoded.operation else {
@@ -20,6 +20,13 @@ import Testing
             #expect(language == .polish)
             #expect(hotwords == ["ketamina"])
         }
+    }
+
+    @Test func moduleQualifiedNamesResolve() {
+        // A top-level type named like the module would shadow it here.
+        let type: MLXServiceContract.MLXRequest.Type = MLXRequest.self
+        #expect(type == MLXRequest.self)
+        #expect(MLXServiceContractVersion.current == 1)
     }
 
     @Test func unversionedRequestDecodesAsVersionOne() throws {
