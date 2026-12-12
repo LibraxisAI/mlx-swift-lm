@@ -63,8 +63,10 @@ public enum MLXMemoryGate {
         }
     }
 
-    /// Free, inactive, purgeable and speculative pages as a percentage of
-    /// physical memory, or `nil` when the statistics are unavailable.
+    /// Free and inactive pages as a percentage of physical memory, or `nil` when
+    /// the statistics are unavailable. XNU already counts speculative pages in
+    /// `free_count`, and purgeable pages overlap the active and inactive queues,
+    /// so adding either would overstate what is available.
     public static func availableMemoryPercent() -> Int? {
         #if canImport(Darwin)
             var statistics = vm_statistics64_data_t()
@@ -78,9 +80,7 @@ public enum MLXMemoryGate {
             let total = ProcessInfo.processInfo.physicalMemory
             let pageSize = UInt64(max(0, sysconf(_SC_PAGESIZE)))
             guard result == KERN_SUCCESS, total > 0, pageSize > 0 else { return nil }
-            let pages =
-                UInt64(statistics.free_count) + UInt64(statistics.inactive_count)
-                + UInt64(statistics.purgeable_count) + UInt64(statistics.speculative_count)
+            let pages = UInt64(statistics.free_count) + UInt64(statistics.inactive_count)
             return Int(min(100, pages * pageSize * 100 / total))
         #else
             return nil
@@ -140,8 +140,10 @@ private final class Engine {
     }
 
     func evict() {
+        // Drain the GPU before the model's arrays are released, then flush.
+        Stream.defaultStream.synchronize()
         resident = nil
-        Self.releaseBuffers()
+        Memory.clearCache()
     }
 
     /// Waits for queued GPU work, then frees the MLX buffer cache.
