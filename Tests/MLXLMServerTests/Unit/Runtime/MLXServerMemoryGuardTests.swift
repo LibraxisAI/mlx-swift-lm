@@ -39,12 +39,14 @@ extension UnitTests {
                 onWarn: { _ in box.count += 1 },
                 onCritical: { _ in }
             )
+            // Compressor escalation requires either elevated vmPressureLevel (>= 2) or low host available RAM.
             let snap = MLXServerMemoryGuard.Snapshot(
                 metalBytes: 18 * gib,
                 physFootprintBytes: 20 * gib,
                 vmPressureLevel: 1,
                 compressorSegmentTotal: 750,
-                compressorSegmentLimit: 1000
+                compressorSegmentLimit: 1000,
+                hostAvailableBytes: 4 * gib
             )
             _ = guardInstance.evaluatePollStep(kernelSample: { snap }, metalBytesSample: { 0 })
             _ = guardInstance.evaluatePollStep(kernelSample: { snap }, metalBytesSample: { 0 })
@@ -70,7 +72,7 @@ extension UnitTests {
         }
 
         @Test(
-            "Classifier escalates to warn at 50% compressor segments or pressure=2 and critical before macOS OOM"
+            "Classifier escalates on pressure/low-RAM-confirmed compressor segments and before macOS OOM"
         )
         func classifierEscalatesBeforeHostFreeze() {
             let cfg = MLXServerMemoryGuard.Config(
@@ -93,17 +95,20 @@ extension UnitTests {
                 ) == .ok
             )
 
+            // Updated from bare vmPressureLevel: 1 (with hostAvailableBytes: nil): compressor
+            // occupancy alone must not warn without pressure >= 2 or low host available RAM.
             if case .warn = MLXServerMemoryGuard.classify(
                 snapshot: .init(
                     metalBytes: 18 * gib,
                     vmPressureLevel: 1,
                     compressorSegmentTotal: 520,
-                    compressorSegmentLimit: 1000
+                    compressorSegmentLimit: 1000,
+                    hostAvailableBytes: 4 * gib
                 ),
                 config: cfg
             ) {
             } else {
-                Issue.record("Expected .warn at 52% compressor segments")
+                Issue.record("Expected .warn at 52% compressor segments with low available RAM")
             }
 
             if case .critical = MLXServerMemoryGuard.classify(
@@ -111,12 +116,13 @@ extension UnitTests {
                     metalBytes: 18 * gib,
                     vmPressureLevel: 1,
                     compressorSegmentTotal: 780,
-                    compressorSegmentLimit: 1000
+                    compressorSegmentLimit: 1000,
+                    hostAvailableBytes: 4 * gib
                 ),
                 config: cfg
             ) {
             } else {
-                Issue.record("Expected .critical at 78% compressor segments")
+                Issue.record("Expected .critical at 78% compressor segments with low available RAM")
             }
 
             if case .critical = MLXServerMemoryGuard.classify(
@@ -231,6 +237,133 @@ extension UnitTests {
             let footprint = MLXServerMemoryGuard.readProcessFootprintBytes()
             #expect((footprint ?? 0) > 0)
         }
+
+        @Test("Darwin host_statistics64 reports positive host available RAM")
+        func darwinHostAvailableReadsLive() {
+            let available = MLXServerMemoryGuard.readHostAvailableBytes()
+            #expect((available ?? 0) > 0)
+        }
         #endif
+
+        @Test("Dragon 512 GiB host with 73.66% or 86% compressor segments, pressure=1, and 350 GiB available returns .ok")
+        func compressorRatioIgnoredWhenPressureNormalAndHostRamAbundant() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
+
+            // Exact Dragon live state: 73.66% compressor segments, vmPressure=1, 350 GiB free RAM.
+            #expect(
+                MLXServerMemoryGuard.classify(
+                    snapshot: .init(
+                        metalBytes: 18 * gib,
+                        physFootprintBytes: 20 * gib,
+                        vmPressureLevel: 1,
+                        compressorSegmentTotal: 1_853_604,
+                        compressorSegmentLimit: 2_516_582,
+                        hostAvailableBytes: 350 * gib,
+                        hostTotalBytes: 512 * gib
+                    ),
+                    config: cfg
+                ) == .ok
+            )
+
+            // 86% compressor segments with pressure=1 and 350 GiB free must NOT trigger .critical (_exit(75)).
+            #expect(
+                MLXServerMemoryGuard.classify(
+                    snapshot: .init(
+                        metalBytes: 18 * gib,
+                        physFootprintBytes: 20 * gib,
+                        vmPressureLevel: 1,
+                        compressorSegmentTotal: 860,
+                        compressorSegmentLimit: 1000,
+                        hostAvailableBytes: 350 * gib,
+                        hostTotalBytes: 512 * gib
+                    ),
+                    config: cfg
+                ) == .ok
+            )
+
+            // 73.66% + vmPressure=2 -> MUST return .warn.
+            if case .warn = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 18 * gib,
+                    physFootprintBytes: 20 * gib,
+                    vmPressureLevel: 2,
+                    compressorSegmentTotal: 1_853_604,
+                    compressorSegmentLimit: 2_516_582,
+                    hostAvailableBytes: 350 * gib,
+                    hostTotalBytes: 512 * gib
+                ),
+                config: cfg
+            ) {
+            } else {
+                Issue.record("Expected .warn at 73.66% compressor segments when vmPressureLevel=2")
+            }
+
+            // 73.66% + vmPressure=1 + low hostAvailableBytes (4 GiB) -> MUST return .warn.
+            if case .warn = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 18 * gib,
+                    physFootprintBytes: 20 * gib,
+                    vmPressureLevel: 1,
+                    compressorSegmentTotal: 1_853_604,
+                    compressorSegmentLimit: 2_516_582,
+                    hostAvailableBytes: 4 * gib,
+                    hostTotalBytes: 512 * gib
+                ),
+                config: cfg
+            ) {
+            } else {
+                Issue.record("Expected .warn at 73.66% compressor segments with 4 GiB available RAM")
+            }
+
+            // 86% + vmPressure=2 -> MUST return .critical.
+            if case .critical = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 18 * gib,
+                    physFootprintBytes: 20 * gib,
+                    vmPressureLevel: 2,
+                    compressorSegmentTotal: 860,
+                    compressorSegmentLimit: 1000,
+                    hostAvailableBytes: 350 * gib,
+                    hostTotalBytes: 512 * gib
+                ),
+                config: cfg
+            ) {
+            } else {
+                Issue.record("Expected .critical at 86% compressor segments when vmPressureLevel=2")
+            }
+
+            // 86% + vmPressure=1 + low hostAvailableBytes (4 GiB) -> MUST return .critical.
+            if case .critical = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 18 * gib,
+                    physFootprintBytes: 20 * gib,
+                    vmPressureLevel: 1,
+                    compressorSegmentTotal: 860,
+                    compressorSegmentLimit: 1000,
+                    hostAvailableBytes: 4 * gib,
+                    hostTotalBytes: 512 * gib
+                ),
+                config: cfg
+            ) {
+            } else {
+                Issue.record("Expected .critical at 86% compressor segments with 4 GiB available RAM")
+            }
+
+            // Conservative fallback: when both vmPressureLevel and hostAvailableBytes are nil,
+            // compressor segment thresholds remain active.
+            if case .warn = MLXServerMemoryGuard.classify(
+                snapshot: .init(
+                    metalBytes: 18 * gib,
+                    vmPressureLevel: nil,
+                    compressorSegmentTotal: 1_853_604,
+                    compressorSegmentLimit: 2_516_582,
+                    hostAvailableBytes: nil
+                ),
+                config: cfg
+            ) {
+            } else {
+                Issue.record("Expected conservative .warn fallback when both signals are nil")
+            }
+        }
     }
 }

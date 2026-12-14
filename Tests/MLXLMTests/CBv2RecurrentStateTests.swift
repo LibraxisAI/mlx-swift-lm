@@ -492,6 +492,109 @@ final class CBv2RecurrentStateTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testTurn2HybridAdoptionSucceedsAtAdmissionCeilingAndReleasesPinAfterFirstStep() async throws {
+        let chunk = max(32, CBv2AttentionV1.queryBlockSize)
+        let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
+        let spec = try XCTUnwrap(RecurrentFixtureModel(checkpoints: true).recurrentStateSpec)
+        let fixedBytes = try spec.fixedBytesPerRequest() * CBv2RecurrentStateSpec.maximumLiveGenerations
+        let prompt = Array(repeating: 1, count: chunk + 2)
+        // 8 bytes/token (float32, 1 kvHead, headDim 1). Size capacity so
+        // Turn 2 with expanded maxTokens saturates admissibleBytesCapacity and
+        // would fail with .skippedCapacity if donor kvBackingBytes were double-charged.
+        let maxTokens = 40
+        let exactTurn2Bytes = fixedBytes + (prompt.count + maxTokens) * 8
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: exactTurn2Bytes, kvDType: .float32))
+        let engine = EngineV2(
+            model: RecurrentFixtureModel(checkpoints: true), layerKinds: kinds, backend: backend,
+            cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
+            schedulerConfig: .init(
+                maxConcurrentRequests: 1, maxBatchedTokensPerStep: chunk,
+                prefillChunkSize: chunk, maxWaiting: 2, enablePrefixCache: true),
+            admissionConfig: .init(watermarkFraction: 0, elementBytes: 4),
+            hybridPrefixCache: .init(
+                maximumBytes: 128 << 10, modelID: "fixture",
+                promptContractID: "fixture-template", buildID: "fixture-build"))
+        let cache = try XCTUnwrap(engine.hybridPrefixCache)
+
+        let turn1 = await cbv2SchedCollect(try engine.submit(.init(
+            id: .init(1), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 1,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(101))))
+        XCTAssertEqual(turn1.finishReason, .length)
+        let published = await cbv2SchedWait { cache.stats.entries == 1 }
+        XCTAssertTrue(published)
+
+        try engine.requireRequestCanEverFit(
+            promptTokenCount: prompt.count, maxTokens: maxTokens)
+        let turn2 = await cbv2SchedCollect(try engine.submit(.init(
+            id: .init(2), promptTokens: prompt, maxTokens: maxTokens,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(102))))
+        XCTAssertEqual(turn2.finishReason, .length)
+        XCTAssertEqual(turn2.usage?.prefixCacheOutcome, .hit)
+        XCTAssertEqual(turn2.usage?.prefixCachePrefillTokensSaved, chunk)
+        let telemetry = engine.runtimeTelemetrySnapshot()
+        XCTAssertEqual(telemetry.prefixCacheHits, 1)
+        XCTAssertEqual(telemetry.prefixCacheSavedTokens, chunk)
+
+        // Pin must be released after Step 1 so shrinking the bank drops all bytes.
+        XCTAssertEqual(cache.resizeReservation(to: 0), 0)
+        XCTAssertEqual(cache.stats.retainedBytes, 0)
+        await engine.shutdown()
+        XCTAssertEqual(backend.bytesReserved, 0)
+    }
+
+    func testSkippedCapacityDoesNotInflateHybridPrefixCacheHitsTelemetry() async throws {
+        let chunk = max(32, CBv2AttentionV1.queryBlockSize)
+        let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
+        let spec = try XCTUnwrap(RecurrentFixtureModel(checkpoints: true).recurrentStateSpec)
+        let fixedBytes = try spec.fixedBytesPerRequest() * CBv2RecurrentStateSpec.maximumLiveGenerations
+        let prompt = Array(repeating: 1, count: chunk + 1)
+        let oneRequestBytes = fixedBytes + (prompt.count + 1) * 8
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: oneRequestBytes + oneRequestBytes / 2, kvDType: .float32))
+        let engine = EngineV2(
+            model: RecurrentFixtureModel(checkpoints: true), layerKinds: kinds, backend: backend,
+            cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
+            schedulerConfig: .init(
+                maxConcurrentRequests: 2, maxBatchedTokensPerStep: chunk,
+                prefillChunkSize: chunk, maxWaiting: 4, enablePrefixCache: true),
+            admissionConfig: .init(watermarkFraction: 0, elementBytes: 4),
+            hybridPrefixCache: .init(
+                maximumBytes: 128 << 10, modelID: "fixture",
+                promptContractID: "fixture-template", buildID: "fixture-build"))
+        let cache = try XCTUnwrap(engine.hybridPrefixCache)
+
+        _ = await cbv2SchedCollect(try engine.submit(.init(
+            id: .init(1), promptTokens: prompt, maxTokens: 1,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(201))))
+        let published = await cbv2SchedWait { cache.stats.entries == 1 }
+        XCTAssertTrue(published)
+
+        // Exhaust enough AdmissionV2 headroom that Turn 2 passes canEverFit
+        // at submit, hits .skippedCapacity in applyAdoption, and cold-prefills
+        // once the temporary blocker releases.
+        let blocker = CBv2RequestID(999)
+        try engine.admissionForTesting.reserve(
+            id: blocker, additionalTokens: prompt.count + 1)
+        let stream = try engine.submit(.init(
+            id: .init(2), promptTokens: prompt, maxTokens: 1,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(202)))
+        // Wait for the engine queue to finish enqueue + applyAdoption before releasing blocker.
+        engine.loopForTesting.onEngineQueueSync {}
+        engine.admissionForTesting.releaseAll(id: blocker)
+
+        let turn2 = await cbv2SchedCollect(stream)
+        XCTAssertEqual(turn2.finishReason, .length)
+        XCTAssertEqual(turn2.usage?.prefixCacheOutcome, .skippedCapacity)
+        XCTAssertEqual(turn2.usage?.prefixCachePrefillTokensSaved, 0)
+        let telemetry = engine.runtimeTelemetrySnapshot()
+        XCTAssertEqual(
+            telemetry.prefixCacheHits, 0,
+            "skippedCapacity cold fallback must not increment prefixCacheHits with saved_tokens=0")
+        XCTAssertEqual(telemetry.prefixCacheSavedTokens, 0)
+        await engine.shutdown()
+    }
+
     func testShutdownWaitsForCancelledCheckpointRetirement() async throws {
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]

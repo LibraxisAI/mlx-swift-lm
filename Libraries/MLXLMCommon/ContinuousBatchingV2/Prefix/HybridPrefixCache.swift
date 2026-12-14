@@ -235,7 +235,6 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         }
         lock.unlock()
         if let matchedHit {
-            telemetryCounters.recordPrefixCacheHit()
             return matchedHit
         }
         if shouldRecordMiss {
@@ -301,6 +300,9 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         }
         lock.unlock()
         if recordedSavedTokens > 0 {
+            // Record hit and saved tokens together only once adoption succeeds,
+            // so skipped/failed adoptions never inflate hits with saved_tokens=0.
+            telemetryCounters.recordPrefixCacheHit()
             telemetryCounters.recordPrefixCacheSavedTokens(recordedSavedTokens)
         }
     }

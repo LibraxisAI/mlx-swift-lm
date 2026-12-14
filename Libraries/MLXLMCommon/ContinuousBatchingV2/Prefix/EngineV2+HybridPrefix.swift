@@ -56,11 +56,12 @@ extension EngineV2 {
                     total + (row.map { $0.keys.nbytes + $0.values.nbytes } ?? 0)
                 },
                 maximumSequenceLength: maximumSequenceLength,
+                nominalFullKVBytesPerToken: admission.fullKVBytesPerToken,
                 // Native adoption builds a lazy copy into fresh request storage.
                 // Keep its source backing covered even if the donor is evicted
                 // before that graph finishes; do not infer dtype from slab slack.
                 additionalStagedBackingBytes: hit.kvBackingBytes,
-                reserveFullSequenceTokens: true),
+                reserveFullSequenceTokens: !usesIncrementalPagedReservation),
             plan.strategy == .direct, plan.replayStart == hit.checkpoint.position
         else {
             cache.endAdoption(pin: hit.pin)

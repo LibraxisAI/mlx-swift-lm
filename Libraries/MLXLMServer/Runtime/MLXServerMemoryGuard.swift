@@ -73,19 +73,25 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         public let vmPressureLevel: Int?
         public let compressorSegmentTotal: Int?
         public let compressorSegmentLimit: Int?
+        public let hostAvailableBytes: Int?
+        public let hostTotalBytes: Int?
 
         public init(
             metalBytes: Int,
             physFootprintBytes: Int? = nil,
             vmPressureLevel: Int?,
             compressorSegmentTotal: Int?,
-            compressorSegmentLimit: Int?
+            compressorSegmentLimit: Int?,
+            hostAvailableBytes: Int? = nil,
+            hostTotalBytes: Int? = nil
         ) {
             self.metalBytes = metalBytes
             self.physFootprintBytes = physFootprintBytes
             self.vmPressureLevel = vmPressureLevel
             self.compressorSegmentTotal = compressorSegmentTotal
             self.compressorSegmentLimit = compressorSegmentLimit
+            self.hostAvailableBytes = hostAvailableBytes
+            self.hostTotalBytes = hostTotalBytes
         }
 
         public var effectiveFootprintBytes: Int {
@@ -255,11 +261,43 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         return ticket
     }
 
+    /// Low-headroom floor for host available RAM (`min(32 GiB, hostBytes / 8)`).
+    /// When `hostBytes <= 0` (unknown), falls back to `32 GiB`.
+    public static func lowAvailableMemoryFloorBytes(hostBytes: Int) -> Int {
+        guard hostBytes > 0 else { return 32 * gib }
+        return min(32 * gib, hostBytes / 8)
+    }
+
+    /// Gates `vm.compressor.segment` `.warn`/`.critical` escalation on real
+    /// memory pressure. On large Apple Silicon hosts (e.g. 512 GiB), macOS
+    /// routinely parks 70%+ of compressor segment slots with >300 GiB free RAM
+    /// and `kern.memorystatus_vm_pressure_level == 1` (NORMAL).
+    ///
+    /// Escalate on compressor segment ratio ONLY when:
+    /// - `vmPressureLevel >= 2` (kernel warning/urgent/critical pressure), OR
+    /// - `hostAvailableBytes <= lowAvailableMemoryFloorBytes` (genuine low host RAM), OR
+    /// - `vmPressureLevel == nil && hostAvailableBytes == nil` (conservative fallback
+    ///   when neither signal could be sampled).
+    public static func allowsCompressorEscalation(snapshot: Snapshot, config: Config) -> Bool {
+        if let pressure = snapshot.vmPressureLevel, pressure >= 2 {
+            return true
+        }
+        let totalHostBytes = snapshot.hostTotalBytes ?? config.hostBytes
+        let lowFloor = lowAvailableMemoryFloorBytes(hostBytes: totalHostBytes)
+        if let available = snapshot.hostAvailableBytes, available <= lowFloor {
+            return true
+        }
+        return snapshot.vmPressureLevel == nil && snapshot.hostAvailableBytes == nil
+    }
+
     public static func classify(snapshot: Snapshot, config: Config) -> Verdict {
+        let compressorConfirmed = allowsCompressorEscalation(snapshot: snapshot, config: config)
         if let pressure = snapshot.vmPressureLevel, pressure >= 4 {
             return .critical("kern.memorystatus_vm_pressure_level=\(pressure)")
         }
-        if let ratio = snapshot.compressorSegmentRatio, ratio >= config.criticalCompressorRatio {
+        if compressorConfirmed, let ratio = snapshot.compressorSegmentRatio,
+            ratio >= config.criticalCompressorRatio
+        {
             let pct = Int((ratio * 100).rounded())
             return .critical("vm.compressor.segment ratio=\(pct)%")
         }
@@ -275,7 +313,9 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         if let pressure = snapshot.vmPressureLevel, pressure >= 2 {
             return .warn("kern.memorystatus_vm_pressure_level=\(pressure)")
         }
-        if let ratio = snapshot.compressorSegmentRatio, ratio >= config.warnCompressorRatio {
+        if compressorConfirmed, let ratio = snapshot.compressorSegmentRatio,
+            ratio >= config.warnCompressorRatio
+        {
             let pct = Int((ratio * 100).rounded())
             return .warn("vm.compressor.segment ratio=\(pct)%")
         }
@@ -329,6 +369,39 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         #endif
     }
 
+    /// Host available memory in bytes via Darwin `host_statistics64`
+    /// (`(free_count + inactive_count + purgeable_count) * page_size`).
+    /// Pure Mach kernel syscall — never touches MLX allocator locks.
+    public static func readHostAvailableBytes() -> Int? {
+        #if canImport(Darwin)
+            var stats = vm_statistics64_data_t()
+            var count = mach_msg_type_number_t(
+                MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+            let host = mach_host_self()
+            defer { mach_port_deallocate(mach_task_self_, host) }
+            let status = withUnsafeMutablePointer(to: &stats) { ptr in
+                ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                    host_statistics64(host, HOST_VM_INFO64, intPtr, &count)
+                }
+            }
+            guard status == KERN_SUCCESS else { return nil }
+            var pageSize: vm_size_t = 0
+            let pageStatus = host_page_size(host, &pageSize)
+            let bytesPerPage = pageStatus == KERN_SUCCESS ? Int(pageSize) : Int(getpagesize())
+            guard bytesPerPage > 0 else { return nil }
+            let availablePages =
+                UInt64(stats.free_count)
+                + UInt64(stats.inactive_count)
+                + UInt64(stats.purgeable_count)
+            let (bytes, overflow) = availablePages.multipliedReportingOverflow(
+                by: UInt64(bytesPerPage))
+            guard !overflow, bytes <= UInt64(Int.max) else { return nil }
+            return Int(bytes)
+        #else
+            return nil
+        #endif
+    }
+
     /// Lock-free kernel-only sample (no MLX mutexes, safe even if a Metal eval
     /// is wedged inside the allocator).
     public static func sampleKernelSnapshot() -> Snapshot {
@@ -337,7 +410,9 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             physFootprintBytes: readProcessFootprintBytes(),
             vmPressureLevel: readSysctlInt("kern.memorystatus_vm_pressure_level"),
             compressorSegmentTotal: readSysctlInt("vm.compressor.segment.total"),
-            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit")
+            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit"),
+            hostAvailableBytes: readHostAvailableBytes(),
+            hostTotalBytes: readSysctlInt("hw.memsize")
         )
     }
 
@@ -347,7 +422,9 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             physFootprintBytes: readProcessFootprintBytes(),
             vmPressureLevel: readSysctlInt("kern.memorystatus_vm_pressure_level"),
             compressorSegmentTotal: readSysctlInt("vm.compressor.segment.total"),
-            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit")
+            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit"),
+            hostAvailableBytes: readHostAvailableBytes(),
+            hostTotalBytes: readSysctlInt("hw.memsize")
         )
     }
 
@@ -439,7 +516,9 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
                 metalBytes: metalBytes, physFootprintBytes: kernelSnap.physFootprintBytes,
                 vmPressureLevel: kernelSnap.vmPressureLevel,
                 compressorSegmentTotal: kernelSnap.compressorSegmentTotal,
-                compressorSegmentLimit: kernelSnap.compressorSegmentLimit)
+                compressorSegmentLimit: kernelSnap.compressorSegmentLimit,
+                hostAvailableBytes: kernelSnap.hostAvailableBytes,
+                hostTotalBytes: kernelSnap.hostTotalBytes)
             if metalBytes > config.footprintCeilingBytes {
                 let usedMB = metalBytes / (1 << 20)
                 let capMB = config.footprintCeilingBytes / (1 << 20)

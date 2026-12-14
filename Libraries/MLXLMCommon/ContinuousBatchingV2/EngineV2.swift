@@ -161,7 +161,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     var hasNativeCompletionTracking: Bool { nativeShutdownState != nil }
     private let issuedNativeExecutionContract: CBv2NativeExecutionContract?
     private let loop: EngineLoopV2
-    private let admission: AdmissionV2
+    let admission: AdmissionV2
 
     /// Reports the actual admission owner, not a provider capability marker.
     public var usesProcessMemoryOwner: Bool { admission.hasProcessMemoryOwner }
@@ -192,6 +192,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     private let residentPrefixBackend: (any CBv2PagedPrefixSharingBackend)?
     public let prefixReuseCapability: CBv2PrefixReuseCapability
     public let modelCapabilities: CBv2ModelCapabilities
+    let usesIncrementalPagedReservation: Bool
     public let hybridPrefixCache: CBv2HybridPrefixCache?
     /// The plan kind bank adoptions target: the backend's own, captured at
     /// construction because lookups run on submitting threads.
@@ -985,7 +986,6 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         // park an actively decoding request behind ~1.6s of prefill in one
         // asyncEval/readback boundary. Pure-prefill steps stay uncapped.
         let scheduler = SchedulerV2(config: schedulerConfig, capacity: admission)
-        scheduler.reserveFullSequenceTokens = segmentedPool?.segmentGrant != nil
         scheduler.fixedPrefillChunkGrid =
             modelCapabilities.requiresFixedPrefillChunkGrid
             ? schedulerConfig.prefillChunkSize : nil
@@ -1213,6 +1213,14 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             nativeState = nil
         }
         self.nativeShutdownState = nativeState
+        let usesIncrementalPagedReservation = Self.usesIncrementalPagedReservation(
+            backend: backend,
+            hasCompleteCheckpointConsumer: self.completePrefixCache != nil
+                || self.completeCheckpointCapture != nil,
+            hasResidentPrefixConsumer: residentPrefixBackend != nil)
+        self.usesIncrementalPagedReservation = usesIncrementalPagedReservation
+        scheduler.reserveFullSequenceTokens =
+            segmentedPool?.segmentGrant != nil && !usesIncrementalPagedReservation
         let nativeCleanup: (@Sendable () -> Void)?
         if nativeState != nil {
             nativeCleanup = { admission.closeProcessMemoryOwner() }
@@ -1238,6 +1246,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             causalMediaCheckpoints: modelCapabilities.supportsCausalMediaCheckpointReuse,
             prefixReuseCapability: prefixReuseCapability,
             nominalFullKVBytesPerToken: admission.fullKVBytesPerToken,
+            usesIncrementalPagedReservation: usesIncrementalPagedReservation,
             mtp: mtpDriver,
             config: loopConfig,
             gauges: gauges,
@@ -1461,10 +1470,38 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             maxBatchedTokensPerStep: schedulerConfig.maxBatchedTokensPerStep)
     }
 
+    /// Whether a segmented paged backend can reserve pages incrementally per
+    /// computed/adopted token and grow via `extendReservation` instead of
+    /// reserving `prompt + maxTokens` upfront on step 1.
+    static func usesIncrementalPagedReservation(
+        backend: any CBv2KVBackend,
+        hasCompleteCheckpointConsumer: Bool,
+        hasResidentPrefixConsumer: Bool
+    ) -> Bool {
+        guard let paged = backend as? PagedKVBackend else { return false }
+        return paged.pool.segmentGrant != nil
+            && paged.nativeModelBinding == nil
+            && paged.glm5NextModelBinding == nil
+            && !paged.pool.usesStepOwnedAttention
+            && paged.pool.config.quantization == nil
+            && !hasCompleteCheckpointConsumer
+            && !hasResidentPrefixConsumer
+    }
+
+    /// Whether this engine prepays full-sequence (`prompt + maxTokens`) KV
+    /// reservations up front on step 1.
+    package var reservesFullSequenceTokens: Bool {
+        loop.reservesFullSequenceTokens
+    }
+
     /// Checks the single-request KV ceiling without reserving any capacity.
     package func requireRequestCanEverFit(
-        promptTokenCount: Int, maxTokens: Int, concurrentRequests: Int = 1
+        promptTokenCount: Int, maxTokens: Int, concurrentRequests: Int = 1,
+        additionalBackendBytes: Int = 0
     ) throws {
+        guard additionalBackendBytes >= 0 else {
+            throw CBv2KVError.backendIneligible(reason: "negative additional backend bytes")
+        }
         let pool = (backend as? PagedKVBackend)?.pool
         let completion =
             pool?.segmentGrant != nil ? max(maxTokens, 1) : max(maxTokens, 0)
@@ -1479,15 +1516,17 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         } else {
             overhead = 0
         }
-        guard !overflow,
+        let (extraBytes, extraOverflow) = overhead.addingReportingOverflow(additionalBackendBytes)
+        guard !overflow, !extraOverflow,
             admission.canEverFit(
                 promptTokens: promptTokenCount,
                 maxTokens: completion,
-                additionalBackendBytes: overhead,
+                additionalBackendBytes: extraBytes,
                 concurrentRequests: concurrentRequests)
         else {
             let allocated = overflow ? Int.max : admission.allocatedBytes(forTokens: tokens)
-            let (needed, sumOverflow) = allocated.addingReportingOverflow(overhead)
+            let (needed, sumOverflow) = allocated.addingReportingOverflow(
+                extraOverflow ? Int.max : extraBytes)
             throw CBv2KVError.capacityExhausted(
                 needed: sumOverflow ? Int.max : needed,
                 available: admission.admissibleBytesCapacity / max(1, concurrentRequests))
@@ -1886,7 +1925,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 maximumSequenceLength:
                     request.promptTokens.count + max(request.maxTokens, 1),
                 nominalFullKVBytesPerToken: admission.fullKVBytesPerToken,
-                reserveFullSequenceTokens: (backend as? PagedKVBackend)?.pool.segmentGrant != nil)
+                reserveFullSequenceTokens:
+                    (backend as? PagedKVBackend)?.pool.segmentGrant != nil
+                    && !usesIncrementalPagedReservation)
         else {
             prefixCache.endAdoption(
                 requestID: cacheRequestID, tokens: request.promptTokens, matched: hit.matched,
@@ -1967,7 +2008,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 matchedBoundary: match.matchedTokens,
                 maximumSequenceLength: maxLength,
                 nominalFullKVBytesPerToken: admission.fullKVBytesPerToken,
-                reserveFullSequenceTokens: (backend as? PagedKVBackend)?.pool.segmentGrant != nil),
+                reserveFullSequenceTokens:
+                    (backend as? PagedKVBackend)?.pool.segmentGrant != nil
+                    && !usesIncrementalPagedReservation),
             plan.prefillTokensSaved > 0
         else { return nil }
         return CBv2ResidentPrefixCandidate(

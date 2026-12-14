@@ -45,6 +45,8 @@ extension EngineLoopV2 {
         }
         let pagedMTPWork: CBv2NativePagedMTPWork?
         do {
+            try extendIncrementalPagedReservations(
+                for: work.map { ($0.rec.id, $0.start + $0.count) })
             pagedMTPWork = try CBv2NativePagedMTPWork.make(
                 backend: backend, states: kvStates, work: work, driver: mtp)
         } catch let refusal as CBv2StepScratchRefusal {

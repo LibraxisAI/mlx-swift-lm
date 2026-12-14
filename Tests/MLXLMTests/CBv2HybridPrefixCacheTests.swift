@@ -337,4 +337,31 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         XCTAssertEqual(cache.resizeReservation(to: 0), 0)
     }
 
+    func testTelemetryRecordsHitOnlyWhenAdoptionSavesTokens() async throws {
+        let cache = cache()
+        stage(cache, id: 1, position: 4)
+        await publish(cache, id: 1, tokens: Array(0 ..< 8), salt: nil)
+
+        // Lookup alone must NOT increment prefixCacheHits until adoption succeeds.
+        let skipped = try XCTUnwrap(
+            cache.lookup(tokens: Array(0 ..< 8), cacheSalt: nil, maximumChunkSize: 4))
+        XCTAssertEqual(cache.telemetrySnapshot().prefixCacheHits, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().prefixCacheSavedTokens, 0)
+
+        // Failed / skipped adoption (tokensSaved == 0) must keep hits == 0.
+        cache.endAdoption(pin: skipped.pin, tokensSaved: 0)
+        XCTAssertEqual(cache.telemetrySnapshot().prefixCacheHits, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().prefixCacheSavedTokens, 0)
+
+        // Confirmed adoption (tokensSaved > 0) records both hit and saved tokens.
+        let adopted = try XCTUnwrap(
+            cache.lookup(tokens: Array(0 ..< 8), cacheSalt: nil, maximumChunkSize: 4))
+        cache.endAdoption(pin: adopted.pin, tokensSaved: 4)
+        XCTAssertEqual(cache.telemetrySnapshot().prefixCacheHits, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().prefixCacheSavedTokens, 4)
+
+        cache.close()
+        XCTAssertEqual(cache.stats.retainedBytes, 0)
+    }
+
 }

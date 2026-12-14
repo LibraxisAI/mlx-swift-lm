@@ -423,10 +423,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let guided = fallback.guided
         let modelLimits = fallback.modelLimits
         let environment = outputLimitEnvironment
-        // A hybrid request reserves its output KV budget up front.
+        // A full-sequence-reserving request reserves its output KV budget up front.
         let slots =
-            engineCapabilities?.prefixCacheMode == "hybrid"
-            ? engineCapabilities?.maxConcurrency ?? 1 : 1
+            engine.reservesFullSequenceTokens
+            ? max(1, engineCapabilities?.maxConcurrency ?? 1) : 1
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)

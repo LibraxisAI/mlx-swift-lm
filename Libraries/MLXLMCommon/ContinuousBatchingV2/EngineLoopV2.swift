@@ -1110,6 +1110,12 @@ public final class EngineLoopV2: @unchecked Sendable {
     var prefixHitTokens: [CBv2RequestID: Int] = [:]
     /// Lookup/adoption outcome carried to terminal usage.
     var prefixUsageByID: [CBv2RequestID: CBv2PrefixUsage] = [:]
+    /// Hybrid-cache pins held across `applyAdoption` until Step 1 finishes
+    /// evaluating the lazy copy graph in `finalize`.
+    private var pendingHybridAdoptionPins: [CBv2RequestID: (pin: UInt64, tokensSaved: Int)] = [:]
+    /// Temporary donor-backing bytes reserved on `AdmissionV2` when not
+    /// covered by an active hybrid pin; released after Step 1 finishes `eval`.
+    private var pendingAdoptionBackingBytes: [CBv2RequestID: Int] = [:]
     /// Per-request incremental hash/publication state for the page-native L1.
     /// Entries exist only for eligible text requests and are engine-confined.
     var residentPrefixCursorByID: [CBv2RequestID: CBv2PagedPrefixCursor] = [:]
@@ -1122,6 +1128,10 @@ public final class EngineLoopV2: @unchecked Sendable {
     let recurrentCheckpointChunkGrid: Int?
     /// The model's `supportsCausalMediaCheckpointReuse`, for the resident bank.
     let causalMediaCheckpoints: Bool
+    /// When true, segmented unquantized paged rows reserve only actual computed
+    /// or adopted tokens and grow between steps via `extendReservation`.
+    let usesIncrementalPagedReservation: Bool
+    var reservesFullSequenceTokens: Bool { scheduler.reserveFullSequenceTokens }
     /// Donation work that currently owns a retired backend state. Natural
     /// drain cannot complete until each terminal donation releases its state
     /// back on the engine queue.
@@ -1387,6 +1397,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         causalMediaCheckpoints: Bool = false,
         prefixReuseCapability: CBv2PrefixReuseCapability? = nil,
         nominalFullKVBytesPerToken: Int? = nil,
+        usesIncrementalPagedReservation: Bool = false,
         mtp: CBv2MTPRoundDriver? = nil,
         config: CBv2EngineLoopConfig,
         gauges: CBv2EngineGauges,
@@ -1420,6 +1431,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.prefixReuseCapability = resolvedPrefixCapability
         self.nominalFullKVBytesPerToken =
             nominalFullKVBytesPerToken ?? resolvedPrefixCapability.fullKVBytesPerToken
+        self.usesIncrementalPagedReservation = usesIncrementalPagedReservation
         self.mtp = mtp
         self.config = config
         self.gauges = gauges
@@ -2842,11 +2854,29 @@ public final class EngineLoopV2: @unchecked Sendable {
         prefixUsageByID.removeValue(forKey: id)
         residentPrefixCursorByID.removeValue(forKey: id)
         recurrentCheckpointGeometry.removeValue(forKey: id)
+        discardPendingAdoption(id)
         discardHybridCheckpoints(id)
         mtp?.requestDidFinish(id)
     }
 
     // MARK: Prefix-cache adoption (engine thread)
+
+    private func settlePendingAdoptionAfterFirstStep(_ id: CBv2RequestID, succeeded: Bool) {
+        if let pending = pendingHybridAdoptionPins.removeValue(forKey: id) {
+            hybridPrefixCache?.endAdoption(
+                pin: pending.pin, tokensSaved: succeeded ? pending.tokensSaved : 0)
+        }
+        if let backingBytes = pendingAdoptionBackingBytes.removeValue(forKey: id) {
+            capacity?.unreserve(id: id, tokens: 0, bytes: backingBytes)
+        }
+    }
+
+    private func discardPendingAdoption(_ id: CBv2RequestID) {
+        if let pending = pendingHybridAdoptionPins.removeValue(forKey: id) {
+            hybridPrefixCache?.endAdoption(pin: pending.pin, tokensSaved: 0)
+        }
+        pendingAdoptionBackingBytes.removeValue(forKey: id)
+    }
 
     /// Adopt a prepared prefix hit into fresh KV state and fast-forward the
     /// scheduler record. Best-effort: any failure (capacity, backend) falls
@@ -2858,12 +2888,14 @@ public final class EngineLoopV2: @unchecked Sendable {
         requestID: CBv2RequestID
     ) -> Bool {
         let adoptionStartedNanos = DispatchTime.now().uptimeNanoseconds
-        var adoptedHybridTokens = 0
+        var pinTransferredToFirstStep = false
         defer {
             if let checkpoint = adoption.completeCheckpoint {
                 checkpoint.close()
             } else if let pin = adoption.hybridPin {
-                hybridPrefixCache?.endAdoption(pin: pin, tokensSaved: adoptedHybridTokens)
+                if !pinTransferredToFirstStep {
+                    hybridPrefixCache?.endAdoption(pin: pin, tokensSaved: 0)
+                }
             } else {
                 prefixCache?.endAdoption(
                     requestID: adoption.requestID, tokens: adoption.tokens,
@@ -2891,6 +2923,13 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
         }
         let transfersDestinationStage = adoption.completeCheckpoint?.usesDestinationTransfer == true
+        // When `hybridPin` stays pinned in `CBv2HybridPrefixCache` until
+        // Step 1 finishes evaluating the lazy copy, the bank already accounts
+        // for the donor's backing bytes; do not double-charge them in AdmissionV2.
+        let additionalReservationBytes =
+            adoption.hybridPin != nil
+            ? adoption.plan.adoptionAdditionalCapacityBytesWithoutStagedBacking
+            : adoption.plan.initialAdditionalCapacityBytes
         if !transfersDestinationStage, let capacity {
             do {
                 // Frozen replay physically owns full K/V through M from the
@@ -2899,7 +2938,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 try capacity.reserve(
                     id: requestID,
                     additionalTokens: adoption.plan.capacityReservationTokens,
-                    additionalBytes: adoption.plan.initialAdditionalCapacityBytes)
+                    additionalBytes: additionalReservationBytes)
             } catch {
                 markPrefixAdoptionFailed(requestID, outcome: .skippedCapacity)
                 return false  // capacity tight — ordinary submit cold-prefills
@@ -2910,6 +2949,13 @@ public final class EngineLoopV2: @unchecked Sendable {
             let state: [CBv2SequenceKV?]
             if let checkpoint = adoption.completeCheckpoint {
                 state = try adoptCompleteCheckpoint(checkpoint, requestID: requestID)
+            } else if usesIncrementalPagedReservation, let paged = backend as? PagedKVBackend {
+                state = try paged.makeSequenceState(
+                    adopting: adoption.prefix,
+                    plan: adoption.plan,
+                    layerKinds: layerKinds,
+                    maxLength: maxLength,
+                    reservedTokens: adoption.plan.matchedBoundary)
             } else {
                 state = try backend.makeSequenceState(
                     adopting: adoption.prefix,
@@ -2939,7 +2985,11 @@ public final class EngineLoopV2: @unchecked Sendable {
             if let pin = adoption.hybridPin, let checkpoint = adoption.recurrentCheckpoint {
                 hybridPrefixCache?.inheritCheckpoint(
                     pin: pin, checkpoint: checkpoint, requestID: requestID)
-                adoptedHybridTokens = adoption.plan.prefillTokensSaved
+                pendingHybridAdoptionPins[requestID] = (
+                    pin: pin, tokensSaved: adoption.plan.prefillTokensSaved)
+                pinTransferredToFirstStep = true
+            } else if !transfersDestinationStage, adoption.plan.stagedBackingBytes > 0 {
+                pendingAdoptionBackingBytes[requestID] = adoption.plan.stagedBackingBytes
             }
             return true
         } catch {
@@ -2947,7 +2997,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 capacity?.unreserve(
                     id: requestID,
                     tokens: adoption.plan.capacityReservationTokens,
-                    bytes: adoption.plan.initialAdditionalCapacityBytes)
+                    bytes: additionalReservationBytes)
             }
             let outcome: CBv2PrefixCacheOutcome
             if let kvError = error as? CBv2KVError, case .capacityExhausted = kvError {
@@ -2975,6 +3025,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// Preemption discards adopted KV and forces a full recompute. Preserve
     /// genuine miss/policy outcomes; only an actual hit loses its credit.
     private func invalidateAdoptedPrefix(_ requestID: CBv2RequestID) {
+        discardPendingAdoption(requestID)
         recurrentCheckpointGeometry.removeValue(forKey: requestID)
         discardHybridCheckpoints(requestID)
         guard prefixUsageByID[requestID]?.outcome == .hit else { return }
@@ -4479,6 +4530,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         let wallStartedNanos = DispatchTime.now().uptimeNanoseconds
         let buildStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         let ids = plan.assignments.map(\.id)
+        try extendIncrementalPagedReservations(
+            for: ids.map { ($0, scheduler.record(for: $0)!.numComputedTokens) })
         let rowStates = ids.map { kvStates[$0]! }  // presence pre-checked
         let attentionWork = try (backend as? PagedKVBackend)?.prepareAttentionWork(
             assignments: plan.assignments.map { assignment in
@@ -4710,6 +4763,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 RowWork(rec: rec, start: start, count: n, samples: samples, isDecode: isDecode))
         }
         guard !work.isEmpty else { return nil }
+        try extendIncrementalPagedReservations(
+            for: work.map { ($0.rec.id, $0.start + $0.count) })
         let attentionWork = try (backend as? PagedKVBackend)?.prepareAttentionWork(
             assignments: work.map { ($0.rec.id, $0.start ..< ($0.start + $0.count)) },
             states: kvStates)
@@ -5526,6 +5581,16 @@ public final class EngineLoopV2: @unchecked Sendable {
                     .retireBorrowableChunkViews(afterFencedPosition: range.upperBound)
             }
         }
+        // Step 1's GPU eval and readback sync just completed; any lazy prefix
+        // copy graph has materialized, so release held donor pins and any
+        // temporary donor-backing capacity charges.
+        for id in Set(step.computedRanges.keys).union(step.deferredReleases.map(\.id)) {
+            let succeeded =
+                step.computedRanges[id] != nil
+                && !step.discard.contains(id)
+                && !step.nonFiniteFailures.contains(id)
+            settlePendingAdoptionAfterFirstStep(id, succeeded: succeeded)
+        }
 
         // Publish only the exact work THIS finalized step launched. In the
         // chained path scheduler.numComputedTokens already includes N+1 here,
@@ -6131,6 +6196,9 @@ public final class EngineLoopV2: @unchecked Sendable {
             rec.request.terminalPrecedesCheckpointPublication && nativeShutdownState == nil
         let publishedTerminal: (() -> Void)? = terminalPrecedesPublication ? nil : terminalDelivery
         if hybridPublication == nil { discardHybridCheckpoints(id) }
+        if !(inFlight?.participants.contains(id) ?? false) {
+            discardPendingAdoption(id)
+        }
         if let state = kvStates.removeValue(forKey: id) {
             let donation = donationIntent(for: rec, reason: reason, state: state)
             if let inFlight, inFlight.participants.contains(id) {
@@ -6764,6 +6832,21 @@ public final class EngineLoopV2: @unchecked Sendable {
         releaseRecurrentState(recurrentStates.removeValue(forKey: id))
     }
 
+    /// Grow segmented paged reservations incrementally before a step's graph
+    /// writes past previously reserved pages. Refusals map to
+    /// `CBv2StepScratchRefusal` before any row cursor or page table mutates.
+    func extendIncrementalPagedReservations(for rows: [(id: CBv2RequestID, end: Int)]) throws {
+        guard usesIncrementalPagedReservation, let paged = backend as? PagedKVBackend else {
+            return
+        }
+        try CBv2StepScratchRefusal.typing {
+            for (id, end) in rows {
+                guard let state = kvStates[id] else { continue }
+                try paged.extendReservation(state, toTokens: end)
+            }
+        }
+    }
+
     /// Create per-layer KV state on first execution. On `capacityExhausted`
     /// (several same-step admissions racing for the last bytes/pages — the
     /// backend's charge is atomic, so losers surface here) the request is
@@ -6779,8 +6862,18 @@ public final class EngineLoopV2: @unchecked Sendable {
         if let state = kvStates[rec.id] { return state }
         do {
             let maxLength = rec.request.promptTokens.count + max(rec.request.maxTokens, 1)
-            let state = try backend.makeSequenceState(
-                layerKinds: layerKinds, promptLength: rec.tokens.count, maxLength: maxLength)
+            let state: [CBv2SequenceKV?]
+            if usesIncrementalPagedReservation, let paged = backend as? PagedKVBackend {
+                let initialTokens = min(maxLength, max(1, rec.numComputedTokens))
+                state = try paged.makeSequenceState(
+                    layerKinds: layerKinds,
+                    promptLength: initialTokens,
+                    maxLength: maxLength,
+                    reservedTokens: initialTokens)
+            } else {
+                state = try backend.makeSequenceState(
+                    layerKinds: layerKinds, promptLength: rec.tokens.count, maxLength: maxLength)
+            }
             do {
                 if let recurrent = try makeRecurrentRequestState() {
                     recurrentStates[rec.id] = recurrent

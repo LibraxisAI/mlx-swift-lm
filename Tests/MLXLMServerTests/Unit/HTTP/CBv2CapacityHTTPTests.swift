@@ -262,6 +262,165 @@ extension UnitTests {
             await engine.shutdown()
         }
 
+        @Test func segmentedPagedOmittedOutputPreservesFullBudgetAvoidsStarvationAndAdoptsTurn2()
+            async throws
+        {
+            let chunk = 256
+            let kinds = [CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2)]
+            let pageBytes = 2 * 1 * 16 * 64 * 2  // 4096 B/page (256 B/token, pageSize=16)
+            // 512 pages (2 MiB, 8_192 tokens nominal), 5% watermark -> ~1.9 MiB admissible, 1/4 slot ~486 KiB.
+            // A 2_561-token prompt (~640 KiB, > 1/4 of pool so fits(1, 4) == false) with omitted
+            // max_output_tokens keeps its full un-truncated output ceiling (> 2_000 tokens), does NOT
+            // lock 95% of kv_bytes_reserved up front, lets a concurrent short request finish while it is
+            // still running, and still adopts Turn 2 (2_560 cached tokens) without .skippedCapacity.
+            let prefixMatched = 10 * chunk
+            let prompt = Array(repeating: 1, count: prefixMatched + 1)
+            let model = RecurrentAdmissionFixtureModel(
+                convBytes: 128, ssmBytes: 128, checkpoints: true)
+            let backend = try PagedKVBackend(
+                layerKinds: kinds,
+                config: .init(
+                    capacityBytes: 512 * pageBytes,
+                    dtype: .bfloat16,
+                    maxPrefillChunk: chunk,
+                    nominalMaxSequenceLength: 8192,
+                    segmentSizeBytes: 32 * pageBytes,
+                    layerDTypes: [.bfloat16]))
+            let prefillReady = DispatchSemaphore(value: 0)
+            let engine = EngineV2(
+                model: model,
+                layerKinds: kinds,
+                backend: backend,
+                cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
+                sampler: CBv2GreedySampler(),
+                schedulerConfig: .init(
+                    maxConcurrentRequests: 4,
+                    maxBatchedTokensPerStep: chunk,
+                    prefillChunkSize: chunk,
+                    maxWaiting: 8,
+                    enablePrefixCache: true),
+                admissionConfig: .init(watermarkFraction: 0.05, elementBytes: 2),
+                hybridPrefixCache: .init(
+                    maximumBytes: 2 << 20, modelID: "fixture",
+                    promptContractID: "fixture-template", buildID: "fixture-build",
+                    permitsPagedStorage: true))
+            #expect(!engine.reservesFullSequenceTokens)
+            #expect(
+                (try? engine.requireRequestCanEverFit(
+                    promptTokenCount: prompt.count, maxTokens: 1, concurrentRequests: 4)) == nil)
+
+            let turn1Budget = try #require(
+                MLXCBv2ServerEngine.fittingOutputTokenLimit(
+                    nil,
+                    defaultLimit: 262_144 - prompt.count
+                ) { limit in
+                    (try? engine.requireRequestCanEverFit(
+                        promptTokenCount: prompt.count, maxTokens: limit)) != nil
+                })
+            // Output budget reaches the exact pool/allocator ceiling (no 1/slots truncation):
+            // turn1Budget + 1 must fail requireRequestCanEverFit.
+            #expect(turn1Budget > 1_500)
+            #expect(
+                (try? engine.requireRequestCanEverFit(
+                    promptTokenCount: prompt.count, maxTokens: turn1Budget + 1)) == nil)
+
+            var turn1Request = CBv2Request(
+                id: .init(1), promptTokens: prompt, maxTokens: turn1Budget,
+                stopTokens: [0], cacheSalt: "konrad", prefixCacheReceiptID: .init(101))
+            turn1Request.onPrefillCompleted = { _ in prefillReady.signal() }
+            let turn1Stream = try engine.submit(turn1Request)
+            let turn1Task = Task { () -> (CBv2FinishReason?, CBv2Usage?) in
+                for await event in turn1Stream {
+                    if case .finished(let reason, let usage) = event {
+                        return (reason, usage)
+                    }
+                }
+                return (nil, nil)
+            }
+
+            let signaled = await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    continuation.resume(
+                        returning: prefillReady.wait(timeout: .now() + 10) == .success)
+                }
+            }
+            #expect(signaled)
+            // Turn 1 only reserved its computed prompt (~1/3 of pool), NOT 95% upfront.
+            let reservedAfterPrefill = engine.capacity().kvBytesReserved
+            #expect(reservedAfterPrefill > 0)
+            #expect(reservedAfterPrefill < engine.admissibleKVBytesCapacity * 2 / 3)
+
+            // Concurrent short request must run and FINISH while Turn 1 is still active.
+            let shortStream = try engine.submit(.init(
+                id: .init(2), promptTokens: [2, 3, 4, 5], maxTokens: 2,
+                stopTokens: [99], cacheSalt: "other", prefixCacheReceiptID: .init(102)))
+            var shortReason: CBv2FinishReason?
+            for await event in shortStream {
+                if case .finished(let reason, _) = event {
+                    shortReason = reason
+                }
+            }
+            #expect(shortReason == .length)
+
+            model.setEmitZero(true)
+            let (turn1Reason, _) = await turn1Task.value
+            #expect(turn1Reason == .stop)
+
+            let cache = try #require(engine.hybridPrefixCache)
+            let deadline = Date().addingTimeInterval(5)
+            while cache.stats.entries == 0 && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(cache.stats.entries == 1)
+
+            // Turn 2 with omitted maxTokens (full ceiling) adopts the 1_024-token prefix.
+            model.setEmitZero(false)
+            let turn2Prompt = prompt + [9]
+            let turn2Budget = try #require(
+                MLXCBv2ServerEngine.fittingOutputTokenLimit(
+                    nil,
+                    defaultLimit: 262_144 - turn2Prompt.count
+                ) { limit in
+                    (try? engine.requireRequestCanEverFit(
+                        promptTokenCount: turn2Prompt.count, maxTokens: limit)) != nil
+                })
+            // Output budget on Turn 2 reaches the exact pool ceiling as well.
+            #expect(turn2Budget > 1_500)
+            #expect(
+                (try? engine.requireRequestCanEverFit(
+                    promptTokenCount: turn2Prompt.count, maxTokens: turn2Budget + 1)) == nil)
+            let turn2PrefillReady = DispatchSemaphore(value: 0)
+            var turn2Request = CBv2Request(
+                id: .init(3), promptTokens: turn2Prompt, maxTokens: turn2Budget,
+                stopTokens: [0], cacheSalt: "konrad", prefixCacheReceiptID: .init(103))
+            turn2Request.onPrefillCompleted = { _ in
+                turn2PrefillReady.signal()
+            }
+            let turn2Stream = try engine.submit(turn2Request)
+            _ = await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    continuation.resume(
+                        returning: turn2PrefillReady.wait(timeout: .now() + 10) == .success)
+                }
+            }
+            model.setEmitZero(true)
+
+            var turn2Outcome: CBv2PrefixCacheOutcome?
+            var turn2Saved = 0
+            for await event in turn2Stream {
+                if case .finished(_, let usage) = event {
+                    turn2Outcome = usage.prefixCacheOutcome
+                    turn2Saved = usage.prefixCachePrefillTokensSaved
+                }
+            }
+            #expect(turn2Outcome == .hit)
+            #expect(turn2Saved == prefixMatched)
+            #expect(engine.runtimeTelemetrySnapshot().prefixCacheHits == 1)
+            #expect(engine.runtimeTelemetrySnapshot().prefixCacheSavedTokens == prefixMatched)
+
+            await engine.shutdown()
+        }
+
         struct BudgetCase: Sendable {
             let requested: Int?
             var defaultLimit: Int?
@@ -395,5 +554,59 @@ private final class AdmissionOnlyModel: CBv2SteppableModel, CBv2LayerCacheProvid
 
     func layerCaches(rowStates: [[CBv2SequenceKV?]]) -> [CBv2AttendingLayerCache] {
         fatalError("The admission test must not allocate cache arrays.")
+    }
+}
+
+private final class RecurrentAdmissionFixtureModel: CBv2RecurrentSteppableModel {
+    let cbv2Capabilities: CBv2ModelCapabilities
+    let recurrentStateSpec: CBv2RecurrentStateSpec?
+    private let lock = NSLock()
+    private var emitZero = false
+
+    init(convBytes: Int, ssmBytes: Int, checkpoints: Bool) {
+        var capabilities = CBv2ModelCapabilities.initialRecurrentTarget
+        capabilities.supportsRecurrentCheckpointReuse = checkpoints
+        capabilities.supportsPagedKV = true
+        capabilities.requiresNativePagedKV = true
+        self.cbv2Capabilities = capabilities
+        let convElems = max(1, convBytes / (3 * 4))
+        let ssmElems = max(1, ssmBytes / (3 * 4))
+        self.recurrentStateSpec = CBv2RecurrentStateSpec(layers: [
+            CBv2RecurrentLayerStateSpec(
+                modelLayerIndex: 0,
+                convShape: [1, 1, convElems], convDType: .float32,
+                ssmShape: [1, 1, 1, ssmElems], ssmDType: .float32)
+        ])
+    }
+
+    func setEmitZero(_ enabled: Bool) {
+        lock.withLock { emitZero = enabled }
+    }
+
+    func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+        preconditionFailure("fixture requires recurrent forward")
+    }
+
+    func forward(
+        tokens: MLXArray, caches: [CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation]
+    ) -> MLXArray {
+        let batch = tokens.dim(0)
+        let seqLen = tokens.dim(1)
+        let q = MLXArray.zeros([batch, 2, seqLen, 64], dtype: .bfloat16)
+        let kv = MLXArray.zeros([batch, 1, seqLen, 64], dtype: .bfloat16)
+        for cache in caches {
+            _ = cache.updateAndAttend(queries: q, keys: kv, values: kv, scale: 1, sinks: nil)
+        }
+        let spec = recurrentStateSpec!.layers[0]
+        for evaluation in recurrentState {
+            let prev = evaluation.inputState(modelLayerIndex: 0)
+            let conv = (prev?.conv ?? MLXArray.zeros(spec.convShape, dtype: .float32)) + 1
+            let ssm = (prev?.ssm ?? MLXArray.zeros(spec.ssmShape, dtype: .float32)) + 1
+            try! evaluation.stage(modelLayerIndex: 0, conv: conv, ssm: ssm)
+        }
+        let token0 = lock.withLock { emitZero }
+        let logits: [Float] = token0 ? [1, 0] : [0, 1]
+        return broadcast(MLXArray(logits).reshaped(1, 1, 2), to: [batch, seqLen, 2])
     }
 }

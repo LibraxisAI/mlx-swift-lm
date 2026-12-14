@@ -283,7 +283,7 @@ public struct CBv2PrefixReuseCapability: Sendable, Equatable {
         let (initialAdditionalCapacityBytes, backingOverflow) =
             withWindows.addingReportingOverflow(additionalStagedBackingBytes)
         guard !windowOverflow, !backingOverflow else { return nil }
-        return CBv2PrefixReusePlan(
+        var plan = CBv2PrefixReusePlan(
             backend: backend,
             strategy: strategy,
             matchedBoundary: matchedBoundary,
@@ -299,6 +299,8 @@ public struct CBv2PrefixReuseCapability: Sendable, Equatable {
             fullCapacityTokensReserved: fullCapacityTokens,
             stagedFullKVBytes: stagedBytes,
             residentFullKVBytes: residentBytes)
+        plan.stagedBackingBytes = additionalStagedBackingBytes
+        return plan
     }
 
     /// Preserve the historical backend-only contract: callers already hand
@@ -400,6 +402,16 @@ public struct CBv2PrefixReusePlan: Sendable, Equatable {
     /// keeps the solo forward every complete-checkpoint adopter had while
     /// `recurrentChunkSize` excluded it.
     public var excludesPackedPrefill = false
+    /// Temporary donor-backing coverage included in `initialAdditionalCapacityBytes`
+    /// when `additionalStagedBackingBytes > 0`. Released once the first step
+    /// evaluates the adopted copy, or omitted from `AdmissionV2` reservation
+    /// while the donor remains pinned in `CBv2HybridPrefixCache`.
+    public var stagedBackingBytes: Int = 0
+
+    /// `initialAdditionalCapacityBytes` without temporary donor-backing coverage.
+    public var adoptionAdditionalCapacityBytesWithoutStagedBacking: Int {
+        max(0, initialAdditionalCapacityBytes - stagedBackingBytes)
+    }
 
     /// A frozen-full plan with nothing to replay: the adopter promised an
     /// EXACT sliding window ending at M for every windowed layer, so both
