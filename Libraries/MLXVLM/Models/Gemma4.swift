@@ -1914,9 +1914,10 @@ final class Gemma4TextRouter: Module {
 
         let scores = proj(normed)
 
-        let topKIndices = MLX.argPartition(scores, kth: -topKExperts, axis: -1)[
-            .ellipsis, (-topKExperts)...,
-        ]
+        // Expert IDs are discrete. Differentiate the selected scores only.
+        let topKIndices = stopGradient(
+            MLX.argPartition(scores, kth: -topKExperts, axis: -1)[.ellipsis, (-topKExperts)...]
+        )
         var topKWeights = MLX.takeAlong(scores, topKIndices, axis: -1)
         topKWeights = MLX.softmax(topKWeights, axis: -1)
         topKWeights = topKWeights * perExpertScale[topKIndices].asType(topKWeights.dtype)

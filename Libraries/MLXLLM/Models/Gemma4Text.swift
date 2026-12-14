@@ -1228,8 +1228,10 @@ class Gemma4Router: Module {
         let expertScores = Gemma4BatchDecodeProjection.linear(proj, normed)
 
         let kth = expertScores.dim(-1) - topK
-        var topKIndices = MLX.argPartition(expertScores, kth: kth, axis: -1)
-        topKIndices = topKIndices[.ellipsis, kth...]
+        // Expert IDs are discrete. Differentiate the selected scores only.
+        let topKIndices = stopGradient(
+            MLX.argPartition(expertScores, kth: kth, axis: -1)[.ellipsis, kth...]
+        )
 
         var topKWeights = MLX.takeAlong(expertScores, topKIndices, axis: -1)
         topKWeights = MLX.softmax(topKWeights, axis: -1, precise: true)
