@@ -3,18 +3,20 @@ import MLX
 import MLXNN
 import Testing
 
+@testable import MLXLLM
+@testable import MLXLMCommon
+
 #if canImport(Darwin)
 import Darwin
 #else
 import Glibc
 #endif
 
-@testable import MLXLLM
-@testable import MLXLMCommon
-
 @Suite("Qwen4Exp compiled feedforward & lock-free flags", .serialized)
 struct Qwen4ExpCompiledFeedforwardTests {
-    @Test("admits serial T=1, rectangular MTP T=2...6, and batched B=2...4 T=1 only")
+    @Test(
+        "admits serial T=1, rectangular MTP T=2...6, and batched B=2...maximumCandidateRows T=1 only"
+    )
     func shapeAdmissionBounds() {
         for width in 1 ... 6 {
             #expect(Qwen4ExpCompiledFeedforwardCache.admitsShape(rows: 1, width: width))

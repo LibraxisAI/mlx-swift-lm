@@ -7,7 +7,7 @@
 // with explicit recurrent `(convState, ssmState)` tensor inputs and outputs.
 //
 // Admitted shapes (`.bfloat16` on GPU):
-//   - Decode: `(B == 1, T in 1...6)` and `(B in 2...4, T == 1)`
+//   - Decode: `(B == 1, T in 1...6)` and `(B in 2...maximumCandidateRows, T == 1)`
 //   - Rectangular capture-verify: `(B == 1, T in 2...6)`
 //
 // Kill switch: `DARKBLOOM_QWEN4_COMPILED_GDN=0`.
@@ -96,7 +96,8 @@ final class Qwen4ExpCompiledLinearAttentionCache: CompiledTraceInvalidating {
             return false
         }
         guard Qwen4ExpDecodeProfile.fineMode() == nil,
-            Qwen4ExpDecodeProfile.dumpDirectory == nil || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+            Qwen4ExpDecodeProfile.dumpDirectory == nil
+                || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         else { return false }
         guard !CBv2ForwardShapeObservation.isActive else { return false }
         guard MLXHardwareInfo.isCompiledDecodeSupported,
@@ -149,8 +150,9 @@ final class Qwen4ExpCompiledLinearAttentionCache: CompiledTraceInvalidating {
         recurrentState: [CBv2RecurrentStateEvaluation],
         captureRecurrentWindow: Bool
     ) -> MLXArray? {
-        guard isEligible(
-            layer: layer, input: input, captureRecurrentWindow: captureRecurrentWindow),
+        guard
+            isEligible(
+                layer: layer, input: input, captureRecurrentWindow: captureRecurrentWindow),
             let linearAttn = layer.linearAttn
         else {
             Qwen4ExpCompiledGDNInvocation.recordEager()
