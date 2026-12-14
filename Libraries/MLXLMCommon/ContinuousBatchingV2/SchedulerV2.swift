@@ -437,6 +437,15 @@ public final class SchedulerV2 {
         }
         var demandedShortCheckpointPositions: [CBv2RequestID: Int] = [:]
         var demandedCheckpointRanges: [CBv2RequestID: CBv2DemandedCheckpointRange] = [:]
+        func realignedOffGridPrefillChunk(for rec: CBv2ScheduledRequest, proposed: Int) -> Int {
+            config.realignedOffGridPrefillChunk(
+                computedTokens: rec.numComputedTokens,
+                promptTokens: rec.request.promptTokens.count,
+                proposed: proposed,
+                fixedPrefillChunkGrid: fixedPrefillChunkGrid,
+                mixedStepPrefillTokenCap: mixedStepPrefillTokenCap,
+                allowsCheckpointGridRealign: rec.allowsCheckpointGridRealign)
+        }
         func demandedCheckpointChunk(for rec: CBv2ScheduledRequest, proposed: Int) -> Int {
             if fixedPrefillChunkGrid != nil, rec.multimodalBlocks.isEmpty { return proposed }
             let range = config.demandedCheckpointRange(
@@ -687,6 +696,9 @@ public final class SchedulerV2 {
             // block cannot fit this step's remaining budget — skip the row
             // and arm the starvation guard so the NEXT step schedules it
             // first (earlier rows would otherwise starve it indefinitely).
+            if isPrefillRow {
+                n = realignedOffGridPrefillChunk(for: rec, proposed: n)
+            }
             n = demandedCheckpointChunk(for: rec, proposed: n)
             n = rec.snappedChunkTokens(start: rec.numComputedTokens, proposed: n, budget: budget)
             if isPrefillRow, let gridded = gridChunk(for: rec, proposed: max(0, n)) {
@@ -859,6 +871,7 @@ public final class SchedulerV2 {
                 // remaining budget cannot cover the request's first block —
                 // stop admitting (FCFS: younger waiters must not jump a
                 // block-bearing elder).
+                chunk = realignedOffGridPrefillChunk(for: rec, proposed: chunk)
                 chunk = demandedCheckpointChunk(for: rec, proposed: chunk)
                 chunk = rec.snappedChunkTokens(
                     start: rec.numComputedTokens, proposed: chunk, budget: budget)

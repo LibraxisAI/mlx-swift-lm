@@ -274,6 +274,7 @@ private struct CBv2ProjectionRow {
     let maxTokens: Int
     let isMultimodal: Bool
     let requestAllowsCheckpoint: Bool
+    let allowsCheckpointGridRealign: Bool
     let checkpointTargetTokens: Int?
     let isPaused: Bool
     let cancelRequested: Bool
@@ -499,6 +500,7 @@ extension SchedulerV2 {
                 maxTokens: max(0, rec.request.maxTokens),
                 isMultimodal: rec.request.multimodal != nil,
                 requestAllowsCheckpoint: rec.canScheduleDemandedShortCheckpoint,
+                allowsCheckpointGridRealign: rec.allowsCheckpointGridRealign,
                 checkpointTargetTokens: rec.request.prefixCheckpointTargetTokens,
                 isPaused: rec.isPaused,
                 cancelRequested: rec.cancelRequested,
@@ -964,9 +966,16 @@ extension SchedulerV2 {
                 row: inout CBv2ProjectionRow,
                 proposed: Int
             ) -> Int {
+                let realigned = config.realignedOffGridPrefillChunk(
+                    computedTokens: row.computedTokens,
+                    promptTokens: row.promptTokens,
+                    proposed: proposed,
+                    fixedPrefillChunkGrid: fixedPrefillChunkGrid,
+                    mixedStepPrefillTokenCap: mixedStepPrefillTokenCap,
+                    allowsCheckpointGridRealign: row.allowsCheckpointGridRealign)
                 let range = config.demandedCheckpointRange(
                     promptTokens: row.promptTokens, hintTokens: row.checkpointTargetTokens,
-                    computedTokens: row.computedTokens, proposed: proposed,
+                    computedTokens: row.computedTokens, proposed: realigned,
                     armedSoloStripeTokens: soloStripe?.id == row.id ? soloStripe?.tokens : nil,
                     hasPrefixReuse: row.prefixReusePlan != nil,
                     requestAllowsCheckpoint: row.requestAllowsCheckpoint,

@@ -914,4 +914,351 @@ final class CBv2RecurrentStateTests: XCTestCase {
         XCTAssertTrue(
             allClose(batched[1 ..< 2], expectedB, rtol: 1e-4, atol: 1e-4).item(Bool.self))
     }
+
+    func testMixedPrefillOffGridRealignsBackOnto256BoundaryAndRecoversHighCheckpoint() throws {
+        // Reproduce rel16: long solo 512-token prefill -> mixed cap=16 ending
+        // off the 256-token grid (17_152 + 160 = 17_312) -> return to solo 512
+        // up to 67_045 tokens.
+        let promptLength = 67_045
+        let longID = CBv2RequestID(4_001)
+        let shortID = CBv2RequestID(4_002)
+
+        // Baseline proof: without a bridge chunk, 512-token chunks starting at
+        // 17_312 stay off the 256-token grid all the way to prompt end.
+        var unbridged = CBv2RecurrentCheckpointGeometry(position: 17_152, chunkSize: 512)
+        var unbridgedPos = 17_152
+        for _ in 0 ..< 10 {
+            let next = unbridgedPos + 16
+            XCTAssertFalse(
+                unbridged.record(
+                    range: unbridgedPos ..< next, cap: 512, promptLength: promptLength,
+                    packed: false))
+            unbridgedPos = next
+        }
+        XCTAssertEqual(unbridgedPos, 17_312)
+        var unbridgedCaptures: [Int] = []
+        while unbridgedPos < promptLength {
+            let next = min(promptLength, unbridgedPos + 512)
+            if unbridged.record(
+                range: unbridgedPos ..< next, cap: 512, promptLength: promptLength, packed: false)
+            {
+                unbridgedCaptures.append(next)
+            }
+            unbridgedPos = next
+        }
+        XCTAssertTrue(
+            unbridgedCaptures.isEmpty,
+            "without bridge realignment, zero checkpoints land above 17_152")
+
+        // With fix: SchedulerV2 + geometry (exact rel16 mid-prefill arrival).
+        let scheduler = SchedulerV2(
+            config: CBv2SchedulerConfig(
+                maxConcurrentRequests: 4, maxBatchedTokensPerStep: 2_048,
+                prefillChunkSize: 512, mixedStepPrefillTokenCap: 16,
+                maxWaiting: 8, enablePrefixCache: true))
+        try scheduler.enqueue(
+            CBv2Request(
+                id: longID, promptTokens: Array(repeating: 1, count: promptLength), maxTokens: 1,
+                cacheSalt: "rel16"))
+
+        var geometry = CBv2RecurrentCheckpointGeometry()
+        var captured: [Int] = []
+        func stepAndRecord() -> CBv2StepPlan {
+            let start = scheduler.record(for: longID)?.numComputedTokens ?? 0
+            let plan = scheduler.plan()
+            if let assigned = plan.assignments.first(where: { $0.id == longID }) {
+                let end = start + assigned.numTokens
+                let cap = scheduler.record(for: longID)?.plannedPrefillChunkSize ?? 0
+                if end <= promptLength,
+                    geometry.record(
+                        range: start ..< end, cap: cap, promptLength: promptLength, packed: false)
+                {
+                    captured.append(end)
+                }
+            }
+            CBv2SchedSim.confirm(scheduler, plan: plan)
+            return plan
+        }
+
+        // Phase 1: solo 512-token chunks up to 16_896 (33 * 512).
+        for _ in 0 ..< 33 {
+            let plan = stepAndRecord()
+            XCTAssertEqual(plan.assignments.map(\.numTokens), [512])
+        }
+        XCTAssertEqual(scheduler.record(for: longID)?.numComputedTokens, 16_896)
+
+        // Phase 2: short request arrives and enters decode; mixed cap=16 holds.
+        try scheduler.enqueue(
+            CBv2Request(
+                id: shortID, promptTokens: [1, 2, 3, 4], maxTokens: 64, cacheSalt: "rel16"))
+        let admitShort = stepAndRecord()
+        // Mixed cap is not armed yet until short is decode-ready (long=512, short=4? Wait:
+        // long is first in running, short admits with 4 -> next step short is decode-ready).
+        _ = admitShort
+        let beforeMixed = scheduler.record(for: longID)!.numComputedTokens
+        XCTAssertEqual(beforeMixed, 16_896 + 512)  // 17_408
+
+        // Run 10 mixed steps (10 * 16 = 160 tokens -> 17_568, off the 256-grid).
+        for _ in 0 ..< 10 {
+            let plan = stepAndRecord()
+            XCTAssertEqual(
+                plan.assignments.first(where: { $0.id == shortID })?.numTokens, 1,
+                "decoder keeps 1 token")
+            XCTAssertEqual(
+                plan.assignments.first(where: { $0.id == longID })?.numTokens, 16,
+                "mixed prefill never exceeds mixedStepPrefillTokenCap=16")
+        }
+        let offGridPos = scheduler.record(for: longID)!.numComputedTokens
+        XCTAssertEqual(offGridPos, 17_568)
+        XCTAssertEqual(offGridPos % 256, 160)
+
+        // Phase 3: short finishes -> long returns to solo 512-token chunks.
+        scheduler.finish(id: shortID, reason: .length)
+
+        // First solo step must emit the 96-token bridge chunk to snap to 17_664 (69 * 256).
+        let bridgePlan = stepAndRecord()
+        XCTAssertEqual(bridgePlan.assignments.map(\.numTokens), [96])
+        XCTAssertEqual(scheduler.record(for: longID)?.numComputedTokens, 17_664)
+        XCTAssertEqual(captured.last, 17_664, "snapped bridge boundary must capture cleanly")
+        XCTAssertTrue(geometry.isArmed)
+
+        // Subsequent solo steps resume full 512-token chunks on the 256-grid up to prompt end.
+        while (scheduler.record(for: longID)?.numComputedTokens ?? 0) < promptLength {
+            let plan = stepAndRecord()
+            let assigned = try XCTUnwrap(plan.assignments.first(where: { $0.id == longID }))
+            XCTAssertLessThanOrEqual(assigned.numTokens, 512)
+        }
+        XCTAssertEqual(captured.last, 66_816)
+        XCTAssertTrue(captured.allSatisfy { $0.isMultiple(of: 256) })
+
+        // Deadline projection parity under maxConcurrentPartialPrefills=1:
+        // decoder pushes long off-grid (160), finishes, and projection counts
+        // the exact 96-token bridge step + solo steps.
+        let projScheduler = SchedulerV2(
+            config: CBv2SchedulerConfig(
+                maxConcurrentRequests: 4, maxBatchedTokensPerStep: 2_048,
+                prefillChunkSize: 512, maxConcurrentPartialPrefills: 1,
+                mixedStepPrefillTokenCap: 16, maxWaiting: 8, enablePrefixCache: true))
+        let projDecodeID = CBv2RequestID(4_011)
+        let projLongID = CBv2RequestID(4_012)
+        try projScheduler.enqueue(
+            CBv2Request(id: projDecodeID, promptTokens: [1], maxTokens: 64))
+        CBv2SchedSim.confirm(projScheduler, plan: projScheduler.plan())
+        try projScheduler.enqueue(
+            CBv2Request(
+                id: projLongID, promptTokens: Array(repeating: 1, count: 1_200),
+                maxTokens: 1, cacheSalt: "proj"))
+        for _ in 0 ..< 10 {
+            CBv2SchedSim.confirm(projScheduler, plan: projScheduler.plan())
+        }
+        XCTAssertEqual(projScheduler.record(for: projLongID)?.numComputedTokens, 160)
+        projScheduler.finish(id: projDecodeID, reason: .length)
+        guard case .bounded(let projected, _) = projScheduler.firstTokenWorkProjection(for: projLongID)
+        else {
+            return XCTFail("solo recovery projection must be bounded")
+        }
+        var recoveryChunks: [Int] = []
+        while (projScheduler.record(for: projLongID)?.numComputedTokens ?? 0) < 1_200 {
+            let plan = projScheduler.plan()
+            recoveryChunks.append(
+                try XCTUnwrap(plan.assignments.first(where: { $0.id == projLongID })?.numTokens))
+            CBv2SchedSim.confirm(projScheduler, plan: plan)
+        }
+        XCTAssertEqual(recoveryChunks, [96, 512, 432])
+        XCTAssertEqual(projected.scheduledSteps, recoveryChunks.count)
+    }
+
+    func testNonDivisorMixedPrefillCapSnapsOnto256BoundariesWithoutExceedingCap() throws {
+        for mixedCap in [24, 48, 100] {
+            let promptLength = 1_100
+            let decodeID = CBv2RequestID(4_100 + UInt64(mixedCap))
+            let longID = CBv2RequestID(4_200 + UInt64(mixedCap))
+            let scheduler = SchedulerV2(
+                config: CBv2SchedulerConfig(
+                    maxConcurrentRequests: 4, maxBatchedTokensPerStep: 2_048,
+                    prefillChunkSize: 512, mixedStepPrefillTokenCap: mixedCap,
+                    maxWaiting: 8, enablePrefixCache: true))
+
+            try scheduler.enqueue(
+                CBv2Request(id: decodeID, promptTokens: [1], maxTokens: 256))
+            CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+
+            let record = try scheduler.enqueue(
+                CBv2Request(
+                    id: longID, promptTokens: Array(repeating: 1, count: promptLength),
+                    maxTokens: 1, cacheSalt: "non-divisor"))
+
+            var geometry = CBv2RecurrentCheckpointGeometry()
+            var captured: [Int] = []
+            while record.numComputedTokens < promptLength {
+                let start = record.numComputedTokens
+                let plan = scheduler.plan()
+                XCTAssertEqual(plan.assignments.first(where: { $0.id == decodeID })?.numTokens, 1)
+                let count = try XCTUnwrap(
+                    plan.assignments.first(where: { $0.id == longID })?.numTokens)
+                XCTAssertLessThanOrEqual(
+                    count, mixedCap,
+                    "cap=\(mixedCap) must never exceed mixedStepPrefillTokenCap")
+                let end = start + count
+                if geometry.record(
+                    range: start ..< end, cap: record.plannedPrefillChunkSize,
+                    promptLength: promptLength, packed: false)
+                {
+                    captured.append(end)
+                }
+                CBv2SchedSim.confirm(scheduler, plan: plan)
+            }
+            XCTAssertEqual(
+                captured, [256, 512, 768, 1_024],
+                "non-divisor mixed cap \(mixedCap) must snap cleanly onto every 256 boundary")
+            XCTAssertTrue(geometry.isArmed)
+        }
+    }
+
+    func testFixedPrefillChunkGridIsUntouchedByOffGridRealignment() throws {
+        let scheduler = SchedulerV2(
+            config: CBv2SchedulerConfig(
+                maxConcurrentRequests: 4, maxBatchedTokensPerStep: 2_048,
+                prefillChunkSize: 512, maxConcurrentPartialPrefills: 1,
+                mixedStepPrefillTokenCap: 16,
+                maxWaiting: 8, enablePrefixCache: true))
+        scheduler.fixedPrefillChunkGrid = 512
+        let decode = CBv2Request(id: CBv2RequestID(4_301), promptTokens: [1], maxTokens: 64)
+        try scheduler.enqueue(decode)
+        CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+
+        let gridded = CBv2Request(
+            id: CBv2RequestID(4_302), promptTokens: Array(repeating: 1, count: 1_100),
+            maxTokens: 1, cacheSalt: "grid")
+        let rec = try scheduler.enqueue(gridded)
+        // Mixed cap=16 leaves < 512 headroom, so fixedPrefillChunkGrid progress
+        // guarantee either waits or takes full 512 grid chunk (never 256-realigned).
+        let plan = scheduler.plan()
+        let assigned = plan.assignments.first(where: { $0.id == gridded.id })?.numTokens
+        XCTAssertTrue(assigned == nil || assigned == 512)
+        XCTAssertEqual(
+            scheduler.config.realignedOffGridPrefillChunk(
+                computedTokens: 300, promptTokens: 1_100, proposed: 512,
+                fixedPrefillChunkGrid: 512, mixedStepPrefillTokenCap: 16,
+                allowsCheckpointGridRealign: rec.allowsCheckpointGridRealign),
+            512)
+    }
+
+    func testEngineHybridCacheRecoversHighCheckpointAfterMixedPrefillOffGrid() async throws {
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+            func setIfUnset() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if value { return false }
+                value = true
+                return true
+            }
+        }
+        final class Publications: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [(CBv2RequestID, [Int])] = []
+            func append(_ id: CBv2RequestID, _ positions: [Int]) {
+                lock.lock(); values.append((id, positions)); lock.unlock()
+            }
+            var snapshot: [(CBv2RequestID, [Int])] {
+                lock.lock(); defer { lock.unlock() }; return values
+            }
+        }
+
+        let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 8 << 20, kvDType: .float32))
+        let engine = EngineV2(
+            model: RecurrentFixtureModel(checkpoints: true),
+            layerKinds: kinds,
+            backend: backend,
+            cacheProvider: CBv2LayerCacheBank(layerKinds: kinds),
+            sampler: CBv2GreedySampler(),
+            schedulerConfig: .init(
+                maxConcurrentRequests: 4,
+                maxBatchedTokensPerStep: 2_048,
+                prefillChunkSize: 512,
+                mixedStepPrefillTokenCap: 16,
+                maxWaiting: 8,
+                enablePrefixCache: true),
+            admissionConfig: .init(watermarkFraction: 0),
+            hybridPrefixCache: .init(
+                maximumBytes: 2 << 20,
+                modelID: "fixture",
+                promptContractID: "fixture-template",
+                buildID: "fixture-build"))
+        let publications = Publications()
+        engine.setResidentPrefixPublicationHandler { publications.append($0, $1) }
+
+        let shortID = CBv2RequestID(4_401)
+        let longID = CBv2RequestID(4_402)
+        let repeatID = CBv2RequestID(4_403)
+
+        let shortDecoding = Flag()
+        let cancelledShort = Flag()
+        let sawOffGridMixed = Flag()
+        let sawBridgeBack = Flag()
+
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.recurrentGeometryObserverForTesting = {
+                id, range, _, _, phase, outcome in
+                guard id == longID else { return }
+                if phase == "range", range.upperBound >= 304, range.upperBound % 256 != 0 {
+                    _ = sawOffGridMixed.setIfUnset()
+                    if cancelledShort.setIfUnset() {
+                        engine.cancel(shortID)
+                    }
+                }
+                if phase == "record", range.lowerBound % 256 != 0,
+                    range.upperBound % 256 == 0, outcome == "capture"
+                {
+                    _ = sawBridgeBack.setIfUnset()
+                }
+            }
+        }
+
+        let shortStream = try engine.submit(
+            CBv2Request(
+                id: shortID, promptTokens: [1, 2, 3, 4], maxTokens: 500, cacheSalt: "short"))
+        let shortTask = Task {
+            for await event in shortStream {
+                if case .delta(_, let tokens, _) = event, !tokens.isEmpty {
+                    _ = shortDecoding.setIfUnset()
+                }
+            }
+        }
+        let shortReady = await cbv2SchedWait { shortDecoding.isSet }
+        XCTAssertTrue(shortReady)
+
+        let longPrompt = Array(repeating: 1, count: 4_096 + 123)
+        let longResult = await cbv2SchedCollect(
+            try engine.submit(
+                CBv2Request(
+                    id: longID, promptTokens: longPrompt, maxTokens: 1,
+                    cacheSalt: "long", prefixCacheReceiptID: .init(4_412))))
+        _ = await shortTask.value
+        XCTAssertEqual(longResult.finishReason, .length)
+        XCTAssertTrue(sawOffGridMixed.isSet)
+        XCTAssertTrue(sawBridgeBack.isSet)
+        let published = await cbv2SchedWait {
+            publications.snapshot.contains { $0.0 == .init(4_412) }
+        }
+        XCTAssertTrue(published)
+        let longPositions = publications.snapshot.first { $0.0 == .init(4_412) }?.1 ?? []
+        XCTAssertEqual(longPositions, [256, 4_096])
+
+        let repeatResult = await cbv2SchedCollect(
+            try engine.submit(
+                CBv2Request(
+                    id: repeatID, promptTokens: longPrompt, maxTokens: 1,
+                    cacheSalt: "long", prefixCacheReceiptID: .init(4_413))))
+        XCTAssertEqual(repeatResult.finishReason, .length)
+        XCTAssertEqual(repeatResult.usage?.prefixCacheTier, .resident)
+        XCTAssertEqual(repeatResult.usage?.prefixCachePrefillTokensSaved, 4_096)
+
+        await engine.shutdown()
+    }
 }

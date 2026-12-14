@@ -17,9 +17,59 @@ extension CBv2ScheduledRequest {
         request.canScheduleDemandedShortCheckpoint && preemptionCount == 0
             && !shortCheckpointCaptureDisarmed && prefixReusePlan?.recurrentChunkSize == nil
     }
+
+    /// Whether an off-grid prompt position may emit one bridge chunk back onto
+    /// the 256-token recurrent/hybrid checkpoint stride without requiring a
+    /// non-empty tenant `cacheSalt` (resident `CBv2HybridPrefixCache` supports
+    /// unscoped requests too).
+    var allowsCheckpointGridRealign: Bool {
+        request.prefixCacheEnabled
+            && request.hasBoundCheckpointInput
+            && preemptionCount == 0
+            && !shortCheckpointCaptureDisarmed
+            && multimodalBlocks.isEmpty
+            && prefixReusePlan?.recurrentChunkSize == nil
+    }
 }
 
 extension CBv2SchedulerConfig {
+    /// Snap an off-grid prefill chunk back onto the 256-token recurrent
+    /// checkpoint boundary whenever `computedTokens` drifted off-grid (for
+    /// example under `mixedStepPrefillTokenCap` or non-divisor caps) and
+    /// `proposed` crosses the next boundary. Never enlarges `proposed`.
+    func realignedOffGridPrefillChunk(
+        computedTokens: Int,
+        promptTokens: Int,
+        proposed: Int,
+        fixedPrefillChunkGrid: Int?,
+        mixedStepPrefillTokenCap: Int?,
+        allowsCheckpointGridRealign: Bool
+    ) -> Int {
+        guard enablePrefixCache,
+            allowsCheckpointGridRealign,
+            fixedPrefillChunkGrid == nil,
+            computedTokens > 0,
+            computedTokens < promptTokens,
+            proposed > 1
+        else { return proposed }
+        // Preserve `demandedCaptureBoundaryMinimumTokens` when no mixed cap
+        // is active: GLM company steps (budget = chunk - 1) intentionally stay
+        // unaligned until their target/latest boundary.
+        let bridgeAllowed =
+            mixedStepPrefillTokenCap != nil
+            || (demandedCaptureBoundaryMinimumTokens == nil && proposed >= prefillChunkSize)
+        guard bridgeAllowed else { return proposed }
+        let stride =
+            Self.demandedBoundaryAlignment
+            ?? CBv2RecurrentCheckpointGeometry.recurrentCheckpointStrideTokens
+        guard stride > 1 else { return proposed }
+        let rem = computedTokens % stride
+        guard rem != 0 else { return proposed }
+        let toNextGrid = stride - rem
+        guard toNextGrid < proposed else { return proposed }
+        return toNextGrid
+    }
+
     /// Existing count-only callers retain their ordinary short geometry.
     func demandedShortCheckpointChunk(
         promptTokens: Int, hintTokens: Int?, computedTokens: Int, proposed: Int,
