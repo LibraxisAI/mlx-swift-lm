@@ -2,6 +2,7 @@
 
 import Foundation
 import XCTest
+
 @testable import MLXLLM
 @testable import MLXLMCommon
 
@@ -99,7 +100,9 @@ final class Qwen4FrontierBand2Tests: XCTestCase {
             let validated = Qwen4ExpBatchedQSA.validatedRowPositions(nil, batch: b, length: 4)
             XCTAssertEqual(validated?.count, b)
         }
-        XCTAssertNil(Qwen4ExpBatchedQSA.validatedRowPositions(nil, batch: 5, length: 4))
+        XCTAssertNil(
+            Qwen4ExpBatchedQSA.validatedRowPositions(
+                nil, batch: CBv2Qwen4BatchPolicy.maximumCandidateRows + 1, length: 4))
     }
 
     func testLayerSubmissionPerBatchCounters() {

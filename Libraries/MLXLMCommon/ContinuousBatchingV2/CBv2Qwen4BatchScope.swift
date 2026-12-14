@@ -121,9 +121,11 @@ public enum CBv2Qwen4BatchPolicyError: Error, Equatable {
 }
 
 public enum CBv2Qwen4BatchPolicy {
-    /// B7/B8 cross a separate MoE dispatch threshold on the real K=10
-    /// artifact. They are outside the bounded candidate's qualification.
-    public static let maximumCandidateRows = 4
+    /// Decode ceiling for batched QSA. B=5 is 50 MoE assignments at K=10,
+    /// below the SwitchGLU 64-assignment sort cliff. B7/B8 (70/80) remain
+    /// outside this bound. Server CLI still defaults to `maxConcurrency ?? 4`;
+    /// `MLX_SERVER_MAX_CONCURRENCY=5` is the existing opt-in.
+    public static let maximumCandidateRows = 5
 }
 
 extension CBv2Qwen4BatchCapabilityConfiguring {
@@ -174,8 +176,9 @@ public final class CBv2Qwen4BatchScope {
             diagnostics.recordWriteFaultRollback()
             return false
         }
-        precondition(zip(rows, offsets).allSatisfy { $0.absoluteOffset == $1 + length },
-                     "Qwen4 row scope did not advance every KV owner exactly once")
+        precondition(
+            zip(rows, offsets).allSatisfy { $0.absoluteOffset == $1 + length },
+            "Qwen4 row scope did not advance every KV owner exactly once")
         commit(length)
         diagnostics.recordCohortStep(rows: rows.count)
         return true
@@ -188,7 +191,8 @@ public final class CBv2Qwen4BatchScope {
 public enum CBv2Qwen4IndexerFrontier {
     static func evaluationState(_ row: CBv2SequenceKV) -> [MLXArray] {
         guard let row = row as? any CBv2Qwen4IndexerRow else { return [] }
-        return [row.qwen4IndexKeys, row.qwen4IndexPositionIds, row.qwen4PooledIndexKeys].compactMap { $0 }
+        return [row.qwen4IndexKeys, row.qwen4IndexPositionIds, row.qwen4PooledIndexKeys].compactMap
+        { $0 }
     }
 
     public static func covers(
@@ -197,7 +201,7 @@ public enum CBv2Qwen4IndexerFrontier {
         guard tokens >= 0 else { return false }
         if tokens == 0 { return true }
         guard let keys, let positions,
-            keys.ndim == 3, (positions.ndim == 2 || positions.ndim == 3),
+            keys.ndim == 3, positions.ndim == 2 || positions.ndim == 3,
             keys.dim(1) >= tokens, positions.dim(-1) >= tokens
         else { return false }
         if let count {
