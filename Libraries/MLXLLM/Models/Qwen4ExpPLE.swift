@@ -1192,9 +1192,10 @@ final class Qwen4ExpNGramEmbedding: Module {
     private var cachedGeometry: MmapGeometry?
 
     private struct ResidentShardSource {
-        let weight: MLXArray
-        let scales: MLXArray
-        let biases: MLXArray
+        let moduleID: ObjectIdentifier
+        let weightSnapshot: MLXArray
+        let scalesSnapshot: MLXArray
+        let biasesSnapshot: MLXArray
         let rowCount: Int
         let packedBase: UnsafePointer<UInt32>
         let scalesBase: UnsafePointer<UInt16>
@@ -1214,10 +1215,38 @@ final class Qwen4ExpNGramEmbedding: Module {
         return UnsafeRawPointer(base)
     }
 
+    private func isCachedResidentTableValid(
+        _ cached: (geometry: MmapGeometry, shards: [ResidentShardSource])
+    ) -> Bool {
+        let currentShards = ngramEmbedding.shards
+        guard currentShards.count == cached.shards.count else { return false }
+        for (shard, entry) in zip(currentShards, cached.shards) {
+            guard ObjectIdentifier(shard) == entry.moduleID,
+                let q = shard as? QuantizedEmbedding,
+                let biases = q.biases,
+                q.weight.dim(0) == entry.rowCount,
+                q.weight.dim(1) == cached.geometry.packedCols,
+                q.scales.dim(1) == cached.geometry.scaleCols,
+                biases.dim(1) == cached.geometry.scaleCols,
+                Self.contiguousRawBase(q.weight) == UnsafeRawPointer(entry.packedBase),
+                Self.contiguousRawBase(q.scales) == UnsafeRawPointer(entry.scalesBase),
+                Self.contiguousRawBase(biases) == UnsafeRawPointer(entry.biasesBase)
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
     private func residentDeferredTable() -> (
         geometry: MmapGeometry, shards: [ResidentShardSource]
     )? {
-        if let cachedResidentTable { return cachedResidentTable }
+        if let cachedResidentTable {
+            if isCachedResidentTableValid(cachedResidentTable) {
+                return cachedResidentTable
+            }
+            self.cachedResidentTable = nil
+        }
         guard !mmap, !residentDeferredUnavailable else { return nil }
         let shards = ngramEmbedding.shards
         guard !shards.isEmpty, shards.count == tables.shardCount else {
@@ -1278,19 +1307,32 @@ final class Qwen4ExpNGramEmbedding: Module {
         var sources: [ResidentShardSource] = []
         sources.reserveCapacity(quantizedShards.count)
         for (index, q) in quantizedShards.enumerated() {
-            guard let biases = q.biases,
-                let packedRaw = Self.contiguousRawBase(q.weight),
-                let scalesRaw = Self.contiguousRawBase(q.scales),
-                let biasesRaw = Self.contiguousRawBase(biases)
+            guard let biases = q.biases else {
+                residentDeferredUnavailable = true
+                return nil
+            }
+            // Independent MLXArray handles sharing the same evaluated contiguous
+            // storage: if `Module.update(parameters:)` later mutates `q.weight.ctx`
+            // in place, these snapshots keep the backing Metal buffers alive for
+            // the lifetime of `sources`, and `isCachedResidentTableValid` detects
+            // the context replacement on the next lookup.
+            let weightSnapshot = q.weight[.ellipsis]
+            let scalesSnapshot = q.scales[.ellipsis]
+            let biasesSnapshot = biases[.ellipsis]
+            eval(weightSnapshot, scalesSnapshot, biasesSnapshot)
+            guard let packedRaw = Self.contiguousRawBase(weightSnapshot),
+                let scalesRaw = Self.contiguousRawBase(scalesSnapshot),
+                let biasesRaw = Self.contiguousRawBase(biasesSnapshot)
             else {
                 residentDeferredUnavailable = true
                 return nil
             }
             sources.append(
                 ResidentShardSource(
-                    weight: q.weight,
-                    scales: q.scales,
-                    biases: biases,
+                    moduleID: ObjectIdentifier(q),
+                    weightSnapshot: weightSnapshot,
+                    scalesSnapshot: scalesSnapshot,
+                    biasesSnapshot: biasesSnapshot,
                     rowCount: tables.shardSizes[index],
                     packedBase: packedRaw.assumingMemoryBound(to: UInt32.self),
                     scalesBase: scalesRaw.assumingMemoryBound(to: UInt16.self),
@@ -1505,7 +1547,8 @@ final class Qwen4ExpNGramEmbedding: Module {
         let shards = table.shards
         let fill: ([Int]) -> Void = { [self] ids in
             do {
-                try self.fillResidentDeferredSlot(slot, geometry: geometry, shards: shards, ids: ids)
+                try self.fillResidentDeferredSlot(
+                    slot, geometry: geometry, shards: shards, ids: ids)
             } catch {
                 preconditionFailure("Qwen4 resident PLE deferred fill failed: \(error)")
             }
@@ -1727,7 +1770,8 @@ final class Qwen4ExpNGramEmbedding: Module {
                 weightPrefix,
                 "model.language_model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding",
             ]
-            guard let base = candidateBases.first(where: { mapped.hasTensor("\($0).weight") }) else {
+            guard let base = candidateBases.first(where: { mapped.hasTensor("\($0).weight") })
+            else {
                 throw Qwen4ExpPLEError.safetensors(
                     "PLE ngram sidecar \(sidecarFile) missing ngram.weight")
             }

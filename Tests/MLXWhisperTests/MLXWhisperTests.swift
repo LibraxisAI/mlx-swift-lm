@@ -303,5 +303,23 @@ struct MLXWhisperTests {
         #expect(proportional.allSatisfy { $0.timingSource == "proportional_split" })
         #expect(abs(proportional[0].start - 1.0) < 1e-6)
         #expect(abs(proportional[1].end - 3.0) < 1e-6)
+
+        // When predictive onset (row 0 -> ~35) lands after word 0's DTW jump (row 1 -> ~10),
+        // word 0 ("raz") gets end <= start while "dwa" is measured; alignMeasuredWords must
+        // return nil rather than silently omitting "raz".
+        let collapsedHead = [
+            makeRow(35),
+            makeRow(10),
+            makeRow(45),
+            makeRow(55),
+        ]
+        let collapsed = WhisperAlignment.alignMeasuredWords(
+            headQK: [collapsedHead],
+            sotPrefixLen: 0,
+            wordTokenCounts: [1, 1],
+            wordTexts: ["raz", "dwa"],
+            contentFrames: frames
+        )
+        #expect(collapsed == nil)
     }
 }
