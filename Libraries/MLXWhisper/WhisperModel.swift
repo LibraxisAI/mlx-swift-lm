@@ -560,8 +560,7 @@ final class WhisperModel: Module {
                 withTimestamps: options.withTimestamps,
                 initialPromptTokens: initialPromptTokens,
                 hotwordProcessor: hotwordProcessor,
-                retainEncoderHidden: canComputeAlignment,
-                onTokenDelta: { delta in onEvent?(.token(delta)) }
+                retainEncoderHidden: canComputeAlignment
             )
             totalPromptTokens += window.promptTokens
             totalGenerationTokens += window.tokens.count
@@ -644,6 +643,7 @@ final class WhisperModel: Module {
                                 discardedInWindow: false
                             )
                         )
+                        onEvent?(.token(text))
                     }
                 } else {
                     let text = tokenizer.decode(tokens: window.tokens)
@@ -693,6 +693,7 @@ final class WhisperModel: Module {
                                     discardedInWindow: false
                                 )
                             )
+                            onEvent?(.token(text))
                         }
                     }
                 }
@@ -776,8 +777,7 @@ final class WhisperModel: Module {
                     withTimestamps: true,
                     initialPromptTokens: windowPromptTokens,
                     hotwordProcessor: hotwordProcessor,
-                    retainEncoderHidden: canComputeAlignment,
-                    onTokenDelta: { delta in onEvent?(.token(delta)) }
+                    retainEncoderHidden: canComputeAlignment
                 )
                 totalPromptTokens += window.promptTokens
                 totalGenerationTokens += window.tokens.count
@@ -857,6 +857,7 @@ final class WhisperModel: Module {
                                 discardedInWindow: false
                             )
                         )
+                        onEvent?(.token(text))
                     }
 
                     if !windowRetainedTokens.isEmpty {
@@ -1065,8 +1066,7 @@ final class WhisperModel: Module {
         withTimestamps: Bool,
         initialPromptTokens: [Int],
         hotwordProcessor: WhisperHotwordLogitProcessor?,
-        retainEncoderHidden: Bool,
-        onTokenDelta: ((String) -> Void)?
+        retainEncoderHidden: Bool
     ) -> (
         tokens: [Int],
         tokenLogprobs: [Float],
@@ -1213,13 +1213,6 @@ final class WhisperModel: Module {
             )
         }
 
-        if let onTokenDelta, !chosen.tokens.isEmpty {
-            let decoded = tokenizer.decode(tokens: chosen.tokens)
-            if !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                onTokenDelta(decoded)
-            }
-        }
-
         let retainedEncoderHidden: MLXArray? =
             (retainEncoderHidden && !alignmentHeads.isEmpty && !chosen.tokens.isEmpty)
             ? encoderHidden
@@ -1286,8 +1279,6 @@ final class WhisperModel: Module {
         var generatedLogprobs: [Float] = []
         var segmentTextTokens: [Int] = []
         var windowTextTokens: [Int] = []
-        var sumLogprob: Double = 0
-        var logprobCount = 0
         var hitRepetitionLoop = false
         var finishedWithEot = false
 
@@ -1333,12 +1324,6 @@ final class WhisperModel: Module {
                 logits: unbiasedLogits ?? stepLogits,
                 tokenId: nextToken
             )
-            if nextToken < timestampBegin && !tokenizer.specialTokenIds.contains(nextToken),
-                logprob.isFinite
-            {
-                sumLogprob += Double(logprob)
-                logprobCount += 1
-            }
             generatedLogprobs.append(logprob)
             generated.append(nextToken)
 
@@ -1374,7 +1359,17 @@ final class WhisperModel: Module {
             logitsArray = model.decoder.projectToVocab(hidden[0, -1]).asType(.float32)
         }
 
-        let avgLogprob: Float = logprobCount > 0 ? Float(sumLogprob / Double(logprobCount)) : 0.0
+        var retainedSumLogprob: Double = 0
+        var retainedLogprobCount = 0
+        for (tok, lp) in zip(generated, generatedLogprobs)
+        where tok < timestampBegin && !tokenizer.specialTokenIds.contains(tok) && lp.isFinite {
+            retainedSumLogprob += Double(lp)
+            retainedLogprobCount += 1
+        }
+        let avgLogprob: Float =
+            retainedLogprobCount > 0
+            ? Float(retainedSumLogprob / Double(retainedLogprobCount))
+            : 0.0
         let hasRawTextTokens = generated.contains {
             $0 < timestampBegin && !tokenizer.specialTokenIds.contains($0)
         }
@@ -1540,12 +1535,14 @@ private struct WhisperQuantizationConfig: Decodable {
 /// Call `releaseMetalCache()` or `unload()` to reclaim GPU memory cleanly.
 public actor WhisperEngine {
     public nonisolated let weightsDirectory: URL
+    public nonisolated let weightsFile: String?
     public nonisolated let config: WhisperConfig
     public nonisolated let modelMetadata: WhisperModelMetadata
     private var loadedModel: WhisperModel?
 
     public init(weightsDirectory: URL, weightsFile: String? = nil) throws {
         self.weightsDirectory = weightsDirectory
+        self.weightsFile = weightsFile
         let model = try WhisperModel.load(from: weightsDirectory, weightsFile: weightsFile)
         self.config = model.config
         self.modelMetadata = model.modelMetadata
@@ -1612,7 +1609,7 @@ public actor WhisperEngine {
 
     private func ensureLoaded() throws -> WhisperModel {
         if let loadedModel { return loadedModel }
-        let reloaded = try WhisperModel.load(from: weightsDirectory)
+        let reloaded = try WhisperModel.load(from: weightsDirectory, weightsFile: weightsFile)
         loadedModel = reloaded
         return reloaded
     }

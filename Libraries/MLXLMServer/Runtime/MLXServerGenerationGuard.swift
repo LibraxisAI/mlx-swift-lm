@@ -72,7 +72,8 @@ struct MLXServerGenerationGuard: Sendable {
                 } catch let stop as StopReason where !Task.isCancelled {
                     group.cancelAll()
                     try? FileHandle.standardError.write(
-                        contentsOf: Data("mlx-server: generation stopped (\(stop.rawValue))\n".utf8))
+                        contentsOf: Data("mlx-server: generation stopped (\(stop.rawValue))\n".utf8)
+                    )
                     output.yield(.limitReached(stop))
                     output.finish()
                     readiness.finish()
@@ -140,6 +141,11 @@ struct MLXServerRepetitionGuard {
         for character in text {
             trackJSONState(character)
             if appendLineCharacter(character) { return true }
+            if structured, !insideJSONString, character == "}" || character == "]" {
+                tail.removeAll(keepingCapacity: true)
+                sinceCheck = 0
+                continue
+            }
             tail.append(character)
             sinceCheck += 1
             if tail.count > Self.windowSize {
@@ -189,7 +195,6 @@ struct MLXServerRepetitionGuard {
         if structured, looksStructured(trimmed) {
             consecutiveLineHits = 0
             alternatingHits = 0
-            pushLine(trimmed)
             return false
         }
         if let previous = recentLines.last, previous == trimmed {
@@ -224,7 +229,7 @@ struct MLXServerRepetitionGuard {
         guard tail.count >= Self.minimumPeriodSpan else { return false }
         let upper = min(Self.maximumPeriod, tail.count / Self.minimumPeriodRepeats)
         guard upper >= Self.minimumPeriod else { return false }
-        for period in Self.minimumPeriod...upper {
+        for period in Self.minimumPeriod ... upper {
             let span = period * Self.minimumPeriodRepeats
             guard span <= tail.count, span >= Self.minimumPeriodSpan else { continue }
             let start = tail.count - span
@@ -251,7 +256,7 @@ struct MLXServerRepetitionGuard {
         var grams = Set<UInt32>()
         var total = 0
         if window.count >= 4 {
-            for index in 0...(window.count - 4) {
+            for index in 0 ... (window.count - 4) {
                 let a = UInt32(window[index].unicodeScalars.first?.value ?? 0)
                 let b = UInt32(window[index + 1].unicodeScalars.first?.value ?? 0)
                 let c = UInt32(window[index + 2].unicodeScalars.first?.value ?? 0)

@@ -9,7 +9,7 @@ extension UnitTests {
             var guard_ = MLXServerRepetitionGuard(structured: false)
             let line = "Repeated gradient analysis line that is long enough.\n"
             var hit = false
-            for _ in 0..<8 {
+            for _ in 0 ..< 8 {
                 if guard_.append(line) {
                     hit = true
                     break
@@ -24,7 +24,7 @@ extension UnitTests {
                 "alpha, beta, gamma, and delta form one looping clause here. "
             var hit = false
             // 4x period of ~56 chars spans >= 192 chars.
-            for _ in 0..<12 {
+            for _ in 0 ..< 12 {
                 if guard_.append(period) {
                     hit = true
                     break
@@ -37,7 +37,7 @@ extension UnitTests {
             var guard_ = MLXServerRepetitionGuard(structured: true)
             var hit = false
             // Repeated JSON object lines are structured and must not abort.
-            for i in 0..<12 {
+            for i in 0 ..< 12 {
                 let line = "{\"id\": \(i), \"value\": \(i)}\n"
                 if guard_.append(line) {
                     hit = true
@@ -45,12 +45,31 @@ extension UnitTests {
                 }
             }
             #expect(!hit)
+
+            // Repeated identical compact JSON objects in an array must also not
+            // trip the periodic detector, while a loop inside a string still aborts.
+            var compactArrayGuard = MLXServerRepetitionGuard(structured: true)
+            let identicalArray =
+                "["
+                + Array(repeating: "{\"enabled\":true,\"status\":\"active\"}", count: 16)
+                .joined(separator: ",")
+                + "]"
+            let compactHit = compactArrayGuard.append(identicalArray)
+            #expect(!compactHit)
+
+            var stringLoopGuard = MLXServerRepetitionGuard(structured: true)
+            let stringLoop =
+                "{\"notes\":\""
+                + String(repeating: "alpha, beta, gamma, delta loop clause. ", count: 10)
+                + "\"}"
+            let stringLoopHit = stringLoopGuard.append(stringLoop)
+            #expect(stringLoopHit)
         }
 
         @Test func markdownTableAndCodeDoNotTripUniqueCollapse() {
             var guard_ = MLXServerRepetitionGuard(structured: false)
             var table = "| a | b | c |\n|---|---|---|\n"
-            for i in 0..<40 {
+            for i in 0 ..< 40 {
                 table += "| \(i) | \(i) | \(i) |\n"
             }
             let tableHit = guard_.append(table)
@@ -58,7 +77,7 @@ extension UnitTests {
 
             var codeGuard = MLXServerRepetitionGuard(structured: false)
             var code = "```swift\n"
-            for i in 0..<40 {
+            for i in 0 ..< 40 {
                 code += "let x\(i) = \(i)\n"
             }
             code += "```\n"

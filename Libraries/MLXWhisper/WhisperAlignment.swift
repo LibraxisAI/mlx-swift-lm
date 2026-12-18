@@ -362,8 +362,7 @@ public enum WhisperAlignment {
                         || appendedPunctuation.contains { $0.first == ch }
                 }
                 if !punctuationOnly {
-                    unmeasured.removeAll()
-                    continue
+                    return nil
                 }
                 if appendedPunctuation.contains(text),
                     unmeasured.isEmpty,
