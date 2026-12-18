@@ -245,6 +245,9 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
     public var alignWords: Bool
     /// Optional shallow-fusion hotword vocabulary boosts applied to decoder text logits.
     public var hotwords: [WhisperHotword]
+    /// Execute synchronous MLX Whisper kernels inside an isolated GPU `MLX.Stream`
+    /// so background audio passes do not contend on the default stream.
+    public var useDedicatedGPUStream: Bool
 
     public init(
         language: String? = nil,
@@ -260,7 +263,8 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
         compressionRatioThreshold: Float? = 2.4,
         temperatureSchedule: [Float] = [0.0, 0.2, 0.4, 0.6],
         alignWords: Bool = false,
-        hotwords: [WhisperHotword] = []
+        hotwords: [WhisperHotword] = [],
+        useDedicatedGPUStream: Bool = false
     ) {
         self.language = language
         self.task = task
@@ -276,6 +280,7 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
         self.temperatureSchedule = temperatureSchedule
         self.alignWords = alignWords
         self.hotwords = hotwords
+        self.useDedicatedGPUStream = useDedicatedGPUStream
     }
 }
 

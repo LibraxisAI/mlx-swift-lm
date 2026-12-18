@@ -1564,13 +1564,35 @@ public actor WhisperEngine {
         options: WhisperTranscriptionOptions = .init()
     ) throws -> WhisperTranscriptionResult {
         let model = try ensureLoaded()
+        if options.useDedicatedGPUStream {
+            return MLX.Stream.withNewDefaultStream(device: .gpu) {
+                let result = model.transcribe(pcm16kMono: samples, options: options)
+                Stream.defaultStream.synchronize()
+                return result
+            }
+        }
         return model.transcribe(pcm16kMono: samples, options: options)
     }
 
     /// Detect language on up to the first 30 s of 16 kHz mono Float32 PCM samples.
     public func detectLanguage(pcm16kMono samples: [Float]) throws -> String {
+        try detectLanguageTimed(pcm16kMono: samples, useDedicatedGPUStream: false).language
+    }
+
+    /// Detect language and return wall-clock elapsed seconds.
+    public func detectLanguageTimed(
+        pcm16kMono samples: [Float],
+        useDedicatedGPUStream: Bool = false
+    ) throws -> (language: String, elapsedSeconds: TimeInterval) {
         let model = try ensureLoaded()
-        return try model.detectLanguage(pcm16kMono: samples).language
+        if useDedicatedGPUStream {
+            return try MLX.Stream.withNewDefaultStream(device: .gpu) {
+                let detected = try model.detectLanguage(pcm16kMono: samples)
+                Stream.defaultStream.synchronize()
+                return detected
+            }
+        }
+        return try model.detectLanguage(pcm16kMono: samples)
     }
 
     /// Stream segment/token updates and the final `WhisperTranscriptionResult`.

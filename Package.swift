@@ -225,6 +225,17 @@ let package = Package(
             dependencies: ["MLXServiceContract"],
             path: "Tests/MLXServiceContractTests"
         ),
+        .testTarget(
+            name: "MLXServiceRuntimeTests",
+            dependencies: [
+                "MLXServiceContract",
+                "MLXServiceRuntime",
+                "MLXWhisper",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
+            path: "Tests/MLXServiceRuntimeTests"
+        ),
         .executableTarget(
             name: "mlx-server",
             dependencies: ["MLXLMServer"],
