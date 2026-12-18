@@ -7,15 +7,154 @@ public enum WhisperTask: String, Sendable, Codable, Equatable {
     case translate
 }
 
+public struct WhisperWord: Sendable, Codable, Equatable {
+    public let word: String
+    public let start: Double
+    public let end: Double
+    public let probability: Double?
+    public let timingSource: String
+
+    private enum CodingKeys: String, CodingKey {
+        case word
+        case start
+        case end
+        case probability
+        case timingSource = "timing_source"
+    }
+
+    public init(
+        word: String,
+        start: Double,
+        end: Double,
+        probability: Double? = nil,
+        timingSource: String
+    ) {
+        self.word = word
+        self.start = start.isFinite ? max(0, start) : 0
+        self.end = end.isFinite ? max(self.start, end) : self.start
+        self.probability = probability.flatMap { $0.isFinite ? $0 : nil }
+        self.timingSource = timingSource
+    }
+}
+
 public struct WhisperSegment: Sendable, Codable, Equatable {
     public let start: Double
     public let end: Double
     public let text: String
+    public let vadGroupId: Int
+    public let noSpeechProb: Double?
+    public let avgLogprob: Double?
+    public let compressionRatio: Double?
+    public let temperature: Double?
+    public let qualityFlags: [String]
+    public let words: [WhisperWord]?
 
-    public init(start: Double, end: Double, text: String) {
-        self.start = start
-        self.end = end
+    private enum CodingKeys: String, CodingKey {
+        case start
+        case end
+        case text
+        case vadGroupId = "vad_group_id"
+        case noSpeechProb = "no_speech_prob"
+        case avgLogprob = "avg_logprob"
+        case compressionRatio = "compression_ratio"
+        case temperature
+        case qualityFlags = "quality_flags"
+        case words
+    }
+
+    public init(
+        start: Double,
+        end: Double,
+        text: String,
+        vadGroupId: Int = 0,
+        noSpeechProb: Double? = nil,
+        avgLogprob: Double? = nil,
+        compressionRatio: Double? = nil,
+        temperature: Double? = nil,
+        qualityFlags: [String] = [],
+        words: [WhisperWord]? = nil
+    ) {
+        self.start = start.isFinite ? max(0, start) : 0
+        self.end = end.isFinite ? max(self.start, end) : self.start
         self.text = text
+        self.vadGroupId = max(0, vadGroupId)
+        self.noSpeechProb = noSpeechProb.flatMap { $0.isFinite ? $0 : nil }
+        self.avgLogprob = avgLogprob.flatMap { $0.isFinite ? $0 : nil }
+        self.compressionRatio = compressionRatio.flatMap { $0.isFinite ? $0 : nil }
+        self.temperature = temperature.flatMap { $0.isFinite ? $0 : nil }
+        self.qualityFlags = qualityFlags
+        self.words = words
+    }
+}
+
+public struct WhisperHotword: Sendable, Codable, Equatable {
+    public let term: String
+    public let boost: Float
+
+    public init(term: String, boost: Float) {
+        self.term = term
+        self.boost = boost
+    }
+}
+
+public struct WhisperAlignmentData: Sendable, Codable, Equatable {
+    public let headCount: Int
+    public let rowCount: Int
+    public let frameCount: Int
+    public let sotPrefixLen: Int
+    public let contentFrames: Int
+    public let textTokens: [Int]
+    public let tokenLogprobs: [Float]
+    public let qkValues: [Float]
+
+    public init(
+        headCount: Int,
+        rowCount: Int,
+        frameCount: Int,
+        sotPrefixLen: Int,
+        contentFrames: Int,
+        textTokens: [Int],
+        tokenLogprobs: [Float],
+        qkValues: [Float]
+    ) {
+        self.headCount = headCount
+        self.rowCount = rowCount
+        self.frameCount = frameCount
+        self.sotPrefixLen = sotPrefixLen
+        self.contentFrames = contentFrames
+        self.textTokens = textTokens
+        self.tokenLogprobs = tokenLogprobs
+        self.qkValues = qkValues
+    }
+}
+
+public struct WhisperModelMetadata: Sendable, Codable, Equatable {
+    public let modelId: String
+    public let format: String
+    public let precision: String
+    public let weightsSha256: String?
+    public let adapterId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case modelId = "model_id"
+        case format
+        case precision
+        case weightsSha256 = "weights_sha256"
+        case adapterId = "adapter_id"
+    }
+
+    public init(
+        modelId: String,
+        format: String = "safetensors",
+        precision: String = "fp16",
+        weightsSha256: String? = nil,
+        adapterId: String? = nil
+    ) {
+        self.modelId = modelId
+        self.format = format
+        self.precision = precision
+        self.weightsSha256 = weightsSha256
+        self.adapterId = adapterId
     }
 }
 
@@ -28,6 +167,15 @@ public struct WhisperTranscriptionResult: Sendable, Codable, Equatable {
     public let generationTokens: Int
     public let elapsedSeconds: Double
     public let peakMemoryBytes: Int
+    public let alignment: WhisperAlignmentData?
+    /// `P(<|nospeech|>)` of the settled decode (lowest finite across speech windows).
+    public let noSpeechProb: Double?
+    /// Mean token log-probability of the settled decode across speech windows.
+    public let avgLogprob: Double?
+    /// zlib compression ratio of the settled full text.
+    public let compressionRatio: Double?
+    public let discardedHallucinationSegments: Int
+    public let speechGroups: Int
 
     public init(
         text: String,
@@ -37,7 +185,13 @@ public struct WhisperTranscriptionResult: Sendable, Codable, Equatable {
         promptTokens: Int,
         generationTokens: Int,
         elapsedSeconds: Double,
-        peakMemoryBytes: Int
+        peakMemoryBytes: Int,
+        alignment: WhisperAlignmentData? = nil,
+        noSpeechProb: Double? = nil,
+        avgLogprob: Double? = nil,
+        compressionRatio: Double? = nil,
+        discardedHallucinationSegments: Int = 0,
+        speechGroups: Int = 0
     ) {
         self.text = text
         self.segments = segments
@@ -47,6 +201,12 @@ public struct WhisperTranscriptionResult: Sendable, Codable, Equatable {
         self.generationTokens = generationTokens
         self.elapsedSeconds = elapsedSeconds
         self.peakMemoryBytes = peakMemoryBytes
+        self.alignment = alignment
+        self.noSpeechProb = noSpeechProb.flatMap { $0.isFinite ? $0 : nil }
+        self.avgLogprob = avgLogprob.flatMap { $0.isFinite ? $0 : nil }
+        self.compressionRatio = compressionRatio.flatMap { $0.isFinite ? $0 : nil }
+        self.discardedHallucinationSegments = max(0, discardedHallucinationSegments)
+        self.speechGroups = max(0, speechGroups)
     }
 }
 
@@ -68,12 +228,23 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
     public var maxTokensPerWindow: Int
     /// Optional domain vocabulary / context prompt prepended via `<|startofprev|>`.
     public var initialPrompt: String?
-    /// Skip silent windows when `P(<|nospeech|>)` exceeds this threshold (`nil` disables).
+    /// Suppress silent windows when `P(<|nospeech|>)` exceeds this threshold and confidence
+    /// falls below `logprobThreshold` (`nil` disables).
     public var noSpeechThreshold: Float?
-    /// Optional cap on the opening timestamp index (0.02s steps; e.g. 50 = 1.0s). `nil` allows any onset within window.
+    /// Optional cap on the opening timestamp index (0.02s steps; e.g. 50 = 1.0s).
     public var maxInitialTimestampIndex: Int?
     /// Emit window progress logs to stderr.
     public var verbose: Bool
+    /// Minimum average token log-probability accepted before escalating temperature (default `-1.0`).
+    public var logprobThreshold: Float?
+    /// Maximum zlib compression ratio accepted before escalating / discarding (default `2.4`).
+    public var compressionRatioThreshold: Float?
+    /// Escalating decoding temperatures tried on cached encoder features when `temperature <= 0`.
+    public var temperatureSchedule: [Float]
+    /// Compute word-level timestamps via cross-attention DTW (falling back honestly if unavailable).
+    public var alignWords: Bool
+    /// Optional shallow-fusion hotword vocabulary boosts applied to decoder text logits.
+    public var hotwords: [WhisperHotword]
 
     public init(
         language: String? = nil,
@@ -84,7 +255,12 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
         initialPrompt: String? = nil,
         noSpeechThreshold: Float? = 0.6,
         maxInitialTimestampIndex: Int? = nil,
-        verbose: Bool = false
+        verbose: Bool = false,
+        logprobThreshold: Float? = -1.0,
+        compressionRatioThreshold: Float? = 2.4,
+        temperatureSchedule: [Float] = [0.0, 0.2, 0.4, 0.6],
+        alignWords: Bool = false,
+        hotwords: [WhisperHotword] = []
     ) {
         self.language = language
         self.task = task
@@ -95,6 +271,11 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
         self.noSpeechThreshold = noSpeechThreshold
         self.maxInitialTimestampIndex = maxInitialTimestampIndex
         self.verbose = verbose
+        self.logprobThreshold = logprobThreshold
+        self.compressionRatioThreshold = compressionRatioThreshold
+        self.temperatureSchedule = temperatureSchedule
+        self.alignWords = alignWords
+        self.hotwords = hotwords
     }
 }
 
@@ -301,6 +482,7 @@ public struct WhisperGenerationConfig: Codable, Sendable, Equatable {
     public var beginSuppressTokens: [Int]?
     public var langToId: [String: Int]?
     public var taskToId: [String: Int]?
+    public var alignmentHeads: [[Int]]?
 
     enum CodingKeys: String, CodingKey {
         case isMultilingual = "is_multilingual"
@@ -316,6 +498,7 @@ public struct WhisperGenerationConfig: Codable, Sendable, Equatable {
         case beginSuppressTokens = "begin_suppress_tokens"
         case langToId = "lang_to_id"
         case taskToId = "task_to_id"
+        case alignmentHeads = "alignment_heads"
     }
 }
 

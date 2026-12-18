@@ -1191,6 +1191,163 @@ final class Qwen4ExpNGramEmbedding: Module {
 
     private var cachedGeometry: MmapGeometry?
 
+    private struct ResidentShardSource {
+        let moduleID: ObjectIdentifier
+        let weightSnapshot: MLXArray
+        let scalesSnapshot: MLXArray
+        let biasesSnapshot: MLXArray
+        let rowCount: Int
+        let packedBase: UnsafePointer<UInt32>
+        let scalesBase: UnsafePointer<UInt16>
+        let biasesBase: UnsafePointer<UInt16>
+    }
+
+    private var cachedResidentTable: (geometry: MmapGeometry, shards: [ResidentShardSource])?
+    private var residentDeferredUnavailable = false
+
+    private static func contiguousRawBase(_ array: MLXArray) -> UnsafeRawPointer? {
+        let view = array.asData(access: .noCopy)
+        let expected = (0 ..< view.shape.count).map { axis in
+            view.shape[(axis + 1)...].reduce(1, *)
+        }
+        guard view.strides == expected, view.data.count == array.nbytes else { return nil }
+        guard let base = mlx_array_data_uint8(array.ctx) else { return nil }
+        return UnsafeRawPointer(base)
+    }
+
+    private func isCachedResidentTableValid(
+        _ cached: (geometry: MmapGeometry, shards: [ResidentShardSource])
+    ) -> Bool {
+        let currentShards = ngramEmbedding.shards
+        guard currentShards.count == cached.shards.count else { return false }
+        for (shard, entry) in zip(currentShards, cached.shards) {
+            guard ObjectIdentifier(shard) == entry.moduleID,
+                let q = shard as? QuantizedEmbedding,
+                let biases = q.biases,
+                q.weight.dim(0) == entry.rowCount,
+                q.weight.dim(1) == cached.geometry.packedCols,
+                q.scales.dim(1) == cached.geometry.scaleCols,
+                biases.dim(1) == cached.geometry.scaleCols,
+                Self.contiguousRawBase(q.weight) == UnsafeRawPointer(entry.packedBase),
+                Self.contiguousRawBase(q.scales) == UnsafeRawPointer(entry.scalesBase),
+                Self.contiguousRawBase(biases) == UnsafeRawPointer(entry.biasesBase)
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func residentDeferredTable() -> (
+        geometry: MmapGeometry, shards: [ResidentShardSource]
+    )? {
+        if let cachedResidentTable {
+            if isCachedResidentTableValid(cachedResidentTable) {
+                return cachedResidentTable
+            }
+            self.cachedResidentTable = nil
+        }
+        guard !mmap, !residentDeferredUnavailable else { return nil }
+        let shards = ngramEmbedding.shards
+        guard !shards.isEmpty, shards.count == tables.shardCount else {
+            residentDeferredUnavailable = true
+            return nil
+        }
+        var quantizedShards: [QuantizedEmbedding] = []
+        quantizedShards.reserveCapacity(shards.count)
+        for (index, shard) in shards.enumerated() {
+            guard type(of: shard) == QuantizedEmbedding.self,
+                let q = shard as? QuantizedEmbedding,
+                q.mode == .affine,
+                let biases = q.biases,
+                q.weight.dtype == .uint32,
+                q.scales.dtype == .bfloat16,
+                biases.dtype == .bfloat16,
+                q.weight.ndim == 2,
+                q.scales.ndim == 2,
+                biases.ndim == 2,
+                q.weight.dim(0) == tables.shardSizes[index],
+                q.scales.dim(0) == tables.shardSizes[index],
+                biases.dim(0) == tables.shardSizes[index]
+            else {
+                residentDeferredUnavailable = true
+                return nil
+            }
+            quantizedShards.append(q)
+        }
+        let first = quantizedShards[0]
+        let packedCols = first.weight.dim(1)
+        let scaleCols = first.scales.dim(1)
+        let groupSize = first.groupSize
+        let bits = first.bits
+        guard packedCols > 0, scaleCols > 0 else {
+            residentDeferredUnavailable = true
+            return nil
+        }
+        for q in quantizedShards {
+            guard q.groupSize == groupSize,
+                q.bits == bits,
+                q.weight.dim(1) == packedCols,
+                q.scales.dim(1) == scaleCols,
+                q.biases?.dim(1) == scaleCols
+            else {
+                residentDeferredUnavailable = true
+                return nil
+            }
+        }
+        var toEval: [MLXArray] = []
+        toEval.reserveCapacity(quantizedShards.count * 3)
+        for q in quantizedShards {
+            toEval.append(q.weight)
+            toEval.append(q.scales)
+            if let biases = q.biases { toEval.append(biases) }
+        }
+        eval(toEval)
+
+        var sources: [ResidentShardSource] = []
+        sources.reserveCapacity(quantizedShards.count)
+        for (index, q) in quantizedShards.enumerated() {
+            guard let biases = q.biases else {
+                residentDeferredUnavailable = true
+                return nil
+            }
+            // Independent MLXArray handles sharing the same evaluated contiguous
+            // storage: if `Module.update(parameters:)` later mutates `q.weight.ctx`
+            // in place, these snapshots keep the backing Metal buffers alive for
+            // the lifetime of `sources`, and `isCachedResidentTableValid` detects
+            // the context replacement on the next lookup.
+            let weightSnapshot = q.weight[.ellipsis]
+            let scalesSnapshot = q.scales[.ellipsis]
+            let biasesSnapshot = biases[.ellipsis]
+            eval(weightSnapshot, scalesSnapshot, biasesSnapshot)
+            guard let packedRaw = Self.contiguousRawBase(weightSnapshot),
+                let scalesRaw = Self.contiguousRawBase(scalesSnapshot),
+                let biasesRaw = Self.contiguousRawBase(biasesSnapshot)
+            else {
+                residentDeferredUnavailable = true
+                return nil
+            }
+            sources.append(
+                ResidentShardSource(
+                    moduleID: ObjectIdentifier(q),
+                    weightSnapshot: weightSnapshot,
+                    scalesSnapshot: scalesSnapshot,
+                    biasesSnapshot: biasesSnapshot,
+                    rowCount: tables.shardSizes[index],
+                    packedBase: packedRaw.assumingMemoryBound(to: UInt32.self),
+                    scalesBase: scalesRaw.assumingMemoryBound(to: UInt16.self),
+                    biasesBase: biasesRaw.assumingMemoryBound(to: UInt16.self)))
+        }
+        let geometry = MmapGeometry(
+            packedCols: packedCols,
+            scaleCols: scaleCols,
+            groupSize: groupSize,
+            bits: bits)
+        let table = (geometry: geometry, shards: sources)
+        cachedResidentTable = table
+        return table
+    }
+
     private func mmapGeometry() throws -> MmapGeometry {
         if let cachedGeometry { return cachedGeometry }
         try ensureMmapCatalog()
@@ -1332,10 +1489,13 @@ final class Qwen4ExpNGramEmbedding: Module {
     /// primitive on the same bytes; only `values[inverse]` (a row copy) is
     /// gone because every row is written in place.
     ///
-    /// `nil` when the table is resident (no mmap rows to defer) or the mmap
-    /// catalog is unavailable; callers then take the eager path.
+    /// `nil` when neither an mmap catalog nor resident quantized affine shards
+    /// are available; callers then take the eager path.
     func deferredGather(tokenRows: Int) -> (values: MLXArray, fill: ([Int]) -> Void)? {
-        guard mmap, tokenRows > 0 else { return nil }
+        guard tokenRows > 0 else { return nil }
+        if !mmap {
+            return residentDeferredGather(tokenRows: tokenRows)
+        }
         let geometry: MmapGeometry
         do {
             geometry = try mmapGeometry()
@@ -1362,6 +1522,88 @@ final class Qwen4ExpNGramEmbedding: Module {
             }
         }
         return (embeddings, fill)
+    }
+
+    /// Zero-sync deferred gather backed by RAM-resident `QuantizedEmbedding`
+    /// shards (`DARKBLOOM_QWEN4_PLE_SSD_OFFLOAD=0`). Eliminates mid-forward
+    /// `eval(ids)` stalls while remaining bit-identical to `residentGather`.
+    private func residentDeferredGather(
+        tokenRows: Int
+    ) -> (values: MLXArray, fill: ([Int]) -> Void)? {
+        guard let table = residentDeferredTable() else { return nil }
+        let geometry = table.geometry
+        let heads = tables.ngramHeads
+        let rows = tokenRows * heads
+        let slot = nextDeferredSlot(rows: rows, geometry: geometry)
+        let values = dequantized(
+            slot.packed,
+            scales: slot.scales.view(dtype: .bfloat16),
+            biases: slot.biases.view(dtype: .bfloat16),
+            groupSize: geometry.groupSize, bits: geometry.bits, mode: .affine
+        ).asType(.bfloat16)
+        let embeddings =
+            values.reshaped(tokenRows, heads * tables.headEmbedDim)
+            * ngramEmbedding.weightScale
+        let shards = table.shards
+        let fill: ([Int]) -> Void = { [self] ids in
+            do {
+                try self.fillResidentDeferredSlot(
+                    slot, geometry: geometry, shards: shards, ids: ids)
+            } catch {
+                preconditionFailure("Qwen4 resident PLE deferred fill failed: \(error)")
+            }
+        }
+        return (embeddings, fill)
+    }
+
+    private func fillResidentDeferredSlot(
+        _ slot: DeferredSlot,
+        geometry: MmapGeometry,
+        shards: [ResidentShardSource],
+        ids: [Int]
+    ) throws {
+        guard ids.count == slot.rows else {
+            throw Qwen4ExpPLEError.gather(
+                "PLE resident deferred fill got \(ids.count) ids for a \(slot.rows)-row slot")
+        }
+        let packedCols = geometry.packedCols
+        let scaleCols = geometry.scaleCols
+        let packedRowBytes = packedCols * MemoryLayout<UInt32>.stride
+        let scaleRowBytes = scaleCols * MemoryLayout<UInt16>.stride
+        try slot.withMutableBytes(of: slot.packed) { packedBase in
+            try slot.withMutableBytes(of: slot.scales) { scaleBase in
+                try slot.withMutableBytes(of: slot.biases) { biasBase in
+                    let packedDest = packedBase.assumingMemoryBound(to: UInt32.self)
+                    let scaleDest = scaleBase.assumingMemoryBound(to: UInt16.self)
+                    let biasDest = biasBase.assumingMemoryBound(to: UInt16.self)
+                    for (destRow, id) in ids.enumerated() {
+                        guard id >= 0, id < tables.shardOffsets[tables.shardCount] else {
+                            throw Qwen4ExpPLEError.gather(
+                                "PLE id \(id) outside the padded vocabulary")
+                        }
+                        let shardIdx = tables.shardIndex(for: id)
+                        let localRow = id - tables.shardOffsets[shardIdx]
+                        let src = shards[shardIdx]
+                        guard localRow >= 0, localRow < src.rowCount else {
+                            throw Qwen4ExpPLEError.gather(
+                                "PLE local row \(localRow) out of bounds for shard \(shardIdx)")
+                        }
+                        memcpy(
+                            packedDest.advanced(by: destRow * packedCols),
+                            src.packedBase.advanced(by: localRow * packedCols),
+                            packedRowBytes)
+                        memcpy(
+                            scaleDest.advanced(by: destRow * scaleCols),
+                            src.scalesBase.advanced(by: localRow * scaleCols),
+                            scaleRowBytes)
+                        memcpy(
+                            biasDest.advanced(by: destRow * scaleCols),
+                            src.biasesBase.advanced(by: localRow * scaleCols),
+                            scaleRowBytes)
+                    }
+                }
+            }
+        }
     }
 
     /// Same per-shard concurrent row copy as `mmapGatherBatched`, written
@@ -1528,7 +1770,8 @@ final class Qwen4ExpNGramEmbedding: Module {
                 weightPrefix,
                 "model.language_model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding",
             ]
-            guard let base = candidateBases.first(where: { mapped.hasTensor("\($0).weight") }) else {
+            guard let base = candidateBases.first(where: { mapped.hasTensor("\($0).weight") })
+            else {
                 throw Qwen4ExpPLEError.safetensors(
                     "PLE ngram sidecar \(sidecarFile) missing ngram.weight")
             }

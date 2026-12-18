@@ -92,7 +92,7 @@ struct ServerAntiWedgeAndPrefixCacheTests {
                 )
                 #expect(payload["status"] as? String == "incomplete")
                 let details = payload["incomplete_details"] as? [String: Any]
-                #expect(details?["reason"] as? String == "max_output_tokens")
+                #expect(details?["reason"] as? String == "repetition_loop")
             }
         }
     }

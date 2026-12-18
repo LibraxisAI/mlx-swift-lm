@@ -71,6 +71,56 @@ extension UnitTests {
         }
 
         @Test
+        func whisperOnlyModeLeavesPrimaryModelNilWhenModelIsOmitted() throws {
+            guard
+                case .run(let flagConfig) = try parse([
+                    "--whisper-model", "LibraxisAI/whisper-large-v3-mlx-q8", "--port", "8447",
+                ])
+            else {
+                Issue.record("Expected .run configuration")
+                return
+            }
+            #expect(flagConfig.model == nil)
+            #expect(flagConfig.whisperModel == "LibraxisAI/whisper-large-v3-mlx-q8")
+            #expect(flagConfig.port == 8447)
+
+            guard
+                case .run(let envConfig) = try parse(
+                    [],
+                    environment: ["MLX_SERVER_WHISPER_MODEL": "LibraxisAI/whisper-large-v3-mlx-q8"])
+            else {
+                Issue.record("Expected .run configuration")
+                return
+            }
+            #expect(envConfig.model == nil)
+            #expect(envConfig.whisperModel == "LibraxisAI/whisper-large-v3-mlx-q8")
+
+            guard
+                case .run(let emptyEnvModelConfig) = try parse(
+                    [],
+                    environment: [
+                        "MLX_SERVER_MODEL": "",
+                        "MLX_SERVER_WHISPER_MODEL": "LibraxisAI/whisper-large-v3-mlx-q8",
+                    ])
+            else {
+                Issue.record("Expected .run configuration")
+                return
+            }
+            #expect(emptyEnvModelConfig.model == nil)
+
+            guard
+                case .run(let combinedConfig) = try parse([
+                    "--whisper-model", "LibraxisAI/whisper-large-v3-mlx-q8", "--model", "org/llm",
+                ])
+            else {
+                Issue.record("Expected .run configuration")
+                return
+            }
+            #expect(combinedConfig.model == "org/llm")
+            #expect(combinedConfig.whisperModel == "LibraxisAI/whisper-large-v3-mlx-q8")
+        }
+
+        @Test
         func aPortInTheEnvironmentThatIsNotANumberGivesTheDefault() throws {
             guard
                 case .run(let configuration) = try parse([], environment: ["MLX_SERVER_PORT": "x"])

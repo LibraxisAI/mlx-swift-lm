@@ -9,7 +9,7 @@ import Testing
 @testable import MLXLMServer
 
 extension UnitTests {
-    @Suite struct CBv2CapacityHTTPTests {
+    @Suite(.serialized) struct CBv2CapacityHTTPTests {
         @Test(arguments: [false, true])
         func oversizedContextIsAJSONBadRequest(streaming: Bool) async throws {
             let response = try await request(
@@ -47,6 +47,98 @@ extension UnitTests {
             let error = try decodeError(response)
             #expect(error.type == "server_error")
             #expect(error.code == "server_busy")
+        }
+
+        @Test(arguments: [false, true])
+        func admissionTimeoutIsRetryable(streaming: Bool) async throws {
+            let diagnostic = CBv2TerminalCause.admissionTimeout.diagnostic
+            let response = try await request(
+                throwing: MLXCBv2ServerEngineError.terminal(.admissionTimeout, diagnostic),
+                streaming: streaming)
+            #expect(response.status == .serviceUnavailable)
+            #expect(response.headers[.retryAfter] == "5")
+            let error = try decodeError(response)
+            #expect(error.type == "server_error")
+            #expect(error.code == MLXCBv2ServerEngineError.retryableBusyCode)
+            #expect(error.message == MLXCBv2ServerEngineError.retryableBusyMessage)
+            #expect(!String(buffer: response.body).contains(diagnostic))
+        }
+
+        @Test(arguments: [false, true])
+        func otherTerminalCauseStaysInternal(streaming: Bool) async throws {
+            let diagnostic = CBv2TerminalCause.decodeStall.diagnostic
+            let response = try await request(
+                throwing: MLXCBv2ServerEngineError.terminal(.decodeStall, diagnostic),
+                streaming: streaming)
+            #expect(response.status == .internalServerError)
+            #expect(response.headers[.retryAfter] == nil)
+            let error = try decodeError(response)
+            #expect(error.type == "server_error")
+            #expect(error.code == nil)
+            #expect(error.message == diagnostic)
+        }
+
+        @Test(arguments: [false, true])
+        func engineMessageMatchingAdmissionDiagnosticStaysInternal(streaming: Bool) async throws {
+            let diagnostic = CBv2TerminalCause.admissionTimeout.diagnostic
+            let response = try await request(
+                throwing: MLXCBv2ServerEngineError.engine(diagnostic),
+                streaming: streaming)
+            #expect(response.status == .internalServerError)
+            #expect(response.headers[.retryAfter] == nil)
+            let error = try decodeError(response)
+            #expect(error.type == "server_error")
+            #expect(error.code == nil)
+            #expect(error.message == diagnostic)
+        }
+
+        @Test func committedChatAdmissionTimeoutIsBusySSE() async throws {
+            try await assertCommittedChatFailure(
+                MLXCBv2ServerEngineError.terminal(
+                    .admissionTimeout, CBv2TerminalCause.admissionTimeout.diagnostic),
+                code: MLXCBv2ServerEngineError.retryableBusyCode,
+                message: MLXCBv2ServerEngineError.retryableBusyMessage)
+        }
+
+        @Test func committedChatOtherTerminalStaysSanitizedSSE() async throws {
+            try await assertCommittedChatFailure(
+                MLXCBv2ServerEngineError.terminal(
+                    .decodeStall, CBv2TerminalCause.decodeStall.diagnostic),
+                code: "server_error",
+                message: "Response generation failed")
+        }
+
+        @Test func committedResponsesAdmissionTimeoutIsBusySSE() async throws {
+            let diagnostic = CBv2TerminalCause.admissionTimeout.diagnostic
+            let app = MLXServerApplication.buildApplication(
+                service: .init(
+                    engine: StreamThenFailEngine(
+                        error: MLXCBv2ServerEngineError.terminal(.admissionTimeout, diagnostic))),
+                host: "127.0.0.1", port: 0)
+            try await app.test(.router) { client in
+                try await client.execute(
+                    uri: "/v1/responses", method: .post,
+                    headers: [.contentType: "application/json"],
+                    body: ByteBuffer(
+                        string: #"{"model":"fixture","stream":true,"input":"hi"}"#)
+                ) { response in
+                    #expect(response.status == .ok)
+                    let text = String(buffer: response.body)
+                    #expect(!text.contains(diagnostic))
+                    #expect(text.contains("event: response.failed"))
+                    #expect(!text.contains("response.completed"))
+                    let frames = try sseJSONObjects(text)
+                    let failure = try #require(
+                        frames.last { $0["type"] as? String == "response.failed" })
+                    let object = try #require(failure["response"] as? [String: Any])
+                    let error = try #require(object["error"] as? [String: Any])
+                    #expect(error["code"] as? String == MLXCBv2ServerEngineError.retryableBusyCode)
+                    #expect(
+                        error["message"] as? String == MLXCBv2ServerEngineError.retryableBusyMessage
+                    )
+                    #expect(object["status"] as? String == "failed")
+                }
+            }
         }
 
         @Test func unexpectedErrorReturnsJSONAndLogsOnceToStderr() async throws {
@@ -202,11 +294,82 @@ extension UnitTests {
             .error
         }
 
+        private func assertCommittedChatFailure(
+            _ error: MLXCBv2ServerEngineError, code: String, message: String
+        ) async throws {
+            let diagnostic: String
+            if case .terminal(_, let text) = error {
+                diagnostic = text
+            } else {
+                diagnostic = error.localizedDescription
+            }
+            let app = MLXServerApplication.buildApplication(
+                service: .init(engine: StreamThenFailEngine(error: error)), host: "127.0.0.1",
+                port: 0)
+            try await app.test(.router) { client in
+                try await client.execute(
+                    uri: "/v1/chat/completions", method: .post,
+                    headers: [.contentType: "application/json"],
+                    body: ByteBuffer(
+                        string:
+                            #"{"model":"fixture","stream":true,"messages":[{"role":"user","content":"hi"}]}"#
+                    )
+                ) { response in
+                    #expect(response.status == .ok)
+                    let text = String(buffer: response.body)
+                    #expect(!text.contains(diagnostic))
+                    #expect(
+                        !text.contains("[DONE]"),
+                        "failed generation is not a successful completion")
+                    let frames = try sseJSONObjects(text)
+                    let failure = try #require(frames.last)
+                    let detail = try #require(failure["error"] as? [String: Any])
+                    #expect(detail["code"] as? String == code)
+                    #expect(detail["message"] as? String == message)
+                    let choices = try #require(failure["choices"] as? [[String: Any]])
+                    #expect(choices.first?["finish_reason"] as? String == "error")
+                }
+            }
+        }
+
+        private func sseJSONObjects(_ text: String) throws -> [[String: Any]] {
+            try text.components(separatedBy: "\n")
+                .filter { $0.hasPrefix("data: ") && $0 != "data: [DONE]" }
+                .map {
+                    try #require(
+                        JSONSerialization.jsonObject(with: Data($0.dropFirst(6).utf8))
+                            as? [String: Any])
+                }
+        }
+
     }
 }
 
 private struct UnmappedProbeError: LocalizedError {
     var errorDescription: String? { "Engine rejected input:\ntest-request-body" }
+}
+
+private struct StreamThenFailEngine: MLXServerEngine {
+    let error: any Error
+
+    func availableModels() async throws -> [MLXServerModel] { [.init(id: "fixture")] }
+    func streamChatCompletion(request: OpenAIChatCompletionRequest) async throws
+        -> AsyncThrowingStream<MLXServerGenerationEvent, Error>
+    {
+        AsyncThrowingStream { continuation in
+            continuation.yield(.parsed(.init(content: "partial", reasoningContent: nil)))
+            continuation.finish(throwing: error)
+        }
+    }
+    func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
+        .init(tokens: [1])
+    }
+    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
+        .init(text: "ok")
+    }
+    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
+        .init(tokens: [1])
+    }
 }
 
 private struct PreStreamFailureEngine: MLXServerEngine {
