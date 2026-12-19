@@ -33,14 +33,9 @@ actor MLXServerGuidedGeneration {
             throw MLXOpenAIServiceError.invalidResponseFormatOutput(
                 "Structured output requires a tokenizer with an end-of-sequence token")
         }
-        var declaredStops = Set<Int>([eos])
-        declaredStops.formUnion(configuration.eosTokenIds)
-        for token in configuration.extraEOSTokens {
-            if let id = hostTokenizer.convertTokenToId(token) {
-                declaredStops.insert(id)
-            }
-        }
-        let sortedStops = declaredStops.sorted()
+        let sortedStops = MLXCBv2ServerEngine.resolvedStopTokens(
+            tokenizer: hostTokenizer, configuration: configuration
+        ).sorted()
         let identity = TokenizerIdentity(
             directory: try? configuration.tokenizerDirectory, modelName: configuration.name,
             eos: eos, stopTokenIds: sortedStops)
