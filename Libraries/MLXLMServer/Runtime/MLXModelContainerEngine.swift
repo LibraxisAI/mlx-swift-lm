@@ -709,11 +709,19 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     /// explicit `chat_template_kwargs.enable_thinking == false` suppresses
     /// `<think>`. Throws for an invalid effort or unsupported control.
     static func effectiveReasoningEffort(
-        for request: OpenAIChatCompletionRequest
+        for request: OpenAIChatCompletionRequest,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> String? {
         let effort = try reasoningEffort(for: request)
         if request.responseFormat?.requiresJSONOutput == true { return "none" }
         if request.chatTemplateKwargs?.enableThinking == false { return "none" }
+        // A tiny explicit output cap leaves no room to think and still answer.
+        if let maxTokens = request.maxTokens,
+            ReasoningWindowPolicy.isEnabled(environment: environment),
+            maxTokens < ReasoningWindowPolicy.minOutputTokensForReasoning(environment: environment)
+        {
+            return "none"
+        }
         return effort
     }
 

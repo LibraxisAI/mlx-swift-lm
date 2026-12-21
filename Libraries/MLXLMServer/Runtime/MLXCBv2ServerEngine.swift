@@ -423,6 +423,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let guided = fallback.guided
         let modelLimits = fallback.modelLimits
         let environment = outputLimitEnvironment
+        let windowEnvironment = ProcessInfo.processInfo.environment
         // A hybrid request reserves its output KV budget up front.
         let slots =
             engineCapabilities?.prefixCacheMode == "hybrid"
@@ -432,9 +433,24 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             let promptTokens = input.text.tokens.asArray(Int.self)
             try MLXLMServer.validateContext(
                 modelLimits, promptTokens: promptTokens.count, requestedOutput: request.maxTokens)
-            let defaultOutputLimit = MLXLMServer.resolvedOutputTokenLimit(
+            var defaultOutputLimit = MLXLMServer.resolvedOutputTokenLimit(
                 nil, modelLimits: modelLimits, promptTokenCount: promptTokens.count,
                 environment: environment)
+            // An omitted budget keeps room for the requested tier plus its answer.
+            if request.maxTokens == nil, let current = defaultOutputLimit,
+                ReasoningWindowPolicy.isEnabled(environment: windowEnvironment),
+                let effort,
+                let tier = ReasoningWindowPolicy.tierTokens(
+                    effort: effort, environment: windowEnvironment)
+            {
+                let windowFloor =
+                    tier + ReasoningWindowPolicy.answerReserve(maxTokens: tier + 4096)
+                let remaining = modelLimits.contextWindow.map {
+                    max(0, $0 - promptTokens.count)
+                }
+                defaultOutputLimit = max(
+                    current, remaining.map { min(windowFloor, $0) } ?? windowFloor)
+            }
             let fits: (Int, Int) -> Bool = { limit, concurrentRequests in
                 (try? engine.requireRequestCanEverFit(
                     promptTokenCount: promptTokens.count, maxTokens: limit,
@@ -485,6 +501,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     stopStrings: [],
                     tokenConstraint: constraint,
                     reasoningBudget: nil,
+                    reasoningWindow: nil,
                     reasoningConfig: nil,
                     reasoningTokenConfig: nil,
                     toolFormat: format,
@@ -500,12 +517,17 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 stopTokens: stopTokens,
                 stopStrings: stopStrings,
                 tokenConstraint: nil,
-                reasoningBudget: Self.reasoningBudget(
+                reasoningBudget: nil,
+                reasoningWindow: ReasoningWindowPolicy.window(
                     effort: effort,
-                    configuration: context.configuration,
+                    family: ReasoningWindowPolicy.family(
+                        model: context.model, configuration: context.configuration,
+                        reasoningParser: request.reasoningParser),
                     tokenizer: context.tokenizer,
                     promptTokens: promptTokens,
-                    maxTokens: maxTokens),
+                    maxTokens: maxTokens,
+                    stopTokens: stopTokens,
+                    environment: windowEnvironment),
                 reasoningConfig: MLXModelContainerEngine.taggedReasoningConfig(
                     for: request.reasoningParser, configuration: context.configuration),
                 reasoningTokenConfig: Self.reasoningUsageConfig(
@@ -527,6 +549,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             multimodal: prepared.multimodal,
             tokenConstraint: prepared.tokenConstraint)
         cbv2Request.reasoningBudget = prepared.reasoningBudget
+        cbv2Request.reasoningWindow = prepared.reasoningWindow
         let events: AsyncStream<CBv2Event>
         do {
             events = try engine.submit(cbv2Request)
@@ -1179,6 +1202,7 @@ extension MLXCBv2ServerEngine {
         let stopStrings: [String]
         let tokenConstraint: (any CBv2TokenConstraint)?
         let reasoningBudget: CBv2ReasoningBudget?
+        let reasoningWindow: CBv2ReasoningWindow?
         let reasoningConfig: ReasoningConfig?
         let reasoningTokenConfig: ReasoningConfig?
         let toolFormat: ToolCallFormat
