@@ -379,8 +379,9 @@ public struct OpenAIResponseUsage: Codable, Sendable, Equatable {
         totalTokens = try container.decode(Int.self, forKey: .totalTokens)
         inputTokensDetails = try container.decodeIfPresent(
             OpenAICachedTokenDetails.self, forKey: .inputTokensDetails)
-        outputTokensDetails = try container.decodeIfPresent(
-            OutputTokenDetails.self, forKey: .outputTokensDetails) ?? .init()
+        outputTokensDetails =
+            try container.decodeIfPresent(
+                OutputTokenDetails.self, forKey: .outputTokensDetails) ?? .init()
     }
 
     public func encode(to encoder: Encoder) throws {

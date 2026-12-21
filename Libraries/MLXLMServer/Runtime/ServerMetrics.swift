@@ -262,7 +262,8 @@ public actor ServerMetrics {
             lines.append("mlx_server_engine_prefix_cache_bytes \(capabilities.prefixCacheBytes)")
             lines.append("# TYPE mlx_server_engine_mtp_constrained_speculation gauge")
             lines.append(
-                "mlx_server_engine_mtp_constrained_speculation \(capabilities.mtpConstrainedSpeculation ? 1 : 0)")
+                "mlx_server_engine_mtp_constrained_speculation \(capabilities.mtpConstrainedSpeculation ? 1 : 0)"
+            )
             lines.append("# TYPE mlx_server_engine_info gauge")
             let mtpMode = Self.prometheusEscapedLabel(capabilities.mtpMode)
             let prefixCacheMode = Self.prometheusEscapedLabel(capabilities.prefixCacheMode)

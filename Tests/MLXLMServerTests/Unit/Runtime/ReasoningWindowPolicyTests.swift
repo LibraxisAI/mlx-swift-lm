@@ -19,11 +19,15 @@ extension UnitTests {
 
         @Test func tierDefaultsEnvOverridesAndKillSwitch() {
             #expect(ReasoningWindowPolicy.isEnabled(environment: [:]))
-            #expect(!ReasoningWindowPolicy.isEnabled(environment: ["MLX_SERVER_REASONING_WINDOW": "0"]))
             #expect(
-                !ReasoningWindowPolicy.isEnabled(environment: ["MLX_SERVER_REASONING_WINDOW": "false"]))
+                !ReasoningWindowPolicy.isEnabled(environment: ["MLX_SERVER_REASONING_WINDOW": "0"]))
             #expect(
-                !ReasoningWindowPolicy.isEnabled(environment: ["MLX_SERVER_REASONING_WINDOW": "off"]))
+                !ReasoningWindowPolicy.isEnabled(environment: [
+                    "MLX_SERVER_REASONING_WINDOW": "false"
+                ]))
+            #expect(
+                !ReasoningWindowPolicy.isEnabled(environment: ["MLX_SERVER_REASONING_WINDOW": "off"]
+                ))
 
             #expect(ReasoningWindowPolicy.tierTokens(effort: "minimal", environment: [:]) == 1024)
             #expect(ReasoningWindowPolicy.tierTokens(effort: "low", environment: [:]) == 2048)
@@ -38,25 +42,31 @@ extension UnitTests {
                 "MLX_SERVER_REASONING_WINDOW_GRACE": "32",
                 "MLX_SERVER_REASONING_MIN_OUTPUT_TOKENS": "256",
             ]
-            #expect(ReasoningWindowPolicy.tierTokens(effort: "medium", environment: customEnv) == 12000)
-            #expect(ReasoningWindowPolicy.graceTokens(maxTokens: 16384, environment: customEnv) == 32)
+            #expect(
+                ReasoningWindowPolicy.tierTokens(effort: "medium", environment: customEnv) == 12000)
+            #expect(
+                ReasoningWindowPolicy.graceTokens(maxTokens: 16384, environment: customEnv) == 32)
             #expect(ReasoningWindowPolicy.graceTokens(maxTokens: 256, environment: customEnv) == 16)
-            #expect(ReasoningWindowPolicy.minOutputTokensForReasoning(environment: customEnv) == 256)
+            #expect(
+                ReasoningWindowPolicy.minOutputTokensForReasoning(environment: customEnv) == 256)
         }
 
         @Test func explicitSmallMaxTokensAndMaxCompletionTokensDowngradeEffortToNone() throws {
             let smallMaxTokens = OpenAIChatCompletionRequest(
                 model: "qwen4",
-                messages: [.init(role: "user", content: .text("hi"))],
+                messages: [.init(role: .user, content: .text("hi"))],
                 reasoning: .init(effort: "high"),
                 maxTokens: 64)
             #expect(
                 try MLXModelContainerEngine.effectiveReasoningEffort(
                     for: smallMaxTokens, environment: [:]) == "none")
-            let ctx = try MLXModelContainerEngine.chatTemplateContext(
-                for: smallMaxTokens, environment: [:])
-            #expect(ctx?["enable_thinking"] as? Bool == false)
-            #expect(ctx?["reasoning_effort"] as? String == "none")
+            let ctx = try #require(
+                try MLXModelContainerEngine.chatTemplateContext(
+                    for: smallMaxTokens, environment: [:]))
+            let enableThinking = ctx["enable_thinking"] as? Bool
+            let reasoningEffort = ctx["reasoning_effort"] as? String
+            #expect(enableThinking == false)
+            #expect(reasoningEffort == "none")
 
             // Kill switch restores base behavior on small explicit caps.
             #expect(
@@ -78,7 +88,7 @@ extension UnitTests {
             // Omitted maxTokens or >= 128 preserves effort.
             let largeCap = OpenAIChatCompletionRequest(
                 model: "qwen4",
-                messages: [.init(role: "user", content: .text("hi"))],
+                messages: [.init(role: .user, content: .text("hi"))],
                 reasoning: .init(effort: "high"),
                 maxTokens: 128)
             #expect(
@@ -87,7 +97,7 @@ extension UnitTests {
 
             let omittedCap = OpenAIChatCompletionRequest(
                 model: "qwen4",
-                messages: [.init(role: "user", content: .text("hi"))],
+                messages: [.init(role: .user, content: .text("hi"))],
                 reasoning: .init(effort: "high"),
                 maxTokens: nil)
             #expect(
@@ -210,8 +220,12 @@ extension UnitTests {
                     let body = String(buffer: res.body)
                     #expect(!body.contains("reasoning_finisher_triggered"))
                     #expect(!body.contains("reasoning_window_tokens"))
-                    #expect(res.headers[HTTPFields.Element.Name("X-Libraxis-Reasoning-Finisher")!] == nil)
-                    #expect(res.headers[HTTPFields.Element.Name("X-Libraxis-Reasoning-Window")!] == "8192")
+                    #expect(
+                        res.headers[HTTPFields.Element.Name("X-Libraxis-Reasoning-Finisher")!]
+                            == nil)
+                    #expect(
+                        res.headers[HTTPFields.Element.Name("X-Libraxis-Reasoning-Window")!]
+                            == "8192")
                 }
 
                 try await client.execute(
@@ -225,8 +239,12 @@ extension UnitTests {
                     let body = String(buffer: res.body)
                     #expect(!body.contains("completion_tokens_details"))
                     #expect(!body.contains("reasoning_finisher_triggered"))
-                    #expect(res.headers[HTTPFields.Element.Name("X-Libraxis-Reasoning-Finisher")!] == nil)
-                    #expect(res.headers[HTTPFields.Element.Name("X-Libraxis-Reasoning-Window")!] == "8192")
+                    #expect(
+                        res.headers[HTTPFields.Element.Name("X-Libraxis-Reasoning-Finisher")!]
+                            == nil)
+                    #expect(
+                        res.headers[HTTPFields.Element.Name("X-Libraxis-Reasoning-Window")!]
+                            == "8192")
                 }
             }
 
@@ -372,8 +390,8 @@ extension UnitTests {
                 return
             }
             #expect(blankEnv.chatTemplatePath == nil)
-            #expect(MLXServerCLI.helpText.contains("--chat-template"))
-            #expect(MLXServerCLI.helpText.contains("MLX_SERVER_CHAT_TEMPLATE"))
+            #expect(MLXServerCLI.help.contains("--chat-template"))
+            #expect(MLXServerCLI.help.contains("MLX_SERVER_CHAT_TEMPLATE"))
         }
 
         @Test func loadChatTemplateOverrideFailsClosedAndFingerprintsValidFile() throws {

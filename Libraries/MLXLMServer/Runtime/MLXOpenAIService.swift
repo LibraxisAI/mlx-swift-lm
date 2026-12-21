@@ -338,68 +338,69 @@ public struct MLXOpenAIService: Sendable {
                             continue
                         case .output(let event):
                             switch event {
-                        case .logprobs(let entries):
-                            logprobs.append(entries)
-                        case .content(let text):
-                            for parsed in reasoningParser.parse(text) {
+                            case .logprobs(let entries):
+                                logprobs.append(entries)
+                            case .content(let text):
+                                for parsed in reasoningParser.parse(text) {
+                                    try emitParsed(parsed)
+                                }
+                            case .parsed(let parsed):
                                 try emitParsed(parsed)
-                            }
-                        case .parsed(let parsed):
-                            try emitParsed(parsed)
-                        case .toolCall(let toolCall):
-                            if request.parallelToolCalls == false,
-                                nextToolCallIndex > 0
-                            {
-                                throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
-                            }
-                            finishReason = "tool_calls"
-                            let openAIToolCall = try OpenAIToolCall(
-                                toolCall: toolCall,
-                                id: idProvider("call"),
-                                index: nextToolCallIndex
-                            )
-                            nextToolCallIndex += 1
-                            try emitToolCall(OpenAIToolCallDelta(openAIToolCall))
-                        case .toolCallDelta(let delta):
-                            if let name = delta.name {
+                            case .toolCall(let toolCall):
                                 if request.parallelToolCalls == false,
                                     nextToolCallIndex > 0
                                 {
                                     throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
                                 }
                                 finishReason = "tool_calls"
-                                streamedToolCallIndices[delta.index] = nextToolCallIndex
-                                openStreamedToolCalls.insert(delta.index)
-                                try emitToolCall(
-                                    .init(
-                                        index: nextToolCallIndex, id: idProvider("call"),
-                                        type: "function",
-                                        function: .init(name: name, arguments: delta.arguments)))
+                                let openAIToolCall = try OpenAIToolCall(
+                                    toolCall: toolCall,
+                                    id: idProvider("call"),
+                                    index: nextToolCallIndex
+                                )
                                 nextToolCallIndex += 1
-                            } else if let wireIndex = streamedToolCallIndices[delta.index],
-                                !delta.arguments.isEmpty
-                            {
-                                try emitToolCall(
-                                    .init(
-                                        index: wireIndex,
-                                        function: .init(arguments: delta.arguments)))
-                            }
-                            if delta.completed != nil {
-                                openStreamedToolCalls.remove(delta.index)
-                            }
-                        case .info(let info):
-                            usage = .init(
-                                promptTokens: info.promptTokens,
-                                completionTokens: info.completionTokens,
-                                cachedPromptTokens: info.cachedPromptTokens,
-                                reasoningTokens: info.reasoningTokens,
-                                reasoningFinisherTriggered: info.reasoningFinisherTriggered
-                            )
-                            // A call cut off by the token limit keeps the
-                            // engine's reason ("length"), as in OpenAI streams.
-                            if finishReason != "tool_calls" || !openStreamedToolCalls.isEmpty {
-                                finishReason = info.stopReason
-                            }
+                                try emitToolCall(OpenAIToolCallDelta(openAIToolCall))
+                            case .toolCallDelta(let delta):
+                                if let name = delta.name {
+                                    if request.parallelToolCalls == false,
+                                        nextToolCallIndex > 0
+                                    {
+                                        throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
+                                    }
+                                    finishReason = "tool_calls"
+                                    streamedToolCallIndices[delta.index] = nextToolCallIndex
+                                    openStreamedToolCalls.insert(delta.index)
+                                    try emitToolCall(
+                                        .init(
+                                            index: nextToolCallIndex, id: idProvider("call"),
+                                            type: "function",
+                                            function: .init(name: name, arguments: delta.arguments))
+                                    )
+                                    nextToolCallIndex += 1
+                                } else if let wireIndex = streamedToolCallIndices[delta.index],
+                                    !delta.arguments.isEmpty
+                                {
+                                    try emitToolCall(
+                                        .init(
+                                            index: wireIndex,
+                                            function: .init(arguments: delta.arguments)))
+                                }
+                                if delta.completed != nil {
+                                    openStreamedToolCalls.remove(delta.index)
+                                }
+                            case .info(let info):
+                                usage = .init(
+                                    promptTokens: info.promptTokens,
+                                    completionTokens: info.completionTokens,
+                                    cachedPromptTokens: info.cachedPromptTokens,
+                                    reasoningTokens: info.reasoningTokens,
+                                    reasoningFinisherTriggered: info.reasoningFinisherTriggered
+                                )
+                                // A call cut off by the token limit keeps the
+                                // engine's reason ("length"), as in OpenAI streams.
+                                if finishReason != "tool_calls" || !openStreamedToolCalls.isEmpty {
+                                    finishReason = info.stopReason
+                                }
                             }
                         }
                     }

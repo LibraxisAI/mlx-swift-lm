@@ -9,7 +9,7 @@ extension UnitTests {
             var guard_ = MLXServerRepetitionGuard(structured: false)
             let line = "Repeated gradient analysis line that is long enough.\n"
             var hit = false
-            for _ in 0..<8 {
+            for _ in 0 ..< 8 {
                 if guard_.append(line) {
                     hit = true
                     break
@@ -24,7 +24,7 @@ extension UnitTests {
                 "alpha, beta, gamma, and delta form one looping clause here. "
             var hit = false
             // 4x period of ~56 chars spans >= 192 chars.
-            for _ in 0..<12 {
+            for _ in 0 ..< 12 {
                 if guard_.append(period) {
                     hit = true
                     break
@@ -37,7 +37,7 @@ extension UnitTests {
             var guard_ = MLXServerRepetitionGuard(structured: true)
             var hit = false
             // Repeated JSON object lines are structured and must not abort.
-            for i in 0..<12 {
+            for i in 0 ..< 12 {
                 let line = "{\"id\": \(i), \"value\": \(i)}\n"
                 if guard_.append(line) {
                     hit = true
@@ -50,7 +50,7 @@ extension UnitTests {
         @Test func markdownTableAndCodeDoNotTripUniqueCollapse() {
             var guard_ = MLXServerRepetitionGuard(structured: false)
             var table = "| a | b | c |\n|---|---|---|\n"
-            for i in 0..<40 {
+            for i in 0 ..< 40 {
                 table += "| \(i) | \(i) | \(i) |\n"
             }
             let tableHit = guard_.append(table)
@@ -58,7 +58,7 @@ extension UnitTests {
 
             var codeGuard = MLXServerRepetitionGuard(structured: false)
             var code = "```swift\n"
-            for i in 0..<40 {
+            for i in 0 ..< 40 {
                 code += "let x\(i) = \(i)\n"
             }
             code += "```\n"

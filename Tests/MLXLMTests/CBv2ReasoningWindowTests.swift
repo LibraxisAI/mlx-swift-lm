@@ -70,8 +70,8 @@ private final class KVProbeSteppableModel: CBv2SteppableModel, @unchecked Sendab
             return thoughtToken
         }
         var logits = [Float](repeating: -10.0, count: batch * seqLen * vocab)
-        for row in 0..<batch {
-            for pos in 0..<seqLen {
+        for row in 0 ..< batch {
+            for pos in 0 ..< seqLen {
                 let offset = (row * seqLen + pos) * vocab
                 logits[offset + target] = 10.0
             }
@@ -255,7 +255,7 @@ struct CBv2ReasoningWindowTests {
         #expect(state.phase == .unicode(used: 0))
         #expect(state.pendingOverride == nil)
 
-        for step in 1..<CBv2ReasoningWindow.unicodeCompletionTokens {
+        for step in 1 ..< CBv2ReasoningWindow.unicodeCompletionTokens {
             state.advance(21) { [21] }
             #expect(state.phase == .unicode(used: step))
             #expect(state.pendingOverride == nil)
@@ -344,10 +344,8 @@ struct CBv2ReasoningWindowTests {
         var request = CBv2Request(
             id: CBv2RequestID(1),
             promptTokens: [1, 2, 10],
-            sampling: CBv2SamplingParams(temperature: 0),
-            maxTokens: 9,
-            logprobs: true,
-            topLogprobs: 2)
+            sampling: CBv2SamplingParams(temperature: 0, topLogprobs: 2),
+            maxTokens: 9)
         request.reasoningWindow = window
 
         var emittedTokens: [Int] = []
@@ -556,7 +554,7 @@ struct CBv2ReasoningWindowTests {
         await baselineEngine.shutdown()
 
         #expect(baseline.tokens.count == 12)
-        #expect(Array(baseline.tokens[2..<5]) == finisher)
+        #expect(Array(baseline.tokens[2 ..< 5]) == finisher)
         #expect(baseline.usage?.reasoningFinisherTriggered == true)
 
         // Second: MTP-on with a scripted drafter that matches the baseline tokens

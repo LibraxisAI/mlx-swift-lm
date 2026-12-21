@@ -39,9 +39,11 @@ public struct CBv2ReasoningWindow: Sendable {
         guard !openSequence.isEmpty, let close = closeSequences.first,
             closeSequences.allSatisfy({ !$0.isEmpty })
         else { throw CBv2ReasoningWindowError.invalid("Missing reasoning marker") }
-        guard finisherTokens.indices.contains(where: {
-            finisherTokens[$0...].starts(with: close)
-        }) else {
+        guard
+            finisherTokens.indices.contains(where: {
+                finisherTokens[$0...].starts(with: close)
+            })
+        else {
             throw CBv2ReasoningWindowError.invalid("Finisher must contain the explicit close")
         }
 
@@ -78,7 +80,8 @@ struct CBv2ReasoningWindowState {
         self.window = window
         self.inside = window.startsInsideThought
         self.allowance = window.softWindowTokens
-        self.markerWidth = max(window.openSequence.count, window.closeSequences.map(\.count).max() ?? 0)
+        self.markerWidth = max(
+            window.openSequence.count, window.closeSequences.map(\.count).max() ?? 0)
     }
 
     var tailActive: Bool { phase != .passive }
@@ -165,7 +168,8 @@ struct CBv2ReasoningWindowState {
 
     private mutating func closeThought() {
         inside = false
-        let (reopenedAllowance, overflow) = consumed.addingReportingOverflow(window.reopenWindowTokens)
+        let (reopenedAllowance, overflow) = consumed.addingReportingOverflow(
+            window.reopenWindowTokens)
         allowance = max(allowance, overflow ? Int.max : reopenedAllowance)
         phase = .passive
     }

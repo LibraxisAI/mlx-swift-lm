@@ -4106,37 +4106,40 @@ public final class EngineLoopV2: @unchecked Sendable {
             finishAttentionMetadata(metadata, caches: caches, succeeded: forwardSucceeded)
             finishAttentionPacket(packet, caches: caches, succeeded: forwardSucceeded)
         }
-        let (forward, hidden): (
+        let (forward, hidden):
             (
-                logits: MLXArray, recurrent: [CBv2RequestID: CBv2RecurrentStateEvaluation],
-                innerState: [MLXArray]
-            ),
-            MLXArray?
-        ) = try CBv2PositionState.withCanonicalDecodePositions(
-            states: ids.map { scheduler.record(for: $0)?.request.positionState },
-            cacheOffsets: rowStates.map(Self.positionOffset)
-        ) { positionIds in
-            if returnsHidden {
-                guard let recurrentModel = mtp?.model as? any CBv2RecurrentMTPSteppableModel else {
-                    preconditionFailure(
-                        "CBv2 ordinary MTP history requires the recurrent hidden seam")
+                (
+                    logits: MLXArray, recurrent: [CBv2RequestID: CBv2RecurrentStateEvaluation],
+                    innerState: [MLXArray]
+                ),
+                MLXArray?
+            ) = try CBv2PositionState.withCanonicalDecodePositions(
+                states: ids.map { scheduler.record(for: $0)?.request.positionState },
+                cacheOffsets: rowStates.map(Self.positionOffset)
+            ) { positionIds in
+                if returnsHidden {
+                    guard let recurrentModel = mtp?.model as? any CBv2RecurrentMTPSteppableModel
+                    else {
+                        preconditionFailure(
+                            "CBv2 ordinary MTP history requires the recurrent hidden seam")
+                    }
+                    let captured = try mtpRecurrentForwardWithHidden(
+                        ids: ids, tokens: tokens, caches: caches, positionIds: positionIds,
+                        phase: phase, model: recurrentModel)
+                    return (
+                        (
+                            captured.logits,
+                            Dictionary(uniqueKeysWithValues: zip(ids, captured.evaluations)),
+                            captured.innerState
+                        ),
+                        captured.lastHidden
+                    )
                 }
-                let captured = try mtpRecurrentForwardWithHidden(
-                    ids: ids, tokens: tokens, caches: caches, positionIds: positionIds,
-                    phase: phase, model: recurrentModel)
-                return (
-                    (
-                        captured.logits,
-                        Dictionary(uniqueKeysWithValues: zip(ids, captured.evaluations)),
-                        captured.innerState
-                    ),
-                    captured.lastHidden
+                let plain = try targetForward(
+                    tokens: tokens, caches: caches, ids: ids, positionIds: positionIds, phase: phase
                 )
+                return (plain, nil)
             }
-            let plain = try targetForward(
-                tokens: tokens, caches: caches, ids: ids, positionIds: positionIds, phase: phase)
-            return (plain, nil)
-        }
         forwardSucceeded = true
         return (
             forward.logits[0..., -1, 0...],

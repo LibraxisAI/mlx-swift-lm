@@ -120,8 +120,9 @@ enum ReasoningWindowPolicy {
         guard let effort = effort?.lowercased(), effort != "none" else {
             return off("effort_none")
         }
-        guard let rawSoftWindow = softWindow(
-            effort: effort, maxTokens: maxTokens, environment: environment)
+        guard
+            let rawSoftWindow = softWindow(
+                effort: effort, maxTokens: maxTokens, environment: environment)
         else { return off("effort_unknown") }
         guard let family else { return off("family_unknown") }
 

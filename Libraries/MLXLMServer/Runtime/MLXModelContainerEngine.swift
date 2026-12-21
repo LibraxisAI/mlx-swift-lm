@@ -457,7 +457,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         let kvBits = parameters.kvBits.map(String.init) ?? "none"
         let kvScheme = parameters.kvScheme ?? "default"
         let maxKV = parameters.maxKVSize.map(String.init) ?? "unbounded"
-        return "\(modelID)|kv=\(kvBits):\(parameters.kvGroupSize):\(parameters.quantizedKVStart):\(kvScheme):\(maxKV)"
+        return
+            "\(modelID)|kv=\(kvBits):\(parameters.kvGroupSize):\(parameters.quantizedKVStart):\(kvScheme):\(maxKV)"
     }
 
     private static func commonPrefixLength(_ lhs: [Int], _ rhs: [Int]) -> Int {
@@ -565,7 +566,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                     for checkpoint in checkpoints where checkpoint.length > cursor {
                         try Task.checkCancellation()
                         let slice = LMInput(
-                            tokens: preparedInput.text.tokens[.ellipsis, cursor ..< checkpoint.length]
+                            tokens: preparedInput.text.tokens[
+                                .ellipsis, cursor ..< checkpoint.length]
                         )
                         switch try context.model.prepare(
                             slice, cache: cache, state: activeState, prefill: parameters.prefill)
@@ -772,7 +774,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     ) -> ReasoningEventEmitter {
         let tail = tokenizer.decode(tokenIds: promptTail, skipSpecialTokens: false)
         return ReasoningEventEmitter(
-            config: config, primedInside: ReasoningEventEmitter.promptEndsInsideReasoning(
+            config: config,
+            primedInside: ReasoningEventEmitter.promptEndsInsideReasoning(
                 renderedPromptTail: tail, config: config))
     }
 
