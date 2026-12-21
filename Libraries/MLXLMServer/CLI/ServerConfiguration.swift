@@ -53,6 +53,8 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     /// Extra model names accepted and listed for the primary model. Non-empty
     /// turns on strict model validation.
     public var modelAliases: [String]
+    /// Path to a Jinja chat template overriding the model's embedded template.
+    public var chatTemplatePath: String?
 
     public init(
         model: String?,
@@ -73,7 +75,8 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         mtpMaxDraft: Int? = nil,
         qwen4BatchedQSA: Bool = false,
         apiKey: String? = nil,
-        modelAliases: [String] = []
+        modelAliases: [String] = [],
+        chatTemplatePath: String? = nil
     ) {
         self.model = model
         self.revision = revision
@@ -94,6 +97,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         self.qwen4BatchedQSA = qwen4BatchedQSA
         self.apiKey = apiKey.flatMap { $0.isEmpty ? nil : $0 }
         self.modelAliases = MLXServerCLI.parseModelAliases(modelAliases.joined(separator: ","))
+        self.chatTemplatePath = chatTemplatePath
     }
 }
 
@@ -114,6 +118,7 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
     case invalidMTPMaxDraft(String, String)
     case emptyServedModelName
     case sortformerRequiresWhisper
+    case invalidChatTemplate(String, String)
 
     public var errorDescription: String? {
         switch self {
@@ -137,6 +142,8 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
             return "The served model name must not be empty"
         case .sortformerRequiresWhisper:
             return "Sortformer requires a configured Whisper model"
+        case .invalidChatTemplate(let path, let reason):
+            return "Invalid --chat-template '\(path)': \(reason)"
         }
     }
 }
@@ -170,6 +177,11 @@ public enum MLXServerCLI {
         var qwen4BatchedQSA = environment["MLX_SERVER_QWEN4_BATCHED_QSA"]
         var apiKey = environment["MLX_SERVER_API_KEY"]
         var modelAliases = environment["MLX_SERVER_MODEL_ALIASES"]
+        var chatTemplatePath = environment["MLX_SERVER_CHAT_TEMPLATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if chatTemplatePath?.isEmpty == true {
+            chatTemplatePath = nil
+        }
         var reasoningParser: ReasoningParserFormat?
         if let raw = environment["MLX_SERVER_REASONING_PARSER"] {
             reasoningParser = try decodeReasoningParser(raw)
@@ -233,6 +245,10 @@ public enum MLXServerCLI {
                 modelAliases = try value(after: option, arguments: arguments, index: &index)
             case let flag where flag.hasPrefix("--model-aliases="):
                 modelAliases = String(flag.dropFirst("--model-aliases=".count))
+            case "--chat-template":
+                chatTemplatePath = try value(after: option, arguments: arguments, index: &index)
+            case let flag where flag.hasPrefix("--chat-template="):
+                chatTemplatePath = String(flag.dropFirst("--chat-template=".count))
             default:
                 if option.hasPrefix("-") {
                     throw MLXServerCLIError.unknownOption(option)
@@ -285,7 +301,8 @@ public enum MLXServerCLI {
                 mtpMaxDraft: parsedMTPMaxDraft,
                 qwen4BatchedQSA: enableQwen4BatchedQSA,
                 apiKey: apiKey?.trimmingCharacters(in: .whitespacesAndNewlines),
-                modelAliases: parseModelAliases(modelAliases)
+                modelAliases: parseModelAliases(modelAliases),
+                chatTemplatePath: chatTemplatePath
             )
         )
     }
@@ -329,6 +346,7 @@ public enum MLXServerCLI {
                                            (health and OPTIONS stay open)
               --model-aliases <a,b,...>    Extra model names listed and accepted for the
                                            primary model; unknown names return 404
+              --chat-template <path>       Path to a Jinja chat template that overrides the model's embedded template.
               --list-routes                Print the server route manifest
           -h, --help                       Print this help
 
@@ -338,7 +356,8 @@ public enum MLXServerCLI {
           MLX_SERVER_EMBEDDING_MODEL, MLX_SERVER_WHISPER_MODEL, MLX_SERVER_SERVED_MODEL_NAME,
           MLX_SERVER_BATCH_V2, MLX_SERVER_MAX_CONCURRENCY, MLX_SERVER_KV_CACHE_MB,
           MLX_SERVER_MTP_MODE, MLX_SERVER_MTP_MAX_DRAFT, MLX_SERVER_QWEN4_BATCHED_QSA,
-          MLX_SERVER_API_KEY, MLX_SERVER_MODEL_ALIASES, MLX_SERVER_STALL_WATCHDOG_SECONDS
+          MLX_SERVER_API_KEY, MLX_SERVER_MODEL_ALIASES, MLX_SERVER_CHAT_TEMPLATE,
+          MLX_SERVER_STALL_WATCHDOG_SECONDS
         """
 
     static func parseBoolean(_ raw: String?, option: String) throws -> Bool {

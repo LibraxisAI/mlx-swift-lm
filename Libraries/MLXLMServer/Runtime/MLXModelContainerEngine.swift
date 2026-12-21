@@ -873,7 +873,8 @@ public enum MLXServerModelLoader {
         configuration: ModelConfiguration,
         toolCallParser: String?,
         modelType: String?,
-        preferCBv2Text: Bool = false
+        preferCBv2Text: Bool = false,
+        chatTemplateOverride: String? = nil
     ) async throws -> (model: ModelContainer, supportsVision: Bool, modelDirectory: URL) {
         var resolved = try await MLXLMCommon.resolve(
             configuration: configuration, from: #hubDownloader(), useLatest: false,
@@ -907,7 +908,11 @@ public enum MLXServerModelLoader {
             preferCBv2Text && llmRegistered
             && ["qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe"].contains(normalizedKind)
         let useVLM = vlmRegistered && !preferLLMForCBv2 && (kind.hasVisionConfig || !llmRegistered)
-        let tokenizerLoader = #huggingFaceTokenizerLoader()
+        let baseTokenizerLoader: any MLXLMCommon.TokenizerLoader = #huggingFaceTokenizerLoader()
+        let tokenizerLoader: any MLXLMCommon.TokenizerLoader =
+            chatTemplateOverride.map {
+                ChatTemplateOverridingTokenizerLoader(base: baseTokenizerLoader, chatTemplate: $0)
+            } ?? baseTokenizerLoader
         if useVLM {
             let context = try await VLMModelFactory.shared._load(
                 configuration: resolved, tokenizerLoader: tokenizerLoader)

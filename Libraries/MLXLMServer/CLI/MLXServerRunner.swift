@@ -1,5 +1,6 @@
 // Copyright © 2026 Eigen Labs Inc.
 
+import CryptoKit
 import Foundation
 import Hummingbird
 import MLX
@@ -18,6 +19,17 @@ public enum MLXServer {
             configuration.kvCacheMB.map { max(1, $0) * (1 << 20) / 2 }
             ?? MLXModelContainerEngine.defaultPromptCacheMaxBytes
 
+        let chatTemplateOverride: String?
+        if let chatTemplatePath = configuration.chatTemplatePath {
+            let loadedTemplate = try loadChatTemplateOverride(path: chatTemplatePath)
+            chatTemplateOverride = loadedTemplate.template
+            let msg =
+                "mlx-server: chat_template_override path=\(loadedTemplate.resolvedPath) sha256=\(loadedTemplate.sha256Prefix)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        } else {
+            chatTemplateOverride = nil
+        }
+
         let containerEngine: MLXModelContainerEngine?
         if let primaryModel = configuration.model {
             let primaryModelConfiguration = modelConfiguration(
@@ -28,7 +40,8 @@ public enum MLXServer {
                 configuration: primaryModelConfiguration,
                 toolCallParser: configuration.toolCallParser,
                 modelType: configuration.modelType,
-                preferCBv2Text: configuration.batchV2
+                preferCBv2Text: configuration.batchV2,
+                chatTemplateOverride: chatTemplateOverride
             )
             containerEngine = MLXModelContainerEngine(
                 modelID: configuration.servedModelName ?? advertisedModelID(for: primaryModel),
@@ -201,6 +214,50 @@ public enum MLXServer {
             return octets.count == 4 && octets[0] == 100 && (64 ... 127).contains(octets[1])
         }
         return normalized.hasPrefix("fd7a:115c:a1e0:")
+    }
+
+    static func loadChatTemplateOverride(
+        path: String
+    ) throws -> (template: String, resolvedPath: String, sha256Prefix: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MLXServerCLIError.invalidChatTemplate(path, "path must not be empty")
+        }
+        let expandedPath: String
+        if trimmed == "~" {
+            expandedPath = FileManager.default.homeDirectoryForCurrentUser.path
+        } else if trimmed.hasPrefix("~/") {
+            expandedPath =
+                FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: String(trimmed.dropFirst(2)))
+                .path
+        } else {
+            expandedPath = trimmed
+        }
+        let url = URL(fileURLWithPath: expandedPath).standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+            throw MLXServerCLIError.invalidChatTemplate(url.path, "file not found")
+        }
+        guard !isDirectory.boolValue else {
+            throw MLXServerCLIError.invalidChatTemplate(url.path, "path is a directory")
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw MLXServerCLIError.invalidChatTemplate(
+                url.path, "could not read file (\(error.localizedDescription))")
+        }
+        guard let template = String(data: data, encoding: .utf8) else {
+            throw MLXServerCLIError.invalidChatTemplate(url.path, "file is not valid UTF-8")
+        }
+        guard !template.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw MLXServerCLIError.invalidChatTemplate(url.path, "template file is empty")
+        }
+        let digest = SHA256.hash(data: data)
+        let sha256Prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return (template, url.path, sha256Prefix)
     }
 
     static func modelConfiguration(for idOrPath: String, revision: String = "main")
