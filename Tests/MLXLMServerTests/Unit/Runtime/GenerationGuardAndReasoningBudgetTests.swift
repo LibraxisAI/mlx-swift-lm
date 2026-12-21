@@ -85,28 +85,32 @@ extension UnitTests {
             #expect((tokens ?? 0) <= 500)
         }
 
-        @Test func reasoningEffortBudgetsMatchDefaultsAndEnv() {
-            #expect(MLXOpenAIService.reasoningTokenBudget(effort: "none") == 0)
-            #expect(MLXOpenAIService.reasoningTokenBudget(effort: "minimal") == 64)
-            #expect(MLXOpenAIService.reasoningTokenBudget(effort: "low") == 256)
-            #expect(MLXOpenAIService.reasoningTokenBudget(effort: "medium") == nil)
+        @Test func reasoningWindowTiersMatchFrontierDefaultsAndEnv() {
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "none", environment: [:]) == nil)
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "minimal", environment: [:]) == 1024)
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "low", environment: [:]) == 2048)
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "medium", environment: [:]) == 8192)
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "high", environment: [:]) == 32768)
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "xhigh", environment: [:]) == 65536)
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "max", environment: [:]) == 65536)
 
             let env = [
-                "MLX_SERVER_REASONING_BUDGET_LOW": "128",
-                "MLX_SERVER_REASONING_BUDGET_MINIMAL": "32",
+                "MLX_SERVER_REASONING_WINDOW_LOW": "1536",
+                "MLX_SERVER_REASONING_WINDOW_MINIMAL": "512",
             ]
-            #expect(
-                MLXOpenAIService.reasoningTokenBudget(effort: "low", environment: env) == 128)
-            #expect(
-                MLXOpenAIService.reasoningTokenBudget(effort: "minimal", environment: env)
-                    == 32)
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "low", environment: env) == 1536)
+            #expect(ReasoningWindowPolicy.tierTokens(effort: "minimal", environment: env) == 512)
         }
 
-        @Test func softReasoningBudgetDetectsOverflow() {
-            let text = String(repeating: "word ", count: 200)
-            #expect(MLXOpenAIService.reasoningBudgetExceeded(text: text, budget: 16))
-            #expect(!MLXOpenAIService.reasoningBudgetExceeded(text: "hi", budget: 256))
-            #expect(!MLXOpenAIService.reasoningBudgetExceeded(text: text, budget: nil))
+        @Test func softWindowClampsByDynamicAnswerReserve() {
+            #expect(ReasoningWindowPolicy.answerReserve(maxTokens: 1024) == 256)
+            #expect(ReasoningWindowPolicy.answerReserve(maxTokens: 32768) == 4096)
+            #expect(
+                ReasoningWindowPolicy.softWindow(
+                    effort: "medium", maxTokens: 4096, environment: [:]) == 3072)
+            #expect(
+                ReasoningWindowPolicy.softWindow(
+                    effort: "low", maxTokens: 16384, environment: [:]) == 2048)
         }
 
         @Test func responsesWriterTreatsRepetitionLoopAsIncomplete() throws {
