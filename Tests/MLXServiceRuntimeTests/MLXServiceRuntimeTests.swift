@@ -1,7 +1,10 @@
 import Foundation
 import MLX
+import MLXGuidedGeneration
+import MLXLMCommon
 import MLXNN
 import MLXServiceContract
+import MLXVLM
 import Testing
 import os
 
@@ -503,5 +506,283 @@ struct MLXServiceRuntimeTests {
         #expect(stopSnap.heatSoakDrainActive)
         #expect(stopSnap.commandedFanRPM == 3900)
         await runtime.evict()
+    }
+
+    @Test("MLXGenerateOptions propagates into UserInput, GenerateParameters, and GrammarConstraint")
+    func generateOptionsPropagationAndValidation() async throws {
+        let png = Self.oneByOnePNGData()
+        let options = MLXGenerateOptions(
+            systemPrompt: "Answer strictly in JSON.",
+            repetitionPenalty: 1.15,
+            repetitionContextSize: 64,
+            additionalContext: [
+                "enable_thinking": .bool(false),
+                "nested": .object(["retries": .int(2)]),
+            ],
+            imageLabels: ["image 1", "image 2"],
+            fastForward: true,
+            maxFastForwardTokens: 2
+        )
+
+        let userInput = try MLXServiceRuntime.makeGenerateUserInput(
+            prompt: "Compare both captures.",
+            imageData: [png, png],
+            options: options
+        )
+        guard case .chat(let messages) = userInput.prompt else {
+            Issue.record("expected chat prompt")
+            return
+        }
+        #expect(messages.count == 2)
+        #expect(messages[0].role == .system)
+        #expect(messages[0].content == "Answer strictly in JSON.")
+        #expect(messages[1].role == .user)
+        #expect(messages[1].content == "Compare both captures.")
+        #expect(userInput.images.count == 2)
+        #expect(userInput.images.map(\.label) == ["image 1", "image 2"])
+        #expect(userInput.additionalContext?["enable_thinking"] as? Bool == false)
+        let nested = userInput.additionalContext?["nested"] as? [String: any Sendable]
+        #expect(nested?["retries"] as? Int == 2)
+
+        // Vision message generator renders each label right before its image.
+        let rendered = Qwen3VLMessageGenerator().generate(message: messages[1])
+        let content = try #require(rendered["content"] as? [[String: String]])
+        #expect(
+            content == [
+                ["type": "text", "text": "[image 1]"],
+                ["type": "image"],
+                ["type": "text", "text": "[image 2]"],
+                ["type": "image"],
+                ["type": "text", "text": "Compare both captures."],
+            ]
+        )
+
+        // Default nil options keeps v1 shape: user message only, no labels, nil additionalContext.
+        let defaultInput = try MLXServiceRuntime.makeGenerateUserInput(
+            prompt: "Plain prompt",
+            imageData: [png],
+            options: nil
+        )
+        guard case .chat(let defaultMessages) = defaultInput.prompt else {
+            Issue.record("expected chat prompt")
+            return
+        }
+        #expect(defaultMessages.count == 1)
+        #expect(defaultMessages[0].role == .user)
+        #expect(defaultInput.images.map(\.label) == [nil])
+        #expect(defaultInput.additionalContext == nil)
+
+        // GenerateParameters propagation.
+        let params = try MLXServiceRuntime.makeGenerateParameters(maxTokens: 256, options: options)
+        #expect(params.maxTokens == 256)
+        #expect(params.temperature == 0)
+        #expect(params.kvBits == 8)
+        #expect(params.repetitionPenalty == 1.15)
+        #expect(params.repetitionContextSize == 64)
+
+        let defaultParams = try MLXServiceRuntime.makeGenerateParameters(
+            maxTokens: 128, options: nil)
+        #expect(defaultParams.repetitionPenalty == nil)
+        #expect(defaultParams.repetitionContextSize == 20)
+
+        // Grammar fast-forward options propagation and GrammarConstraint maxFastForwardTokens cap.
+        let schema =
+            #"{"type":"object","properties":{"status":{"const":"ok"}},"required":["status"]}"#
+        let grammarOptions = try #require(
+            try MLXServiceRuntime.makeGrammarGenerationOptions(jsonSchema: schema, options: options)
+        )
+        #expect(grammarOptions.fastForward == true)
+        #expect(grammarOptions.maxFastForwardTokens == 2)
+        let defaultGrammarOptions = try #require(
+            try MLXServiceRuntime.makeGrammarGenerationOptions(jsonSchema: schema, options: nil))
+        #expect(defaultGrammarOptions.fastForward == false)
+        #expect(defaultGrammarOptions.maxFastForwardTokens == nil)
+        #expect(
+            try MLXServiceRuntime.makeGrammarGenerationOptions(jsonSchema: nil, options: options)
+                == nil)
+
+        let asciiTokenizer = ByteASCIITokenizer()
+        let vocab = (0 ..< 256).map { String(format: "<0x%02X>", $0) }
+        let grammarTokenizer = try GrammarTokenizer(
+            vocab: vocab, vocabType: .byteFallback, eosTokenId: 255)
+
+        let uncapped = try GrammarConstraint(
+            tokenizer: grammarTokenizer,
+            jsonSchema: schema,
+            anyWhitespace: false,
+            fastForward: true,
+            hostTokenizer: asciiTokenizer
+        )
+        _ = try uncapped.computeMask()
+        let uncappedCommit = try uncapped.commitToken(Int32(Character("{").asciiValue!))
+        #expect(uncappedCommit.tokens.count > 2)
+
+        let capped = try GrammarConstraint(
+            tokenizer: grammarTokenizer,
+            jsonSchema: schema,
+            anyWhitespace: false,
+            fastForward: grammarOptions.fastForward,
+            hostTokenizer: asciiTokenizer,
+            maxFastForwardTokens: grammarOptions.maxFastForwardTokens
+        )
+        _ = try capped.computeMask()
+        let cappedCommit = try capped.commitToken(Int32(Character("{").asciiValue!))
+        #expect(cappedCommit.tokens.count == 2)
+        #expect(cappedCommit.tokens == Array(uncappedCommit.tokens.prefix(2)))
+
+        let zeroCapped = try GrammarConstraint(
+            tokenizer: grammarTokenizer,
+            jsonSchema: schema,
+            anyWhitespace: false,
+            fastForward: true,
+            hostTokenizer: asciiTokenizer,
+            maxFastForwardTokens: 0
+        )
+        _ = try zeroCapped.computeMask()
+        let zeroCommit = try zeroCapped.commitToken(Int32(Character("{").asciiValue!))
+        #expect(zeroCommit.tokens.isEmpty)
+
+        // Invalid options fail fast with .invalidRequest before touching any model loader.
+        let runtime = MLXServiceRuntime(
+            configuration: MLXServiceRuntimeConfiguration(allowsDownloads: false, memoryGate: {}))
+        let badRequests: [MLXGenerateOptions] = [
+            MLXGenerateOptions(repetitionPenalty: 0),
+            MLXGenerateOptions(repetitionPenalty: .nan),
+            MLXGenerateOptions(repetitionContextSize: -1),
+            MLXGenerateOptions(imageLabels: ["only label, no image"]),
+            MLXGenerateOptions(maxFastForwardTokens: -1),
+        ]
+        for bad in badRequests {
+            let req = MLXRequest(
+                operation: .generate(
+                    prompt: "Hi", images: [], maxTokens: 16, jsonSchema: schema, options: bad),
+                model: "org/nonexistent-model"
+            )
+            await #expect(throws: MLXServiceError.invalidRequest) {
+                try await runtime.run(req) { _ in }
+            }
+        }
+    }
+
+    @Test(
+        "MLXTranscribeOptions.disableNoSpeechSuppression propagates into Whisper and runs offline")
+    func transcribeDisableNoSpeechSuppressionPropagation() async throws {
+        let defaultOpts = try MLXServiceRuntime.makeWhisperTranscriptionOptions(
+            language: .english,
+            hotwords: [],
+            extraOptions: nil,
+            isSustainedStreaming: false
+        )
+        #expect(!defaultOpts.disableNoSpeechSuppression)
+        #expect(defaultOpts.noSpeechThreshold == 0.6)
+
+        let explicitFalse = try MLXServiceRuntime.makeWhisperTranscriptionOptions(
+            language: .english,
+            hotwords: [],
+            extraOptions: MLXTranscribeOptions(
+                noSpeechThreshold: 0.45, disableNoSpeechSuppression: false),
+            isSustainedStreaming: false
+        )
+        #expect(!explicitFalse.disableNoSpeechSuppression)
+        #expect(explicitFalse.noSpeechThreshold == 0.45)
+
+        let disabled = try MLXServiceRuntime.makeWhisperTranscriptionOptions(
+            language: .english,
+            hotwords: [],
+            extraOptions: MLXTranscribeOptions(
+                noSpeechThreshold: 0.45, disableNoSpeechSuppression: true),
+            isSustainedStreaming: false
+        )
+        #expect(disabled.disableNoSpeechSuppression)
+        #expect(disabled.noSpeechThreshold == nil)
+
+        #expect(throws: MLXServiceError.invalidRequest) {
+            _ = try MLXServiceRuntime.makeWhisperTranscriptionOptions(
+                language: .english,
+                hotwords: [],
+                extraOptions: MLXTranscribeOptions(
+                    noSpeechThreshold: 1.5, disableNoSpeechSuppression: true),
+                isSustainedStreaming: false
+            )
+        }
+
+        // End-to-end offline execution on Metal GPU with disableNoSpeechSuppression: true.
+        let modelDir = try createTinyWhisperModelDirectory()
+        defer { try? FileManager.default.removeItem(at: modelDir) }
+        let runtime = MLXServiceRuntime(
+            configuration: MLXServiceRuntimeConfiguration(allowsDownloads: false, memoryGate: {}))
+        let receivedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+        try await runtime.run(
+            MLXRequest(
+                operation: .transcribe(
+                    pcm16kMono: [Float](repeating: 0.01, count: 4_000),
+                    language: .english,
+                    hotwords: [],
+                    options: MLXTranscribeOptions(
+                        noSpeechThreshold: 0.6,
+                        disableNoSpeechSuppression: true,
+                        singlePassGreedy: true
+                    )
+                ),
+                model: modelDir.path,
+                residencyHint: .evictAfter
+            )
+        ) { event in
+            if case .transcription(_, _, _, let metrics, _, _) = event {
+                #expect(metrics?.noSpeechProbability == nil)
+                receivedBox.withLock { $0 = true }
+            }
+        }
+        #expect(receivedBox.withLock { $0 })
+    }
+
+    private static func oneByOnePNGData() -> Data {
+        // Valid 1x1 RGB PNG fixture (no external file or network dependency).
+        Data([
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ])
+    }
+}
+
+private struct ByteASCIITokenizer: Tokenizer {
+    var bosToken: String? { nil }
+    var eosToken: String? { "<0xFF>" }
+    var unknownToken: String? { nil }
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        Array(text.utf8).map(Int.init)
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        let bytes = tokenIds.compactMap { id -> UInt8? in
+            guard id >= 0, id < 255 else { return nil }
+            return UInt8(id)
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    func convertTokenToId(_ token: String) -> Int? {
+        token == "<0xFF>" ? 255 : nil
+    }
+
+    func convertIdToToken(_ id: Int) -> String? {
+        guard (0 ..< 256).contains(id) else { return nil }
+        return String(format: "<0x%02X>", id)
+    }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        throw TokenizerError.missingChatTemplate
     }
 }

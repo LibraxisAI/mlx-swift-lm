@@ -106,6 +106,8 @@ public enum GuidedGenerationLoop {
         whitespaceTokenIDs: Set<Int> = [],
         diagnosticLog: Bool = false,
         prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
+        repetitionPenalty: Float? = nil,
+        repetitionContextSize: Int = 20,
         emit: (String) -> Bool
     ) throws -> Int {
         let model = context.model
@@ -169,6 +171,17 @@ public enum GuidedGenerationLoop {
         // Fast-forward tokens the grammar accepted but the cap kept out of the output.
         var unemittedFastForwardCount = 0
         var whitespaceTracker = WhitespaceRunTracker(whitespaceTokenIDs: whitespaceTokenIDs)
+        var repetitionContext: RepetitionContext? =
+            if let repetitionPenalty, repetitionPenalty != 0, repetitionPenalty != 1,
+                repetitionContextSize > 0
+            {
+                RepetitionContext(
+                    repetitionPenalty: repetitionPenalty,
+                    repetitionContextSize: repetitionContextSize)
+            } else {
+                nil
+            }
+        repetitionContext?.prompt(input.text.tokens)
 
         // Pre-compute bias arrays used in the zone policy.
         //
@@ -302,9 +315,11 @@ public enum GuidedGenerationLoop {
             let token = applyMaskAndSample(
                 logits: logits,
                 maskArray: maskArray,
-                closingBias: activeBias
+                closingBias: activeBias,
+                repetitionContext: repetitionContext
             )
             let tokenId = Int(token)
+            repetitionContext?.didSample(token: MLXArray(Int32(tokenId)))
 
             // Track the sampled token for whitespace run detection.
             // Fast-forward tokens are NOT tracked (they are grammar-forced).
@@ -397,6 +412,7 @@ public enum GuidedGenerationLoop {
                         break
                     }
                     diagnosticSink?.recordFastForwardToken(Int(ffToken))
+                    repetitionContext?.didSample(token: MLXArray(ffToken))
                     detokenizer.append(token: Int(ffToken))
                     if let text = detokenizer.next() {
                         accumulatedText += text
@@ -585,10 +601,15 @@ public enum GuidedGenerationLoop {
     static func applyMaskAndSample(
         logits rawLogits: MLXArray,
         maskArray: MLXArray?,
-        closingBias: MLXArray? = nil
+        closingBias: MLXArray? = nil,
+        repetitionContext: RepetitionContext? = nil
     ) -> UInt32 {
         // Extract last-position logits: [batch, seq, vocab] -> [vocab]
         var logits = rawLogits[0..., -1, 0...]
+
+        if let repetitionContext {
+            logits = repetitionContext.process(logits: logits)
+        }
 
         if let maskArray {
             logits = logits + maskArray

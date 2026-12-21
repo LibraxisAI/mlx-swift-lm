@@ -322,4 +322,83 @@ struct MLXWhisperTests {
         )
         #expect(collapsed == nil)
     }
+
+    @Test("disableNoSpeechSuppression bypasses silent-window gate and no-speech segment discard")
+    func disableNoSpeechSuppressionBypassesThreshold() {
+        #expect(WhisperTranscriptionOptions().disableNoSpeechSuppression == false)
+        #expect(
+            WhisperTranscriptionOptions(disableNoSpeechSuppression: true).disableNoSpeechSuppression
+        )
+
+        // Default (suppression enabled): high noSpeechProb + low avgLogprob suppresses the window.
+        #expect(
+            WhisperDecoding.shouldSuppressSilentWindow(
+                noSpeechProb: 0.95,
+                noSpeechThreshold: 0.6,
+                avgLogprob: -1.5,
+                logprobThreshold: -1.0,
+                hasTextTokens: true,
+                degraded: false
+            )
+        )
+        // Explicit disableNoSpeechSuppression: true disables suppression regardless of threshold.
+        #expect(
+            !WhisperDecoding.shouldSuppressSilentWindow(
+                noSpeechProb: 0.95,
+                noSpeechThreshold: 0.6,
+                avgLogprob: -1.5,
+                logprobThreshold: -1.0,
+                hasTextTokens: true,
+                degraded: false,
+                disableNoSpeechSuppression: true
+            )
+        )
+        // Even with no text tokens or degraded retries, disableNoSpeechSuppression prevents suppression.
+        #expect(
+            !WhisperDecoding.shouldSuppressSilentWindow(
+                noSpeechProb: 0.99,
+                noSpeechThreshold: 0.1,
+                avgLogprob: -2.0,
+                logprobThreshold: -1.0,
+                hasTextTokens: false,
+                degraded: true,
+                disableNoSpeechSuppression: true
+            )
+        )
+
+        // Segment discard: default drops high noSpeechProb + low avgLogprob, disabled keeps it.
+        #expect(
+            WhisperDecoding.shouldDiscardSegment(
+                noSpeechProb: 0.92,
+                avgLogprob: -1.4,
+                compressionRatio: 1.2,
+                noSpeechThreshold: 0.6,
+                logprobThreshold: -1.0,
+                compressionRatioThreshold: 2.4
+            )
+        )
+        #expect(
+            !WhisperDecoding.shouldDiscardSegment(
+                noSpeechProb: 0.92,
+                avgLogprob: -1.4,
+                compressionRatio: 1.2,
+                noSpeechThreshold: 0.6,
+                logprobThreshold: -1.0,
+                compressionRatioThreshold: 2.4,
+                disableNoSpeechSuppression: true
+            )
+        )
+        // Compression-ratio runaway guard still fires even when no-speech suppression is disabled.
+        #expect(
+            WhisperDecoding.shouldDiscardSegment(
+                noSpeechProb: 0.92,
+                avgLogprob: -1.4,
+                compressionRatio: 3.1,
+                noSpeechThreshold: 0.6,
+                logprobThreshold: -1.0,
+                compressionRatioThreshold: 2.4,
+                disableNoSpeechSuppression: true
+            )
+        )
+    }
 }
