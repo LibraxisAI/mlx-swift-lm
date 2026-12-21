@@ -688,7 +688,15 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
     public var topP: Float?
     public var topK: Int?
     public var minP: Float?
-    public var maxTokens: Int?
+    private var legacyMaxTokens: Int?
+    private var maxCompletionTokens: Int?
+    public var maxTokens: Int? {
+        get { maxCompletionTokens ?? legacyMaxTokens }
+        set {
+            maxCompletionTokens = nil
+            legacyMaxTokens = newValue
+        }
+    }
     public var presencePenalty: Float?
     public var frequencyPenalty: Float?
     public var repetitionPenalty: Float?
@@ -717,7 +725,8 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         case topP = "top_p"
         case topK = "top_k"
         case minP = "min_p"
-        case maxTokens = "max_tokens"
+        case legacyMaxTokens = "max_tokens"
+        case maxCompletionTokens = "max_completion_tokens"
         case presencePenalty = "presence_penalty"
         case frequencyPenalty = "frequency_penalty"
         case repetitionPenalty = "repetition_penalty"
@@ -766,7 +775,7 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         self.topP = topP
         self.topK = topK
         self.minP = minP
-        self.maxTokens = maxTokens
+        self.legacyMaxTokens = maxTokens
         self.presencePenalty = presencePenalty
         self.frequencyPenalty = frequencyPenalty
         self.repetitionPenalty = repetitionPenalty

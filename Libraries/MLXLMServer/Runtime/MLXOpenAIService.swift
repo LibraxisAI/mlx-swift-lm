@@ -997,30 +997,4 @@ public struct MLXOpenAIService: Sendable {
         }
         return estimate
     }
-
-    /// Soft reasoning token budget for `none` / `minimal` / `low`. Higher
-    /// efforts stay unbounded at this layer (engine hard budgets still apply).
-    static func reasoningTokenBudget(
-        effort: String?,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Int? {
-        switch effort?.lowercased() {
-        case "none":
-            return 0
-        case "minimal":
-            return MLXCBv2ServerEngine.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_MINIMAL", default: 64, environment: environment)
-        case "low":
-            return MLXCBv2ServerEngine.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_LOW", default: 256, environment: environment)
-        default:
-            return nil
-        }
-    }
-
-    static func reasoningBudgetExceeded(text: String, budget: Int?) -> Bool {
-        guard let budget else { return false }
-        let estimate = estimatedReasoningTokens(from: text, completionTokens: 0) ?? 0
-        return estimate > budget
-    }
 }

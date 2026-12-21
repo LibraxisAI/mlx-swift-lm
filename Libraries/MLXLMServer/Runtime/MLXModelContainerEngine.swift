@@ -630,8 +630,11 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         }
     }
 
-    func prepareUserInput(for request: OpenAIChatCompletionRequest) throws -> sending UserInput {
-        let context = try Self.chatTemplateContext(for: request)
+    func prepareUserInput(
+        for request: OpenAIChatCompletionRequest,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> sending UserInput {
+        let context = try Self.chatTemplateContext(for: request, environment: environment)
         let tools = request.tools?.map { $0.toolSpec() }
         if supportsVision {
             let images = try MLXServerMediaDecoder.imagesByMessage(request.messages)
@@ -697,9 +700,10 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     /// (0/2 valid, 146 s); with thinking disabled it was 2/2 valid in under 2 s.
     /// Guided requests therefore always render the template without thinking.
     static func chatTemplateContext(
-        for request: OpenAIChatCompletionRequest
+        for request: OpenAIChatCompletionRequest,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> [String: any Sendable]? {
-        try effectiveReasoningEffort(for: request).map {
+        try effectiveReasoningEffort(for: request, environment: environment).map {
             ["enable_thinking": $0 != "none", "reasoning_effort": $0]
         }
     }

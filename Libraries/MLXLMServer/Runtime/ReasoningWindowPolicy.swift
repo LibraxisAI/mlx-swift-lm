@@ -34,7 +34,7 @@ enum ReasoningWindowPolicy {
         default: return nil
         }
         let key = "MLX_SERVER_REASONING_WINDOW_\(effort.uppercased())"
-        guard let raw = environment[key], let value = Int(raw), value > 0 else {
+        guard let raw = environment[key], let value = Int(raw), value >= 0 else {
             return defaultValue
         }
         return value
@@ -69,14 +69,16 @@ enum ReasoningWindowPolicy {
         if model is any Qwen4ExpMTPTargeting || model is MLXLLM.Qwen4ExpModel
             || model is MLXLLM.Qwen4ExpTextModel || model is MLXVLM.Qwen4Exp
             || model is MLXLLM.Qwen35Model || model is MLXLLM.Qwen35TextModel
-            || model is MLXVLM.Qwen35 || model is MLXLLM.Qwen3NextModel
+            || model is MLXLLM.Qwen35MoEModel || model is MLXVLM.Qwen35
+            || model is MLXVLM.Qwen35MoE || model is MLXLLM.PrismHadamardQwen35TextModel
+            || model is MLXVLM.PrismHadamardQwen35 || model is MLXLLM.Qwen3NextModel
             || model is MLXVLM.Qwen3VL || model is MLXVLM.Qwen3VLMoE
         {
             return .qwenTagged
         }
         if model is MLXLLM.Qwen3Model || model is MLXLLM.Qwen3MoEModel { return .qwen3 }
         if model is MLXLLM.Gemma4TextModel || model is MLXLLM.Gemma4Model
-            || model is MLXVLM.Gemma4
+            || model is MLXVLM.Gemma4 || model is MLXVLM.Gemma4Unified
         {
             return .gemma4
         }

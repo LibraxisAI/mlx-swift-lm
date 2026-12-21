@@ -1101,9 +1101,11 @@ public final class SchedulerV2 {
     public func recordSampled(id: CBv2RequestID, token: Int) {
         guard let rec = byID[id] else { return }
         rec.tokens.append(token)
+        let tokens = rec.tokens
+        let promptCount = rec.request.promptTokens.count
         rec.reasoningWindowState?.advance(token) {
-            let generated = max(0, rec.tokens.count - rec.request.promptTokens.count)
-            return Array(rec.tokens.suffix(min(generated, CBv2ReasoningWindow.classifierTailTokens)))
+            let generated = max(0, tokens.count - promptCount)
+            return Array(tokens.suffix(min(generated, CBv2ReasoningWindow.classifierTailTokens)))
         }
         rec.pendingSamples = max(0, rec.pendingSamples - 1)
     }
