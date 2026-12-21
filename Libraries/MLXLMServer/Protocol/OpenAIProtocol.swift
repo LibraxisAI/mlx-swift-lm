@@ -831,26 +831,60 @@ public struct OpenAICachedTokenDetails: Codable, Sendable, Equatable {
     public init(cachedTokens: Int) { self.cachedTokens = cachedTokens }
 }
 
+/// Emitted only when a soft reasoning window finished the thought, so
+/// ordinary responses keep their exact wire shape.
+public struct OpenAICompletionTokensDetails: Codable, Sendable, Equatable {
+    public var reasoningTokens: Int
+    public var reasoningFinisherTriggered: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case reasoningTokens = "reasoning_tokens"
+        case reasoningFinisherTriggered = "reasoning_finisher_triggered"
+    }
+
+    public init(reasoningTokens: Int = 0, reasoningFinisherTriggered: Bool? = nil) {
+        self.reasoningTokens = max(0, reasoningTokens)
+        self.reasoningFinisherTriggered = reasoningFinisherTriggered == true ? true : nil
+    }
+}
+
 public struct OpenAIUsage: Codable, Sendable, Equatable {
     public var promptTokens: Int
     public var completionTokens: Int
     public var totalTokens: Int
     public var promptTokensDetails: OpenAICachedTokenDetails?
+    public var completionTokensDetails: OpenAICompletionTokensDetails?
+    /// Header-only soft reasoning window; never encoded.
+    public var reasoningWindowTokens: Int? = nil
 
     private enum CodingKeys: String, CodingKey {
         case promptTokens = "prompt_tokens"
         case completionTokens = "completion_tokens"
         case totalTokens = "total_tokens"
         case promptTokensDetails = "prompt_tokens_details"
+        case completionTokensDetails = "completion_tokens_details"
     }
 
-    public init(promptTokens: Int, completionTokens: Int, cachedPromptTokens: Int? = nil) {
+    public init(
+        promptTokens: Int, completionTokens: Int, cachedPromptTokens: Int? = nil,
+        reasoningTokens: Int? = nil, reasoningFinisherTriggered: Bool = false
+    ) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.totalTokens = promptTokens + completionTokens
         self.promptTokensDetails = cachedPromptTokens.map {
             .init(cachedTokens: min(max(0, $0), max(0, promptTokens)))
         }
+        self.completionTokensDetails =
+            reasoningFinisherTriggered
+            ? .init(
+                reasoningTokens: min(reasoningTokens ?? 0, max(0, completionTokens)),
+                reasoningFinisherTriggered: true)
+            : nil
+    }
+
+    var reasoningFinisherTriggered: Bool {
+        completionTokensDetails?.reasoningFinisherTriggered == true
     }
 }
 

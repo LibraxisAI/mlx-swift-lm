@@ -254,9 +254,6 @@ public struct MLXOpenAIService: Sendable {
                 var reasoningParser = StreamingReasoningParser(
                     format: chatReasoningParser(for: request)
                 )
-                let reasoningBudget = Self.reasoningTokenBudget(
-                    effort: request.reasoning?.effort)
-                var streamedReasoning = ""
                 do {
                     continuation.yield(
                         try ServerSentEventEncoder.encode(
@@ -282,9 +279,6 @@ public struct MLXOpenAIService: Sendable {
                     )
 
                     func emitParsed(_ parsed: ParsedReasoning) throws {
-                        if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
-                            streamedReasoning += reasoning
-                        }
                         let content = parsed.content.isEmpty ? nil : parsed.content
                         guard content != nil || parsed.reasoningContent != nil else { return }
                         if let content { structuredContent?.append(content) }
@@ -397,7 +391,9 @@ public struct MLXOpenAIService: Sendable {
                             usage = .init(
                                 promptTokens: info.promptTokens,
                                 completionTokens: info.completionTokens,
-                                cachedPromptTokens: info.cachedPromptTokens
+                                cachedPromptTokens: info.cachedPromptTokens,
+                                reasoningTokens: info.reasoningTokens,
+                                reasoningFinisherTriggered: info.reasoningFinisherTriggered
                             )
                             // A call cut off by the token limit keeps the
                             // engine's reason ("length"), as in OpenAI streams.
@@ -505,8 +501,6 @@ public struct MLXOpenAIService: Sendable {
                 var guardStopReason: MLXServerGenerationGuard.StopReason?
                 var streamedReasoning = ""
                 var sentFrames = 0
-                let reasoningBudget = Self.reasoningTokenBudget(
-                    effort: request.reasoning?.effort)
 
                 func emit(_ frames: [String]) {
                     sentFrames += frames.count
@@ -746,9 +740,6 @@ public struct MLXOpenAIService: Sendable {
             engine: activeEngine, request: generationRequest)
         defer { generation.cancel() }
         var output = CollectedChatOutput()
-        let reasoningBudget = Self.reasoningTokenBudget(effort: request.reasoning?.effort)
-        var budgetParser = StreamingReasoningParser(format: chatReasoningParser(for: request))
-        var budgetReasoning = ""
 
         for try await guardedEvent in generation.events {
             try Task.checkCancellation()
@@ -763,11 +754,6 @@ public struct MLXOpenAIService: Sendable {
                     output.logprobs.append(entries)
                 case .content(let text):
                     output.content += text
-                    for parsed in budgetParser.parse(text) {
-                        if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
-                            budgetReasoning += reasoning
-                        }
-                    }
                 case .parsed(let parsed):
                     output.hasNativeChannels = true
                     output.content += parsed.content
@@ -798,8 +784,11 @@ public struct MLXOpenAIService: Sendable {
                     output.usage = .init(
                         promptTokens: info.promptTokens,
                         completionTokens: info.completionTokens,
-                        cachedPromptTokens: info.cachedPromptTokens
+                        cachedPromptTokens: info.cachedPromptTokens,
+                        reasoningTokens: info.reasoningTokens,
+                        reasoningFinisherTriggered: info.reasoningFinisherTriggered
                     )
+                    output.usage?.reasoningWindowTokens = info.reasoningWindowTokens
                     output.reasoningTokens = info.reasoningTokens
                     if output.finishReason != "tool_calls" {
                         output.finishReason = info.stopReason
@@ -908,12 +897,15 @@ public struct MLXOpenAIService: Sendable {
             output: outputItems,
             outputText: content,
             usage: output.usage.map {
-                OpenAIResponseUsage(
+                var usage = OpenAIResponseUsage(
                     inputTokens: $0.promptTokens,
                     outputTokens: $0.completionTokens,
                     cachedInputTokens: $0.promptTokensDetails?.cachedTokens,
-                    reasoningTokens: reasoningTokens
+                    reasoningTokens: reasoningTokens,
+                    reasoningFinisherTriggered: $0.reasoningFinisherTriggered
                 )
+                usage.reasoningWindowTokens = $0.reasoningWindowTokens
+                return usage
             },
             metadata: request.metadata,
             incompleteDetails: incomplete ? .init(reason: incompleteDetailReason) : nil

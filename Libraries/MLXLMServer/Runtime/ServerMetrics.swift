@@ -21,6 +21,8 @@ public struct ServerMetricsSnapshot: Codable, Sendable, Equatable {
     public var prefixCacheSavedTokensTotal: Int?
     public var batchedQSACohortStepsTotal: Int?
     public var activeDecodeRows: Int?
+    /// Soft reasoning window finishers; nil until the first one.
+    public var reasoningFinisherTriggeredTotal: Int?
     public var engine: ServerEngineCapabilities?
 
     private enum CodingKeys: String, CodingKey {
@@ -41,6 +43,7 @@ public struct ServerMetricsSnapshot: Codable, Sendable, Equatable {
         case prefixCacheSavedTokensTotal = "prefix_cache_saved_tokens_total"
         case batchedQSACohortStepsTotal = "batched_qsa_cohort_steps_total"
         case activeDecodeRows = "active_decode_rows"
+        case reasoningFinisherTriggeredTotal = "reasoning_finisher_triggered_total"
         case engine
     }
 
@@ -62,7 +65,8 @@ public struct ServerMetricsSnapshot: Codable, Sendable, Equatable {
         prefixCacheSavedTokensTotal: Int? = nil,
         batchedQSACohortStepsTotal: Int? = nil,
         activeDecodeRows: Int? = nil,
-        engine: ServerEngineCapabilities? = nil
+        engine: ServerEngineCapabilities? = nil,
+        reasoningFinisherTriggeredTotal: Int? = nil
     ) {
         self.requestsTotal = requestsTotal
         self.chatCompletionsTotal = chatCompletionsTotal
@@ -82,6 +86,7 @@ public struct ServerMetricsSnapshot: Codable, Sendable, Equatable {
         self.batchedQSACohortStepsTotal = batchedQSACohortStepsTotal
         self.activeDecodeRows = activeDecodeRows
         self.engine = engine
+        self.reasoningFinisherTriggeredTotal = reasoningFinisherTriggeredTotal
     }
 }
 
@@ -99,6 +104,7 @@ public actor ServerMetrics {
     private var errorsTotal = 0
     private var promptTokensTotal = 0
     private var completionTokensTotal = 0
+    private var reasoningFinisherTriggeredTotal = 0
     private var runtimeTelemetryProvider: (@Sendable () -> CBv2RuntimeTelemetrySnapshot?)?
     private var recordedRuntimeTelemetry: CBv2RuntimeTelemetrySnapshot?
     private var engineCapabilities: ServerEngineCapabilities?
@@ -165,6 +171,7 @@ public actor ServerMetrics {
         }
         promptTokensTotal += usage.promptTokens
         completionTokensTotal += usage.completionTokens
+        if usage.reasoningFinisherTriggered { reasoningFinisherTriggeredTotal += 1 }
     }
 
     public func snapshot(now: Date = Date()) -> ServerMetricsSnapshot {
@@ -187,7 +194,9 @@ public actor ServerMetrics {
             prefixCacheSavedTokensTotal: telemetry?.prefixCacheSavedTokens,
             batchedQSACohortStepsTotal: telemetry?.batchedQSACohortSteps,
             activeDecodeRows: telemetry?.activeDecodeRows,
-            engine: engineCapabilities
+            engine: engineCapabilities,
+            reasoningFinisherTriggeredTotal: reasoningFinisherTriggeredTotal > 0
+                ? reasoningFinisherTriggeredTotal : nil
         )
     }
 
@@ -237,6 +246,9 @@ public actor ServerMetrics {
             "mlx_server_batched_qsa_cohort_steps_total", type: "counter",
             snapshot.batchedQSACohortStepsTotal)
         appendOptional("mlx_server_active_decode_rows", type: "gauge", snapshot.activeDecodeRows)
+        appendOptional(
+            "mlx_server_reasoning_finisher_triggered_total", type: "counter",
+            snapshot.reasoningFinisherTriggeredTotal)
 
         if let capabilities = snapshot.engine {
             lines.append("# TYPE mlx_server_engine_max_concurrency gauge")

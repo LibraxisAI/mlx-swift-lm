@@ -325,10 +325,18 @@ public struct OpenAIResponseOutputItem: Codable, Sendable, Equatable {
 public struct OpenAIResponseUsage: Codable, Sendable, Equatable {
     public struct OutputTokenDetails: Codable, Sendable, Equatable {
         public var reasoningTokens: Int
+        /// Present only as `true`; omitted when no finisher ran.
+        public var reasoningFinisherTriggered: Bool?
 
-        private enum CodingKeys: String, CodingKey { case reasoningTokens = "reasoning_tokens" }
+        private enum CodingKeys: String, CodingKey {
+            case reasoningTokens = "reasoning_tokens"
+            case reasoningFinisherTriggered = "reasoning_finisher_triggered"
+        }
 
-        public init(reasoningTokens: Int = 0) { self.reasoningTokens = max(0, reasoningTokens) }
+        public init(reasoningTokens: Int = 0, reasoningFinisherTriggered: Bool? = nil) {
+            self.reasoningTokens = max(0, reasoningTokens)
+            self.reasoningFinisherTriggered = reasoningFinisherTriggered == true ? true : nil
+        }
     }
 
     public var inputTokens: Int
@@ -336,6 +344,8 @@ public struct OpenAIResponseUsage: Codable, Sendable, Equatable {
     public var totalTokens: Int
     public var inputTokensDetails: OpenAICachedTokenDetails?
     public var outputTokensDetails: OutputTokenDetails
+    /// Header-only soft reasoning window; never encoded.
+    public var reasoningWindowTokens: Int? = nil
 
     private enum CodingKeys: String, CodingKey {
         case inputTokens = "input_tokens"
@@ -349,14 +359,17 @@ public struct OpenAIResponseUsage: Codable, Sendable, Equatable {
         inputTokens: Int,
         outputTokens: Int,
         cachedInputTokens: Int? = nil,
-        reasoningTokens: Int? = nil
+        reasoningTokens: Int? = nil,
+        reasoningFinisherTriggered: Bool = false
     ) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.totalTokens = inputTokens + outputTokens
         self.inputTokensDetails = .init(
             cachedTokens: min(max(0, cachedInputTokens ?? 0), max(0, inputTokens)))
-        self.outputTokensDetails = .init(reasoningTokens: reasoningTokens ?? 0)
+        self.outputTokensDetails = .init(
+            reasoningTokens: reasoningTokens ?? 0,
+            reasoningFinisherTriggered: reasoningFinisherTriggered)
     }
 
     public init(from decoder: Decoder) throws {
@@ -383,13 +396,20 @@ public struct OpenAIResponseUsage: Codable, Sendable, Equatable {
     public init(chatUsage: OpenAIUsage) {
         self.init(
             inputTokens: chatUsage.promptTokens, outputTokens: chatUsage.completionTokens,
-            cachedInputTokens: chatUsage.promptTokensDetails?.cachedTokens)
+            cachedInputTokens: chatUsage.promptTokensDetails?.cachedTokens,
+            reasoningTokens: chatUsage.completionTokensDetails?.reasoningTokens,
+            reasoningFinisherTriggered: chatUsage.reasoningFinisherTriggered)
+        reasoningWindowTokens = chatUsage.reasoningWindowTokens
     }
 
     public var chatUsage: OpenAIUsage {
-        OpenAIUsage(
+        var usage = OpenAIUsage(
             promptTokens: inputTokens, completionTokens: outputTokens,
-            cachedPromptTokens: inputTokensDetails?.cachedTokens)
+            cachedPromptTokens: inputTokensDetails?.cachedTokens,
+            reasoningTokens: outputTokensDetails.reasoningTokens,
+            reasoningFinisherTriggered: outputTokensDetails.reasoningFinisherTriggered == true)
+        usage.reasoningWindowTokens = reasoningWindowTokens
+        return usage
     }
 }
 

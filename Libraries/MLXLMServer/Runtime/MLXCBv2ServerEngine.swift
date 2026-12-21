@@ -1038,7 +1038,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             finished >= usage.timing.promptComputedNanos
             ? finished - usage.timing.promptComputedNanos
             : 0
-        return .init(
+        var info = ServerGenerationInfo(
             promptTokens: usage.promptTokens,
             completionTokens: usage.completionTokens,
             promptTime: Double(promptNanos) / 1_000_000_000,
@@ -1046,6 +1046,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             stopReason: reason == .length ? "length" : "stop",
             cachedPromptTokens: usage.prefixCachePrefillTokensSaved,
             reasoningTokens: reasoningTokens)
+        info.reasoningFinisherTriggered = usage.reasoningFinisherTriggered
+        info.reasoningWindowTokens = usage.reasoningWindowTokens
+        return info
     }
 
     struct ReasoningTokenCounter {
