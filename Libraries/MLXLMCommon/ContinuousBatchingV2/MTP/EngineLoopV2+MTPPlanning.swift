@@ -46,6 +46,7 @@ extension EngineLoopV2 {
         if let historyReason = mtpHistoryIneligibilityReason(rec) {
             return historyReason
         }
+        if rec.reasoningWindowTailActive { return .reasoningBudget }
         if rec.request.tokenConstraint != nil && !grammarMTPEnabled && mtpFreeSpan(rec) == nil {
             return .constraint
         }
