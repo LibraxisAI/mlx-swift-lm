@@ -229,8 +229,11 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
     /// Optional domain vocabulary / context prompt prepended via `<|startofprev|>`.
     public var initialPrompt: String?
     /// Suppress silent windows when `P(<|nospeech|>)` exceeds this threshold and confidence
-    /// falls below `logprobThreshold` (`nil` disables).
+    /// falls below `logprobThreshold` (`nil` disables, or set `disableNoSpeechSuppression = true`).
     public var noSpeechThreshold: Float?
+    /// Explicitly disable no-speech window suppression and no-speech segment discard
+    /// regardless of `noSpeechThreshold`. Defaults to `false`.
+    public var disableNoSpeechSuppression: Bool
     /// Optional cap on the opening timestamp index (0.02s steps; e.g. 50 = 1.0s).
     public var maxInitialTimestampIndex: Int?
     /// Emit window progress logs to stderr.
@@ -257,6 +260,7 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
         maxTokensPerWindow: Int = 224,
         initialPrompt: String? = nil,
         noSpeechThreshold: Float? = 0.6,
+        disableNoSpeechSuppression: Bool = false,
         maxInitialTimestampIndex: Int? = nil,
         verbose: Bool = false,
         logprobThreshold: Float? = -1.0,
@@ -273,6 +277,7 @@ public struct WhisperTranscriptionOptions: Sendable, Equatable {
         self.maxTokensPerWindow = maxTokensPerWindow
         self.initialPrompt = initialPrompt
         self.noSpeechThreshold = noSpeechThreshold
+        self.disableNoSpeechSuppression = disableNoSpeechSuppression
         self.maxInitialTimestampIndex = maxInitialTimestampIndex
         self.verbose = verbose
         self.logprobThreshold = logprobThreshold

@@ -608,7 +608,8 @@ final class WhisperModel: Module {
                             compressionRatio: segCompressionRatio,
                             noSpeechThreshold: options.noSpeechThreshold,
                             logprobThreshold: options.logprobThreshold,
-                            compressionRatioThreshold: options.compressionRatioThreshold
+                            compressionRatioThreshold: options.compressionRatioThreshold,
+                            disableNoSpeechSuppression: options.disableNoSpeechSuppression
                         ) {
                             totalDiscardedSegments += 1
                             discardedInWindow = true
@@ -662,7 +663,8 @@ final class WhisperModel: Module {
                             compressionRatio: segCompressionRatio,
                             noSpeechThreshold: options.noSpeechThreshold,
                             logprobThreshold: options.logprobThreshold,
-                            compressionRatioThreshold: options.compressionRatioThreshold
+                            compressionRatioThreshold: options.compressionRatioThreshold,
+                            disableNoSpeechSuppression: options.disableNoSpeechSuppression
                         ) {
                             totalDiscardedSegments += 1
                             discardedInWindow = true
@@ -822,7 +824,8 @@ final class WhisperModel: Module {
                             compressionRatio: segCompressionRatio,
                             noSpeechThreshold: options.noSpeechThreshold,
                             logprobThreshold: options.logprobThreshold,
-                            compressionRatioThreshold: options.compressionRatioThreshold
+                            compressionRatioThreshold: options.compressionRatioThreshold,
+                            disableNoSpeechSuppression: options.disableNoSpeechSuppression
                         ) {
                             totalDiscardedSegments += 1
                             discardedInWindow = true
@@ -1149,7 +1152,8 @@ final class WhisperModel: Module {
                 hotwordProcessor: hotwordProcessor,
                 logprobThreshold: options.logprobThreshold,
                 compressionRatioThreshold: options.compressionRatioThreshold,
-                captureNoSpeechProb: attemptIndex == 0 && options.noSpeechThreshold != nil,
+                captureNoSpeechProb: attemptIndex == 0 && !options.disableNoSpeechSuppression
+                    && options.noSpeechThreshold != nil,
                 noSpeechProbOut: &measuredNoSpeechProb
             )
 
@@ -1161,7 +1165,8 @@ final class WhisperModel: Module {
                     avgLogprob: attempt.avgLogprob,
                     logprobThreshold: options.logprobThreshold,
                     hasTextTokens: attempt.hasTextTokens,
-                    degraded: false
+                    degraded: false,
+                    disableNoSpeechSuppression: options.disableNoSpeechSuppression
                 )
             {
                 return (
@@ -1197,7 +1202,8 @@ final class WhisperModel: Module {
             avgLogprob: chosen.avgLogprob,
             logprobThreshold: options.logprobThreshold,
             hasTextTokens: chosen.hasTextTokens,
-            degraded: chosen.needsRetry
+            degraded: chosen.needsRetry,
+            disableNoSpeechSuppression: options.disableNoSpeechSuppression
         ) {
             return (
                 [], [], promptIds.count, detected, nil, true,

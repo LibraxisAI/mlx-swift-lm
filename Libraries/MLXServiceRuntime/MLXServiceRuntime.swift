@@ -347,6 +347,157 @@ public final class MLXServiceRuntime: Sendable {
     }
 }
 
+struct MLXGrammarGenerationOptions: Sendable, Equatable {
+    let fastForward: Bool
+    let maxFastForwardTokens: Int?
+}
+
+extension MLXServiceRuntime {
+    static func makeWhisperTranscriptionOptions(
+        language: MLXLanguage,
+        hotwords: [String],
+        extraOptions: MLXTranscribeOptions?,
+        isSustainedStreaming: Bool
+    ) throws -> WhisperTranscriptionOptions {
+        guard hotwords.count <= MLXServiceLimits.maxHotwords,
+            hotwords.allSatisfy({ $0.utf8.count <= MLXServiceLimits.maxHotwordBytes }),
+            language.rawValue.utf8.count <= MLXServiceLimits.maxLanguageBytes
+        else { throw MLXServiceError.invalidRequest }
+        if let prompt = extraOptions?.initialPrompt {
+            guard prompt.utf8.count <= MLXServiceLimits.maxInitialPromptBytes,
+                !prompt.contains("\0")
+            else { throw MLXServiceError.invalidRequest }
+        }
+        if let threshold = extraOptions?.noSpeechThreshold {
+            guard threshold.isFinite, (0.0 ... 1.0).contains(threshold) else {
+                throw MLXServiceError.invalidRequest
+            }
+        }
+        let resolvedHotwords: [WhisperHotword]
+        if let weighted = extraOptions?.hotwordBoosts {
+            guard weighted.count <= MLXServiceLimits.maxHotwords,
+                weighted.allSatisfy({
+                    !$0.term.isEmpty
+                        && $0.term.utf8.count <= MLXServiceLimits.maxHotwordBytes
+                        && $0.boost.isFinite
+                })
+            else { throw MLXServiceError.invalidRequest }
+            resolvedHotwords = weighted.map { WhisperHotword(term: $0.term, boost: $0.boost) }
+        } else {
+            resolvedHotwords = hotwords.map { WhisperHotword(term: $0, boost: 2.0) }
+        }
+
+        let singlePassGreedy = extraOptions?.singlePassGreedy ?? isSustainedStreaming
+        let alignWords =
+            (extraOptions?.alignWords ?? true) || (extraOptions?.includeAlignment ?? false)
+        let disableNoSpeechSuppression = extraOptions?.disableNoSpeechSuppression ?? false
+        let noSpeechThreshold: Float? =
+            disableNoSpeechSuppression
+            ? nil
+            : (extraOptions?.noSpeechThreshold.map(Float.init) ?? 0.6)
+
+        return WhisperTranscriptionOptions(
+            language: language.whisperCode,
+            withTimestamps: extraOptions?.withTimestamps ?? true,
+            temperature: 0.0,
+            initialPrompt: extraOptions?.initialPrompt,
+            noSpeechThreshold: noSpeechThreshold,
+            disableNoSpeechSuppression: disableNoSpeechSuppression,
+            temperatureSchedule: singlePassGreedy ? [0.0] : [0.0, 0.2, 0.4, 0.6],
+            alignWords: alignWords,
+            hotwords: resolvedHotwords,
+            useDedicatedGPUStream: isSustainedStreaming
+        )
+    }
+
+    static func makeGenerateUserInput(
+        prompt: String,
+        imageData: [Data],
+        options: MLXGenerateOptions?
+    ) throws -> sending UserInput {
+        guard !prompt.isEmpty, prompt.utf8.count <= MLXServiceLimits.maxPromptBytes,
+            imageData.count <= MLXServiceLimits.maxImages
+        else { throw MLXServiceError.invalidRequest }
+        if let systemPrompt = options?.systemPrompt {
+            guard systemPrompt.utf8.count <= MLXServiceLimits.maxPromptBytes,
+                !systemPrompt.contains("\0")
+            else { throw MLXServiceError.invalidRequest }
+        }
+        if let imageLabels = options?.imageLabels {
+            guard imageLabels.count <= imageData.count,
+                imageLabels.allSatisfy({
+                    $0.utf8.count <= MLXServiceLimits.maxImageLabelBytes && !$0.contains("\0")
+                })
+            else { throw MLXServiceError.invalidRequest }
+        }
+
+        let labels = options?.imageLabels
+        let images = try imageData.enumerated().map { index, data in
+            guard let image = CIImage(data: data),
+                Double(image.extent.width) <= MLXServiceLimits.maxImageSide,
+                Double(image.extent.height) <= MLXServiceLimits.maxImageSide
+            else { throw MLXServiceError.invalidRequest }
+            let rawLabel = labels.flatMap { index < $0.count ? $0[index] : nil }
+            let label = rawLabel.flatMap { $0.isEmpty ? nil : $0 }
+            return UserInput.Image.ciImage(image, label: label)
+        }
+
+        var messages: [Chat.Message] = []
+        if let systemPrompt = options?.systemPrompt, !systemPrompt.isEmpty {
+            messages.append(.system(systemPrompt))
+        }
+        messages.append(.user(prompt, images: images))
+        let additionalContext = options?.additionalContext?.mapValues(\.sendableValue)
+        return UserInput(chat: messages, additionalContext: additionalContext)
+    }
+
+    static func makeGenerateParameters(
+        maxTokens: Int,
+        options: MLXGenerateOptions?
+    ) throws -> MLXLMCommon.GenerateParameters {
+        guard (1 ... MLXServiceLimits.maxGenerationTokens).contains(maxTokens) else {
+            throw MLXServiceError.invalidRequest
+        }
+        if let repetitionPenalty = options?.repetitionPenalty {
+            guard repetitionPenalty.isFinite, repetitionPenalty > 0 else {
+                throw MLXServiceError.invalidRequest
+            }
+        }
+        if let repetitionContextSize = options?.repetitionContextSize {
+            guard repetitionContextSize >= 0 else {
+                throw MLXServiceError.invalidRequest
+            }
+        }
+
+        var parameters = MLXLMCommon.GenerateParameters(maxTokens: maxTokens, temperature: 0)
+        parameters.kvBits = 8
+        parameters.repetitionPenalty = options?.repetitionPenalty
+        if let repetitionContextSize = options?.repetitionContextSize {
+            parameters.repetitionContextSize = repetitionContextSize
+        }
+        return parameters
+    }
+
+    static func makeGrammarGenerationOptions(
+        jsonSchema: String?,
+        options: MLXGenerateOptions?
+    ) throws -> MLXGrammarGenerationOptions? {
+        if let maxFastForwardTokens = options?.maxFastForwardTokens {
+            guard maxFastForwardTokens >= 0 else {
+                throw MLXServiceError.invalidRequest
+            }
+        }
+        guard let jsonSchema else { return nil }
+        guard jsonSchema.utf8.count <= MLXServiceLimits.maxJSONSchemaBytes else {
+            throw MLXServiceError.invalidRequest
+        }
+        return MLXGrammarGenerationOptions(
+            fastForward: options?.fastForward ?? false,
+            maxFastForwardTokens: options?.maxFastForwardTokens
+        )
+    }
+}
+
 private struct StreamingIdleSchedule: Sendable {
     let epoch: UInt64
     let bufferReleaseSeconds: Double
@@ -632,34 +783,13 @@ private final class Engine {
                 ))
         case .transcribe(let pcm, let language, let hotwords, let extraOptions):
             try validate(pcm)
-            guard hotwords.count <= MLXServiceLimits.maxHotwords,
-                hotwords.allSatisfy({ $0.utf8.count <= MLXServiceLimits.maxHotwordBytes }),
-                language.rawValue.utf8.count <= MLXServiceLimits.maxLanguageBytes
-            else { throw MLXServiceError.invalidRequest }
             let validatedWeights = try Self.validateWeightsFile(extraOptions?.weightsFile)
-            if let prompt = extraOptions?.initialPrompt {
-                guard prompt.utf8.count <= MLXServiceLimits.maxInitialPromptBytes,
-                    !prompt.contains("\0")
-                else { throw MLXServiceError.invalidRequest }
-            }
-            if let threshold = extraOptions?.noSpeechThreshold {
-                guard threshold.isFinite, (0.0 ... 1.0).contains(threshold) else {
-                    throw MLXServiceError.invalidRequest
-                }
-            }
-            let resolvedHotwords: [WhisperHotword]
-            if let weighted = extraOptions?.hotwordBoosts {
-                guard weighted.count <= MLXServiceLimits.maxHotwords,
-                    weighted.allSatisfy({
-                        !$0.term.isEmpty
-                            && $0.term.utf8.count <= MLXServiceLimits.maxHotwordBytes
-                            && $0.boost.isFinite
-                    })
-                else { throw MLXServiceError.invalidRequest }
-                resolvedHotwords = weighted.map { WhisperHotword(term: $0.term, boost: $0.boost) }
-            } else {
-                resolvedHotwords = hotwords.map { WhisperHotword(term: $0, boost: 2.0) }
-            }
+            let options = try MLXServiceRuntime.makeWhisperTranscriptionOptions(
+                language: language,
+                hotwords: hotwords,
+                extraOptions: extraOptions,
+                isSustainedStreaming: request.isSustainedStreaming
+            )
 
             guard
                 case .whisper(let model) = try await load(
@@ -668,20 +798,6 @@ private final class Engine {
                 throw MLXServiceError.modelUnavailable
             }
 
-            let singlePassGreedy = extraOptions?.singlePassGreedy ?? request.isSustainedStreaming
-            let alignWords =
-                (extraOptions?.alignWords ?? true) || (extraOptions?.includeAlignment ?? false)
-            let options = WhisperTranscriptionOptions(
-                language: language.whisperCode,
-                withTimestamps: extraOptions?.withTimestamps ?? true,
-                temperature: 0.0,
-                initialPrompt: extraOptions?.initialPrompt,
-                noSpeechThreshold: extraOptions?.noSpeechThreshold.map(Float.init) ?? 0.6,
-                temperatureSchedule: singlePassGreedy ? [0.0] : [0.0, 0.2, 0.4, 0.6],
-                alignWords: alignWords,
-                hotwords: resolvedHotwords,
-                useDedicatedGPUStream: request.isSustainedStreaming
-            )
             let result = try await model.transcribe(pcm16kMono: pcm, options: options)
             try Task.checkCancellation()
 
@@ -747,26 +863,20 @@ private final class Engine {
                     segments: segments,
                     alignment: alignment
                 ))
-        case .generate(let prompt, let imageData, let maxTokens, let jsonSchema):
-            guard !prompt.isEmpty, prompt.utf8.count <= MLXServiceLimits.maxPromptBytes,
-                (1 ... MLXServiceLimits.maxGenerationTokens).contains(maxTokens),
-                imageData.count <= MLXServiceLimits.maxImages,
-                jsonSchema.map({ $0.utf8.count <= MLXServiceLimits.maxJSONSchemaBytes }) ?? true
-            else { throw MLXServiceError.invalidRequest }
-            let images = try imageData.map { data in
-                guard let image = CIImage(data: data),
-                    Double(image.extent.width) <= MLXServiceLimits.maxImageSide,
-                    Double(image.extent.height) <= MLXServiceLimits.maxImageSide
-                else { throw MLXServiceError.invalidRequest }
-                return UserInput.Image.ciImage(image)
-            }
+        case .generate(let prompt, let imageData, let maxTokens, let jsonSchema, let options):
+            let userInput = try MLXServiceRuntime.makeGenerateUserInput(
+                prompt: prompt, imageData: imageData, options: options)
+            let parameters = try MLXServiceRuntime.makeGenerateParameters(
+                maxTokens: maxTokens, options: options)
+            let grammarOptions = try MLXServiceRuntime.makeGrammarGenerationOptions(
+                jsonSchema: jsonSchema, options: options)
             guard
                 case .language(let model) = try await load(
-                    request.model, weightsFile: nil, kind: images.isEmpty ? .language : .vision)
+                    request.model, weightsFile: nil, kind: imageData.isEmpty ? .language : .vision)
             else { throw MLXServiceError.modelUnavailable }
             try await generate(
-                model, prompt: prompt, images: images, maxTokens: maxTokens,
-                jsonSchema: jsonSchema, emit: emit)
+                model, userInput: userInput, parameters: parameters, maxTokens: maxTokens,
+                jsonSchema: jsonSchema, grammarOptions: grammarOptions, emit: emit)
         case .embed(let text):
             guard !text.isEmpty, text.utf8.count <= MLXServiceLimits.maxEmbedBytes else {
                 throw MLXServiceError.invalidRequest
@@ -1036,13 +1146,16 @@ private final class Engine {
     }
 
     private func generate(
-        _ model: ModelContainer, prompt: String, images: sending [UserInput.Image], maxTokens: Int,
-        jsonSchema: String?, emit: @Sendable (MLXEvent) -> Void
+        _ model: ModelContainer,
+        userInput: sending UserInput,
+        parameters: MLXLMCommon.GenerateParameters,
+        maxTokens: Int,
+        jsonSchema: String?,
+        grammarOptions: MLXGrammarGenerationOptions?,
+        emit: @Sendable (MLXEvent) -> Void
     ) async throws {
-        let input = try await model.prepare(input: UserInput(prompt: prompt, images: images))
+        let input = try await model.prepare(input: userInput)
         try Task.checkCancellation()
-        var parameters = MLXLMCommon.GenerateParameters(maxTokens: maxTokens, temperature: 0)
-        parameters.kvBits = 8
         if let jsonSchema {
             let tokenizer = await model.tokenizer
             let configuration = await model.configuration
@@ -1058,14 +1171,26 @@ private final class Engine {
             let grammarTokenizer = try GrammarTokenizer(
                 vocab: vocabulary.vocab, vocabType: vocabulary.vocabType,
                 eosTokenId: grammarEOS, stopTokenIds: stops.sorted())
+            let fastForward = grammarOptions?.fastForward ?? false
             let constraint = try GrammarConstraint(
-                tokenizer: grammarTokenizer, jsonSchema: jsonSchema, anyWhitespace: false)
+                tokenizer: grammarTokenizer,
+                jsonSchema: jsonSchema,
+                anyWhitespace: false,
+                fastForward: fastForward,
+                hostTokenizer: fastForward ? tokenizer : nil,
+                maxFastForwardTokens: grammarOptions?.maxFastForwardTokens)
             try await model.perform(nonSendable: input) { context, prepared in
                 try Task.checkCancellation()
                 defer { Stream.defaultStream.synchronize() }
                 _ = try GuidedGenerationLoop.run(
-                    input: prepared, context: context, constraint: constraint,
-                    maxTokens: maxTokens, vocabSize: grammarTokenizer.vocabSize, kvBits: 8
+                    input: prepared,
+                    context: context,
+                    constraint: constraint,
+                    maxTokens: maxTokens,
+                    vocabSize: grammarTokenizer.vocabSize,
+                    kvBits: parameters.kvBits,
+                    repetitionPenalty: parameters.repetitionPenalty,
+                    repetitionContextSize: parameters.repetitionContextSize
                 ) { chunk in
                     guard !Task.isCancelled else { return false }
                     emit(.text(chunk))

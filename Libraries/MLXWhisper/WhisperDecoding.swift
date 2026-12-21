@@ -479,14 +479,17 @@ public enum WhisperDecoding {
 
     /// OpenAI Whisper joint silence gate: high `noSpeechProb` suppresses only when no text,
     /// low confidence (`avgLogprob < logprobThreshold`), or degraded across retries.
+    /// Returns `false` unconditionally when `disableNoSpeechSuppression` is `true`.
     public static func shouldSuppressSilentWindow(
         noSpeechProb: Float?,
         noSpeechThreshold: Float?,
         avgLogprob: Float,
         logprobThreshold: Float?,
         hasTextTokens: Bool,
-        degraded: Bool
+        degraded: Bool,
+        disableNoSpeechSuppression: Bool = false
     ) -> Bool {
+        guard !disableNoSpeechSuppression else { return false }
         guard let noSpeechProb, let noSpeechThreshold,
             noSpeechProb.isFinite, noSpeechThreshold.isFinite
         else {
@@ -503,13 +506,16 @@ public enum WhisperDecoding {
     }
 
     /// `libraxis.stt-segment-seal.v1` §3.1 hard hallucination discard rule.
+    /// When `disableNoSpeechSuppression` is `true`, skips the no-speech/logprob discard branch
+    /// while still enforcing `compressionRatioThreshold`.
     public static func shouldDiscardSegment(
         noSpeechProb: Double?,
         avgLogprob: Double?,
         compressionRatio: Double?,
         noSpeechThreshold: Float?,
         logprobThreshold: Float?,
-        compressionRatioThreshold: Float?
+        compressionRatioThreshold: Float?,
+        disableNoSpeechSuppression: Bool = false
     ) -> Bool {
         if let limit = compressionRatioThreshold,
             let compressionRatio,
@@ -518,7 +524,8 @@ public enum WhisperDecoding {
         {
             return true
         }
-        if let noSpeechLimit = noSpeechThreshold,
+        if !disableNoSpeechSuppression,
+            let noSpeechLimit = noSpeechThreshold,
             let logprobLimit = logprobThreshold,
             let noSpeechProb,
             let avgLogprob,

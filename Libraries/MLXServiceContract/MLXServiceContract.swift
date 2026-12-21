@@ -41,6 +41,7 @@ public enum MLXServiceLimits {
     public static let maxModelBytes = 1024
     public static let maxWeightsFileBytes = 256
     public static let maxInitialPromptBytes = 8192
+    public static let maxImageLabelBytes = 256
 }
 
 public enum MLXResidency: String, Codable, Sendable {
@@ -134,6 +135,123 @@ public struct MLXHotword: Codable, Sendable, Equatable {
     }
 }
 
+/// Type-safe JSON value for `MLXGenerateOptions.additionalContext`.
+public enum MLXJSONValue: Hashable, Codable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([MLXJSONValue])
+    case object([String: MLXJSONValue])
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+
+        if container.decodeNil() {
+            self = .null
+        } else if let bool = try? container.decode(Bool.self) {
+            self = .bool(bool)
+        } else if let int = try? container.decode(Int.self) {
+            self = .int(int)
+        } else if let double = try? container.decode(Double.self) {
+            self = .double(double)
+        } else if let string = try? container.decode(String.self) {
+            self = .string(string)
+        } else if let array = try? container.decode([MLXJSONValue].self) {
+            self = .array(array)
+        } else if let object = try? container.decode([String: MLXJSONValue].self) {
+            self = .object(object)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container, debugDescription: "Cannot decode MLXJSONValue")
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .string(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        }
+    }
+
+    /// Converts this value into a `Sendable` Foundation/Swift representation suitable
+    /// for `UserInput.additionalContext`.
+    public var sendableValue: any Sendable {
+        switch self {
+        case .null:
+            return NSNull()
+        case .bool(let value):
+            return value
+        case .int(let value):
+            return value
+        case .double(let value):
+            return value
+        case .string(let value):
+            return value
+        case .array(let value):
+            return value.map(\.sendableValue)
+        case .object(let value):
+            return value.mapValues(\.sendableValue)
+        }
+    }
+}
+
+/// Optional generation parameters for `.generate` (additive v1.1 fields).
+/// Omitted on the wire when `nil` so v1 peers stay wire-compatible.
+public struct MLXGenerateOptions: Codable, Sendable, Equatable {
+    /// Optional system instruction prepended as a `.system` message before the user prompt.
+    public var systemPrompt: String?
+    /// Multiplicative repetition penalty factor applied to recent tokens (`> 0`).
+    public var repetitionPenalty: Float?
+    /// Number of recent tokens considered when applying `repetitionPenalty`.
+    public var repetitionContextSize: Int?
+    /// Model-specific chat-template context merged into `UserInput.additionalContext`
+    /// (for example `["enable_thinking": .bool(false)]`).
+    public var additionalContext: [String: MLXJSONValue]?
+    /// Optional per-image labels applied to multimodal inputs in order (for example
+    /// `["image 1", "image 2"]`), rendered before each image as `[label]`.
+    public var imageLabels: [String]?
+    /// Enable xgrammar jump-forward token emission when `jsonSchema` is set.
+    /// Defaults to `false` when `nil`.
+    public var fastForward: Bool?
+    /// Optional maximum number of fast-forward tokens accepted per grammar commit
+    /// when `fastForward == true`. `nil` leaves xgrammar's boundary-safe prefix uncapped.
+    public var maxFastForwardTokens: Int?
+
+    public init(
+        systemPrompt: String? = nil,
+        repetitionPenalty: Float? = nil,
+        repetitionContextSize: Int? = nil,
+        additionalContext: [String: MLXJSONValue]? = nil,
+        imageLabels: [String]? = nil,
+        fastForward: Bool? = nil,
+        maxFastForwardTokens: Int? = nil
+    ) {
+        self.systemPrompt = systemPrompt
+        self.repetitionPenalty = repetitionPenalty
+        self.repetitionContextSize = repetitionContextSize
+        self.additionalContext = additionalContext
+        self.imageLabels = imageLabels
+        self.fastForward = fastForward
+        self.maxFastForwardTokens = maxFastForwardTokens
+    }
+}
+
 /// Extended optional Whisper decoding parameters for streaming helpers (`x9bus`)
 /// and precision terminal passes. Omitted on the wire when `nil`.
 public struct MLXTranscribeOptions: Codable, Sendable, Equatable {
@@ -145,8 +263,14 @@ public struct MLXTranscribeOptions: Codable, Sendable, Equatable {
     public var alignWords: Bool?
     /// Optional lexical / right-context prompt prepended via `<|startofprev|>`.
     public var initialPrompt: String?
-    /// Silent-window suppression threshold on `P(<|nospeech|>)` (`0.6` by default).
+    /// Silent-window suppression threshold on `P(<|nospeech|>)` in `0.0 ... 1.0`.
+    /// When `nil`, defaults to `0.6`. Setting `disableNoSpeechSuppression = true`
+    /// disables Whisper no-speech suppression regardless of this threshold.
     public var noSpeechThreshold: Double?
+    /// Explicitly disable Whisper no-speech window suppression and no-speech segment
+    /// discard regardless of `noSpeechThreshold`. When `nil` or `false`, standard
+    /// threshold-based suppression applies (`0.6` by default).
+    public var disableNoSpeechSuppression: Bool?
     /// Per-term hotword logit boosts; overrides the flat `boost = 2.0` on `hotwords` when set.
     public var hotwordBoosts: [MLXHotword]?
     /// Force single-pass greedy decoding (`temperatureSchedule = [0.0]`) without fallback retries.
@@ -163,6 +287,7 @@ public struct MLXTranscribeOptions: Codable, Sendable, Equatable {
         alignWords: Bool? = nil,
         initialPrompt: String? = nil,
         noSpeechThreshold: Double? = nil,
+        disableNoSpeechSuppression: Bool? = nil,
         hotwordBoosts: [MLXHotword]? = nil,
         singlePassGreedy: Bool? = nil,
         includeSegments: Bool = false,
@@ -173,6 +298,7 @@ public struct MLXTranscribeOptions: Codable, Sendable, Equatable {
         self.alignWords = alignWords
         self.initialPrompt = initialPrompt
         self.noSpeechThreshold = noSpeechThreshold
+        self.disableNoSpeechSuppression = disableNoSpeechSuppression
         self.hotwordBoosts = hotwordBoosts
         self.singlePassGreedy = singlePassGreedy
         self.includeSegments = includeSegments
@@ -189,7 +315,13 @@ public enum MLXOperation: Codable, Sendable {
     )
     case detectLanguage(pcm16kMono: [Float], weightsFile: String? = nil)
     case warmup(weightsFile: String? = nil)
-    case generate(prompt: String, images: [Data], maxTokens: Int, jsonSchema: String? = nil)
+    case generate(
+        prompt: String,
+        images: [Data],
+        maxTokens: Int,
+        jsonSchema: String? = nil,
+        options: MLXGenerateOptions? = nil
+    )
     case embed(text: String)
     case detectSpeech(audio: MLXAudioSource)
     case diarize(audio: MLXAudioSource, options: MLXDiarizationOptions = .init())

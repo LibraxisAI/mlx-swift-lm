@@ -56,6 +56,142 @@ import Testing
         #expect(opts == nil)
     }
 
+    @Test func v1GenerateAndTranscribePayloadsDecodeWithoutAdditiveFields() throws {
+        // Default v1 .generate request must omit "options" on the wire.
+        let defaultGenerate = MLXRequest(
+            operation: .generate(
+                prompt: "Summarize this clip.",
+                images: [],
+                maxTokens: 128,
+                jsonSchema: #"{"type":"object"}"#
+            ),
+            model: "org/llm"
+        )
+        let encoded = try JSONEncoder().encode(defaultGenerate)
+        let raw = String(decoding: encoded, as: UTF8.self)
+        #expect(!raw.contains("\"options\""))
+
+        // Legacy v1 .generate JSON without "options" decodes cleanly with options == nil.
+        let legacyGenerate = Data(
+            #"{"contract_version":1,"model":"org/llm","operation":{"generate":{"images":[],"jsonSchema":"{\"type\":\"object\"}","maxTokens":128,"prompt":"Summarize this clip."}},"residency_hint":"keep-warm"}"#
+                .utf8)
+        let decodedGenerate = try JSONDecoder().decode(MLXRequest.self, from: legacyGenerate)
+        guard
+            case .generate(let prompt, let images, let maxTokens, let schema, let options) =
+                decodedGenerate.operation
+        else {
+            Issue.record("legacy v1 generate failed to decode")
+            return
+        }
+        #expect(prompt == "Summarize this clip.")
+        #expect(images.isEmpty)
+        #expect(maxTokens == 128)
+        #expect(schema == #"{"type":"object"}"#)
+        #expect(options == nil)
+
+        // Legacy v1 MLXTranscribeOptions JSON without "disableNoSpeechSuppression" decodes as nil.
+        let legacyTranscribeOptions = Data(
+            #"{"includeAlignment":false,"includeSegments":true,"noSpeechThreshold":0.6}"#.utf8)
+        let decodedTranscribeOptions = try JSONDecoder().decode(
+            MLXTranscribeOptions.self, from: legacyTranscribeOptions)
+        #expect(decodedTranscribeOptions.noSpeechThreshold == 0.6)
+        #expect(decodedTranscribeOptions.disableNoSpeechSuppression == nil)
+        #expect(decodedTranscribeOptions.includeSegments)
+
+        let defaultTranscribeOptionsJSON = String(
+            decoding: try JSONEncoder().encode(MLXTranscribeOptions()), as: UTF8.self)
+        #expect(!defaultTranscribeOptionsJSON.contains("disableNoSpeechSuppression"))
+    }
+
+    @Test func generateOptionsAndJSONValueRoundTrip() throws {
+        let generateOptions = MLXGenerateOptions(
+            systemPrompt: "You are ClipDo's concise vision assistant.",
+            repetitionPenalty: 1.15,
+            repetitionContextSize: 64,
+            additionalContext: [
+                "enable_thinking": .bool(false),
+                "max_depth": .int(3),
+                "temperature_hint": .double(0.25),
+                "profile": .string("clipdo"),
+                "tags": .array([.string("screen"), .int(2)]),
+                "nested": .object(["strict": .bool(true)]),
+            ],
+            imageLabels: ["image 1", "image 2"],
+            fastForward: true,
+            maxFastForwardTokens: 16
+        )
+        let request = MLXRequest(
+            operation: .generate(
+                prompt: "Compare the two frames.",
+                images: [Data([1, 2, 3]), Data([4, 5, 6])],
+                maxTokens: 256,
+                jsonSchema: #"{"type":"object","properties":{"summary":{"type":"string"}}}"#,
+                options: generateOptions
+            ),
+            model: "org/vlm",
+            residencyHint: .keepWarm
+        )
+        for (encode, decode) in codecs() {
+            let decoded = try decode(try encode(request))
+            guard
+                case .generate(let prompt, let images, let maxTokens, let schema, let options) =
+                    decoded.operation
+            else {
+                Issue.record("expected generate operation")
+                continue
+            }
+            #expect(prompt == "Compare the two frames.")
+            #expect(images.count == 2)
+            #expect(maxTokens == 256)
+            #expect(schema != nil)
+            #expect(options == generateOptions)
+        }
+
+        // JSONValue null round-trip and sendableValue conversion.
+        let jsonWithNull: [String: MLXJSONValue] = [
+            "enable_thinking": .bool(false),
+            "optional_note": .null,
+            "count": .int(4),
+            "score": .double(0.5),
+            "name": .string("clip"),
+        ]
+        let decodedMap = try JSONDecoder().decode(
+            [String: MLXJSONValue].self, from: try JSONEncoder().encode(jsonWithNull))
+        #expect(decodedMap == jsonWithNull)
+        let sendable = decodedMap.mapValues(\.sendableValue)
+        #expect(sendable["enable_thinking"] as? Bool == false)
+        #expect(sendable["optional_note"] is NSNull)
+        #expect(sendable["count"] as? Int == 4)
+        #expect(sendable["score"] as? Double == 0.5)
+        #expect(sendable["name"] as? String == "clip")
+    }
+
+    @Test func transcribeDisableNoSpeechSuppressionRoundTrips() throws {
+        let options = MLXTranscribeOptions(
+            noSpeechThreshold: 0.65,
+            disableNoSpeechSuppression: true
+        )
+        let request = MLXRequest(
+            operation: .transcribe(
+                pcm16kMono: [0.0, 0.1],
+                language: .english,
+                hotwords: [],
+                options: options
+            ),
+            model: "org/whisper"
+        )
+        for (encode, decode) in codecs() {
+            let decoded = try decode(try encode(request))
+            guard case .transcribe(_, _, _, let decodedOptions) = decoded.operation else {
+                Issue.record("expected transcribe operation")
+                continue
+            }
+            #expect(decodedOptions == options)
+            #expect(decodedOptions?.disableNoSpeechSuppression == true)
+            #expect(decodedOptions?.noSpeechThreshold == 0.65)
+        }
+    }
+
     @Test func sustainedStreamingAndExtendedWhisperOptionsRoundTrip() throws {
         let options = MLXTranscribeOptions(
             weightsFile: "weights-q8.safetensors",

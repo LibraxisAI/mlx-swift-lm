@@ -250,6 +250,8 @@ public final class GrammarConstraint: @unchecked Sendable {
     /// Optional because not every caller needs FF; required when
     /// `fastForward` is `true` or FF silently degrades to empty.
     private let hostTokenizer: (any Tokenizer)?
+    /// Optional per-commit upper bound on emitted fast-forward tokens.
+    private let maxFastForwardTokens: Int?
     /// Serializes every call into the xgrammar matcher. xgrammar's
     /// `GrammarMatcher` mutates PIMPL state on both `FillNextTokenBitmask`
     /// and `AcceptToken`; without this lock, two Swift callers touching
@@ -288,12 +290,16 @@ public final class GrammarConstraint: @unchecked Sendable {
     ///     FF strings back into token ids. Must be the same tokenizer
     ///     whose vocab built `tokenizer`. Ignored when `fastForward`
     ///     is `false`.
+    ///   - maxFastForwardTokens: Optional per-commit cap on fast-forward
+    ///     tokens accepted when `fastForward` is `true`. `nil` applies no
+    ///     cap beyond the boundary-safe prefix.
     public init(
         tokenizer: GrammarTokenizer,
         jsonSchema: String,
         anyWhitespace: Bool = true,
         fastForward: Bool = false,
-        hostTokenizer: (any Tokenizer)? = nil
+        hostTokenizer: (any Tokenizer)? = nil,
+        maxFastForwardTokens: Int? = nil
     ) throws {
         self.tokenizer = tokenizer
         self.vocabSize = Int32(tokenizer.vocabSize)
@@ -301,6 +307,7 @@ public final class GrammarConstraint: @unchecked Sendable {
         self.bitmaskWords = max(0, words)
         self.fastForward = fastForward
         self.hostTokenizer = hostTokenizer
+        self.maxFastForwardTokens = maxFastForwardTokens
 
         var compilerPtr: OpaquePointer?
         let compilerStatus = xg_grammar_compiler_new(tokenizer.pointer, &compilerPtr)
@@ -373,12 +380,14 @@ public final class GrammarConstraint: @unchecked Sendable {
     ///     grammar uses `"start"`, matching the existing Lark shape.
     ///   - fastForward: Same semantics as the `jsonSchema:` init.
     ///   - hostTokenizer: Same semantics as the `jsonSchema:` init.
+    ///   - maxFastForwardTokens: Same semantics as the `jsonSchema:` init.
     public init(
         tokenizer: GrammarTokenizer,
         grammar: String,
         rootRule: String? = nil,
         fastForward: Bool = false,
-        hostTokenizer: (any Tokenizer)? = nil
+        hostTokenizer: (any Tokenizer)? = nil,
+        maxFastForwardTokens: Int? = nil
     ) throws {
         self.tokenizer = tokenizer
         self.vocabSize = Int32(tokenizer.vocabSize)
@@ -386,6 +395,7 @@ public final class GrammarConstraint: @unchecked Sendable {
         self.bitmaskWords = max(0, words)
         self.fastForward = fastForward
         self.hostTokenizer = hostTokenizer
+        self.maxFastForwardTokens = maxFastForwardTokens
 
         var compilerPtr: OpaquePointer?
         let compilerStatus = xg_grammar_compiler_new(tokenizer.pointer, &compilerPtr)
@@ -462,11 +472,13 @@ public final class GrammarConstraint: @unchecked Sendable {
     ///     `what()` text in the payload.
     ///   - fastForward: Same semantics as the `jsonSchema:` init.
     ///   - hostTokenizer: Same semantics as the `jsonSchema:` init.
+    ///   - maxFastForwardTokens: Same semantics as the `jsonSchema:` init.
     public init(
         tokenizer: GrammarTokenizer,
         structuralTag: String,
         fastForward: Bool = false,
-        hostTokenizer: (any Tokenizer)? = nil
+        hostTokenizer: (any Tokenizer)? = nil,
+        maxFastForwardTokens: Int? = nil
     ) throws {
         self.tokenizer = tokenizer
         self.vocabSize = Int32(tokenizer.vocabSize)
@@ -474,6 +486,7 @@ public final class GrammarConstraint: @unchecked Sendable {
         self.bitmaskWords = max(0, words)
         self.fastForward = fastForward
         self.hostTokenizer = hostTokenizer
+        self.maxFastForwardTokens = maxFastForwardTokens
 
         var compilerPtr: OpaquePointer?
         let compilerStatus = xg_grammar_compiler_new(tokenizer.pointer, &compilerPtr)
@@ -540,6 +553,7 @@ public final class GrammarConstraint: @unchecked Sendable {
         self.bitmaskWords = parent.bitmaskWords
         self.fastForward = parent.fastForward
         self.hostTokenizer = parent.hostTokenizer
+        self.maxFastForwardTokens = parent.maxFastForwardTokens
         self.ownsCompiledResources = false
         self.forkParent = parent
     }
@@ -737,6 +751,9 @@ public final class GrammarConstraint: @unchecked Sendable {
             } else {
                 break
             }
+        }
+        if let maxFastForwardTokens {
+            safeCount = min(safeCount, max(0, maxFastForwardTokens))
         }
         guard safeCount > 0 else { return [] }
 
