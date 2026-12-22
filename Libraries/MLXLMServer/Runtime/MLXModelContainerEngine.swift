@@ -457,7 +457,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         let kvBits = parameters.kvBits.map(String.init) ?? "none"
         let kvScheme = parameters.kvScheme ?? "default"
         let maxKV = parameters.maxKVSize.map(String.init) ?? "unbounded"
-        return "\(modelID)|kv=\(kvBits):\(parameters.kvGroupSize):\(parameters.quantizedKVStart):\(kvScheme):\(maxKV)"
+        return
+            "\(modelID)|kv=\(kvBits):\(parameters.kvGroupSize):\(parameters.quantizedKVStart):\(kvScheme):\(maxKV)"
     }
 
     private static func commonPrefixLength(_ lhs: [Int], _ rhs: [Int]) -> Int {
@@ -565,7 +566,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                     for checkpoint in checkpoints where checkpoint.length > cursor {
                         try Task.checkCancellation()
                         let slice = LMInput(
-                            tokens: preparedInput.text.tokens[.ellipsis, cursor ..< checkpoint.length]
+                            tokens: preparedInput.text.tokens[
+                                .ellipsis, cursor ..< checkpoint.length]
                         )
                         switch try context.model.prepare(
                             slice, cache: cache, state: activeState, prefill: parameters.prefill)
@@ -630,8 +632,11 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         }
     }
 
-    func prepareUserInput(for request: OpenAIChatCompletionRequest) throws -> sending UserInput {
-        let context = try Self.chatTemplateContext(for: request)
+    func prepareUserInput(
+        for request: OpenAIChatCompletionRequest,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> sending UserInput {
+        let context = try Self.chatTemplateContext(for: request, environment: environment)
         let tools = request.tools?.map { $0.toolSpec() }
         if supportsVision {
             let images = try MLXServerMediaDecoder.imagesByMessage(request.messages)
@@ -697,9 +702,10 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     /// (0/2 valid, 146 s); with thinking disabled it was 2/2 valid in under 2 s.
     /// Guided requests therefore always render the template without thinking.
     static func chatTemplateContext(
-        for request: OpenAIChatCompletionRequest
+        for request: OpenAIChatCompletionRequest,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> [String: any Sendable]? {
-        try effectiveReasoningEffort(for: request).map {
+        try effectiveReasoningEffort(for: request, environment: environment).map {
             ["enable_thinking": $0 != "none", "reasoning_effort": $0]
         }
     }
@@ -709,11 +715,19 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     /// explicit `chat_template_kwargs.enable_thinking == false` suppresses
     /// `<think>`. Throws for an invalid effort or unsupported control.
     static func effectiveReasoningEffort(
-        for request: OpenAIChatCompletionRequest
+        for request: OpenAIChatCompletionRequest,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> String? {
         let effort = try reasoningEffort(for: request)
         if request.responseFormat?.requiresJSONOutput == true { return "none" }
         if request.chatTemplateKwargs?.enableThinking == false { return "none" }
+        // A tiny explicit output cap leaves no room to think and still answer.
+        if let maxTokens = request.maxTokens,
+            ReasoningWindowPolicy.isEnabled(environment: environment),
+            maxTokens < ReasoningWindowPolicy.minOutputTokensForReasoning(environment: environment)
+        {
+            return "none"
+        }
         return effort
     }
 
@@ -760,7 +774,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     ) -> ReasoningEventEmitter {
         let tail = tokenizer.decode(tokenIds: promptTail, skipSpecialTokens: false)
         return ReasoningEventEmitter(
-            config: config, primedInside: ReasoningEventEmitter.promptEndsInsideReasoning(
+            config: config,
+            primedInside: ReasoningEventEmitter.promptEndsInsideReasoning(
                 renderedPromptTail: tail, config: config))
     }
 
@@ -865,7 +880,8 @@ public enum MLXServerModelLoader {
         configuration: ModelConfiguration,
         toolCallParser: String?,
         modelType: String?,
-        preferCBv2Text: Bool = false
+        preferCBv2Text: Bool = false,
+        chatTemplateOverride: String? = nil
     ) async throws -> (model: ModelContainer, supportsVision: Bool, modelDirectory: URL) {
         var resolved = try await MLXLMCommon.resolve(
             configuration: configuration, from: #hubDownloader(), useLatest: false,
@@ -899,7 +915,11 @@ public enum MLXServerModelLoader {
             preferCBv2Text && llmRegistered
             && ["qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe"].contains(normalizedKind)
         let useVLM = vlmRegistered && !preferLLMForCBv2 && (kind.hasVisionConfig || !llmRegistered)
-        let tokenizerLoader = #huggingFaceTokenizerLoader()
+        let baseTokenizerLoader: any MLXLMCommon.TokenizerLoader = #huggingFaceTokenizerLoader()
+        let tokenizerLoader: any MLXLMCommon.TokenizerLoader =
+            chatTemplateOverride.map {
+                ChatTemplateOverridingTokenizerLoader(base: baseTokenizerLoader, chatTemplate: $0)
+            } ?? baseTokenizerLoader
         if useVLM {
             let context = try await VLMModelFactory.shared._load(
                 configuration: resolved, tokenizerLoader: tokenizerLoader)

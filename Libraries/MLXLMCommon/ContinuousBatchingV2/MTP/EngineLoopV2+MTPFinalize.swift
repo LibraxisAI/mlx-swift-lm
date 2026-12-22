@@ -507,8 +507,11 @@ extension EngineLoopV2 {
                     finishReason = .length
                     break
                 }
+                // Leave the remaining verified suffix uncommitted once the
+                // next token belongs to the ordinary finisher path.
+                if rec.reasoningWindowState?.pendingOverride != nil { break }
             }
-            if finishReason == nil && outcome.nonFiniteAfterPrefix {
+            if finishReason == nil && outcome.nonFiniteAfterPrefix && kept.count == emitted.count {
                 finishReason = CBv2NonFiniteLogits.finishReason
             }
 

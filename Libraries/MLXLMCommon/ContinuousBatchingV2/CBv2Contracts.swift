@@ -134,6 +134,8 @@ public struct CBv2Request: Sendable {
     public var tokenConstraint: (any CBv2TokenConstraint)?
     /// Optional reasoning-only output budget; nil preserves ordinary decoding.
     public var reasoningBudget: CBv2ReasoningBudget? = nil
+    /// Optional soft reasoning window; nil preserves ordinary decoding.
+    public var reasoningWindow: CBv2ReasoningWindow? = nil
     /// Coordinator-observed length, in tokens, of the prefix other prompts
     /// share with this one; nil without a hint, 0 for a fleet-novel prompt.
     /// Historical checkpoint retention keeps the stride-aligned boundary at
@@ -1105,6 +1107,10 @@ final class CBv2RequestTimingBox: Sendable {
 }
 
 public struct CBv2Usage: Sendable {
+    /// True once the engine committed the first finisher token.
+    public var reasoningFinisherTriggered: Bool = false
+    /// Effective soft reasoning window attached to the request.
+    public var reasoningWindowTokens: Int? = nil
     public var promptTokens: Int
     public var completionTokens: Int
     /// Engine per-request timing (defaulted; folded in at `finishRequest`).

@@ -188,8 +188,11 @@ public enum MLXServerApplication {
                         request: chatRequest, frameGenerationErrors: true)
                     return sseResponse(frames)
                 }
-                return try jsonResponse(
-                    try await service.createChatCompletion(request: chatRequest))
+                let completion = try await service.createChatCompletion(request: chatRequest)
+                return reasoningWindowHeaders(
+                    try jsonResponse(completion),
+                    finisherTriggered: completion.usage.reasoningFinisherTriggered,
+                    windowTokens: completion.usage.reasoningWindowTokens)
             }
 
         router.post("/v1/chat/completions", use: handler)
@@ -246,7 +249,12 @@ public enum MLXServerApplication {
                     let frames = try await service.streamResponseFrames(request: responseRequest)
                     return sseResponse(frames)
                 }
-                return try jsonResponse(try await service.createResponse(request: responseRequest))
+                let response = try await service.createResponse(request: responseRequest)
+                return reasoningWindowHeaders(
+                    try jsonResponse(response),
+                    finisherTriggered: response.usage?.outputTokensDetails
+                        .reasoningFinisherTriggered == true,
+                    windowTokens: response.usage?.reasoningWindowTokens)
             }
 
         router.post("/v1/responses", use: create)
@@ -593,6 +601,21 @@ private func jsonResponse<T: Encodable>(
         headers: [.contentType: "application/json"],
         body: .init(byteBuffer: ByteBuffer(bytes: data))
     )
+}
+
+/// Non-streaming soft reasoning window observability. SSE headers leave
+/// before the finisher can run, so streams carry the flag in usage only.
+private func reasoningWindowHeaders(
+    _ response: Response, finisherTriggered: Bool, windowTokens: Int?
+) -> Response {
+    var response = response
+    if finisherTriggered, let name = HTTPFields.Element.Name("X-Libraxis-Reasoning-Finisher") {
+        response.headers[name] = "triggered"
+    }
+    if let windowTokens, let name = HTTPFields.Element.Name("X-Libraxis-Reasoning-Window") {
+        response.headers[name] = String(windowTokens)
+    }
+    return response
 }
 
 private func textResponse(_ text: String, contentType: String) -> Response {

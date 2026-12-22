@@ -1364,6 +1364,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     }
 
     private func validateRequest(_ request: CBv2Request) throws {
+        if request.reasoningWindow != nil,
+            request.tokenConstraint != nil || request.reasoningBudget != nil
+        {
+            throw CBv2ReasoningBudgetError.unsupported
+        }
         if request.reasoningBudget != nil {
             guard supportsReasoningBudgets, request.tokenConstraint == nil else {
                 throw CBv2ReasoningBudgetError.unsupported

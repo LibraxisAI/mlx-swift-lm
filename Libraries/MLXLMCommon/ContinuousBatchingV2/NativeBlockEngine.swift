@@ -195,6 +195,9 @@ public final class CBv2NativeBlockEngine: CBv2Engine, @unchecked Sendable {
         events: AsyncStream<CBv2Event>, retirement: CBv2RequestRetirement
     ) {
         guard request.reasoningBudget == nil else { throw CBv2ReasoningBudgetError.unsupported }
+        guard request.reasoningWindow == nil else {
+            throw CBv2NativeBlockError.unsupportedRequest("reasoning window")
+        }
         guard !request.promptTokens.isEmpty, request.maxTokens > 0,
             request.stopStrings.allSatisfy({ !$0.isEmpty })
         else {

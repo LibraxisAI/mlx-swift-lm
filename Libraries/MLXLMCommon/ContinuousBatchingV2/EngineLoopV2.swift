@@ -3196,6 +3196,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             ids.allSatisfy({ kvStates[$0] != nil }),
             // Thought counts require the preceding token to be confirmed first.
             ids.allSatisfy({ scheduler.record(for: $0)?.request.reasoningBudget == nil }),
+            ids.allSatisfy({ scheduler.record(for: $0)?.reasoningWindowTailActive != true }),
             // Constraint state advances from the host-confirmed token. A
             // constrained row chains only when both its constraint and the
             // sampler opt in: N+1 is then masked speculatively and redrawn
@@ -4105,37 +4106,40 @@ public final class EngineLoopV2: @unchecked Sendable {
             finishAttentionMetadata(metadata, caches: caches, succeeded: forwardSucceeded)
             finishAttentionPacket(packet, caches: caches, succeeded: forwardSucceeded)
         }
-        let (forward, hidden): (
+        let (forward, hidden):
             (
-                logits: MLXArray, recurrent: [CBv2RequestID: CBv2RecurrentStateEvaluation],
-                innerState: [MLXArray]
-            ),
-            MLXArray?
-        ) = try CBv2PositionState.withCanonicalDecodePositions(
-            states: ids.map { scheduler.record(for: $0)?.request.positionState },
-            cacheOffsets: rowStates.map(Self.positionOffset)
-        ) { positionIds in
-            if returnsHidden {
-                guard let recurrentModel = mtp?.model as? any CBv2RecurrentMTPSteppableModel else {
-                    preconditionFailure(
-                        "CBv2 ordinary MTP history requires the recurrent hidden seam")
+                (
+                    logits: MLXArray, recurrent: [CBv2RequestID: CBv2RecurrentStateEvaluation],
+                    innerState: [MLXArray]
+                ),
+                MLXArray?
+            ) = try CBv2PositionState.withCanonicalDecodePositions(
+                states: ids.map { scheduler.record(for: $0)?.request.positionState },
+                cacheOffsets: rowStates.map(Self.positionOffset)
+            ) { positionIds in
+                if returnsHidden {
+                    guard let recurrentModel = mtp?.model as? any CBv2RecurrentMTPSteppableModel
+                    else {
+                        preconditionFailure(
+                            "CBv2 ordinary MTP history requires the recurrent hidden seam")
+                    }
+                    let captured = try mtpRecurrentForwardWithHidden(
+                        ids: ids, tokens: tokens, caches: caches, positionIds: positionIds,
+                        phase: phase, model: recurrentModel)
+                    return (
+                        (
+                            captured.logits,
+                            Dictionary(uniqueKeysWithValues: zip(ids, captured.evaluations)),
+                            captured.innerState
+                        ),
+                        captured.lastHidden
+                    )
                 }
-                let captured = try mtpRecurrentForwardWithHidden(
-                    ids: ids, tokens: tokens, caches: caches, positionIds: positionIds,
-                    phase: phase, model: recurrentModel)
-                return (
-                    (
-                        captured.logits,
-                        Dictionary(uniqueKeysWithValues: zip(ids, captured.evaluations)),
-                        captured.innerState
-                    ),
-                    captured.lastHidden
+                let plain = try targetForward(
+                    tokens: tokens, caches: caches, ids: ids, positionIds: positionIds, phase: phase
                 )
+                return (plain, nil)
             }
-            let plain = try targetForward(
-                tokens: tokens, caches: caches, ids: ids, positionIds: positionIds, phase: phase)
-            return (plain, nil)
-        }
         forwardSucceeded = true
         return (
             forward.logits[0..., -1, 0...],
@@ -5481,8 +5485,17 @@ public final class EngineLoopV2: @unchecked Sendable {
         defer { finalizeClockNanos = 0 }
         let tokenProducingRows = step.tokenProducingRows
         step.nonFiniteFailures = Set(nonFiniteIndices.map { step.sampledRows[$0] })
+        var committedTokens = host.map(Int.init)
+        var overriddenIDs: [CBv2RequestID] = []
+        for (index, id) in step.sampledRows.enumerated()
+        where !step.discard.contains(id) && !nonFiniteIndices.contains(index) {
+            if let token = scheduler.record(for: id)?.reasoningWindowState?.pendingOverride {
+                committedTokens[index] = token
+                overriddenIDs.append(id)
+            }
+        }
         if !step.sampledRows.isEmpty {
-            var tokens = host.map(Int.init)
+            var tokens = committedTokens
             var ids = step.sampledRows
             if grammarMTPEnabled, !nonFiniteIndices.isEmpty {
                 // Opted-in rows can seed or fall back to ordinary decoding.
@@ -5560,7 +5573,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                     segment.gathered, sampledTokens: sampledTokens,
                     topLogprobsPerRow: segment.topLogprobsPerRow)
                 for (row, logprob) in zip(segment.rows, assembled) {
-                    if let logprob { logprobsByID[row] = logprob }
+                    if let logprob, !overriddenIDs.contains(row) { logprobsByID[row] = logprob }
                 }
             }
         }
@@ -5593,7 +5606,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             finalizedPlainWork = true
             finalizedPlainRowCount += 1
-            let token = Int(host[i])
+            let token = committedTokens[i]
             for packet in step.logitDiagnostics where packet.requestID == id {
                 packet.seedToken = rec.tokens.last
                 packet.reconcile(accepted: 0, confirmed: 1, drafts: [], targets: [token])
@@ -5717,6 +5730,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             } else if rec.generatedTokenCount >= rec.request.maxTokens {
                 finishPlainRow(id, reason: .length)
             }
+        }
+
+        if !overriddenIDs.isEmpty {
+            sampler.mtpRoundDidCommit(requestIDs: overriddenIDs)
         }
 
         // Ordinary decode rows feed persistent MTP history from their
@@ -6033,7 +6050,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         prefixUsageByID[id]?.boundarySplits = rec.prefixReplayBoundarySplits
         var usage = takePrefixUsage(
             requestID: id, promptTokens: rec.request.promptTokens.count,
-            completionTokens: rec.generatedTokenCount)
+            completionTokens: rec.generatedTokenCount, record: rec)
         if rec.timing.promptComputedNanos == 0,
             let observe = rec.request.onPrefillCompleted,
             let step = inFlight,
@@ -6497,29 +6514,31 @@ public final class EngineLoopV2: @unchecked Sendable {
         guard let observe = rec.request.onPrefillCompleted else { return }
         var usage = prefixUsage(
             requestID: rec.id, promptTokens: rec.request.promptTokens.count,
-            completionTokens: 0)
+            completionTokens: 0, record: rec)
         usage.prefixCacheBoundarySplits = rec.prefixReplayBoundarySplits
         usage.timing = rec.timing
         observe(usage)
     }
 
     private func takePrefixUsage(
-        requestID: CBv2RequestID, promptTokens: Int, completionTokens: Int
+        requestID: CBv2RequestID, promptTokens: Int, completionTokens: Int,
+        record: CBv2ScheduledRequest? = nil
     ) -> CBv2Usage {
         let usage = prefixUsage(
             requestID: requestID, promptTokens: promptTokens,
-            completionTokens: completionTokens)
+            completionTokens: completionTokens, record: record)
         prefixUsageByID.removeValue(forKey: requestID)
         prefixHitTokens.removeValue(forKey: requestID)
         return usage
     }
 
     private func prefixUsage(
-        requestID: CBv2RequestID, promptTokens: Int, completionTokens: Int
+        requestID: CBv2RequestID, promptTokens: Int, completionTokens: Int,
+        record: CBv2ScheduledRequest?
     ) -> CBv2Usage {
         let prefix = prefixUsageByID[requestID] ?? .disabled
         let saved = prefixHitTokens[requestID] ?? prefix.prefillTokensSaved
-        return CBv2Usage(
+        var usage = CBv2Usage(
             promptTokens: promptTokens, completionTokens: completionTokens,
             prefixCacheHitTokens: saved,
             prefixCacheOutcome: prefix.outcome,
@@ -6529,6 +6548,9 @@ public final class EngineLoopV2: @unchecked Sendable {
             prefixCacheStrategy: prefix.strategy,
             prefixCacheReplayTokens: prefix.replayTokens,
             prefixCacheBoundarySplits: prefix.boundarySplits)
+        usage.reasoningFinisherTriggered = record?.reasoningWindowState?.finisherTriggered ?? false
+        usage.reasoningWindowTokens = record?.request.reasoningWindow?.softWindowTokens
+        return usage
     }
 
     private func releaseDonationStateOnEngineQueue(_ state: [CBv2SequenceKV?]) {

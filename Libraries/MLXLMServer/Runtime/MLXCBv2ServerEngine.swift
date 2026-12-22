@@ -15,6 +15,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     private let prefixCacheEnabled: Bool
     private let supportsCausalVision: Bool
     private let outputLimitEnvironment: [String: String]
+    private let reasoningWindowEnvironment: [String: String]
     private let requestIDs = RequestIDs()
     private let qwen4Witness: @Sendable () -> Qwen4WitnessWire
     public let engineCapabilities: ServerEngineCapabilities?
@@ -40,6 +41,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         self.prefixCacheEnabled = enablePrefixCache
         self.outputLimitEnvironment = environment.filter {
             $0.key == "MLX_SERVER_DEFAULT_MAX_OUTPUT_TOKENS"
+        }
+        self.reasoningWindowEnvironment = environment.filter {
+            $0.key.hasPrefix("MLX_SERVER_REASONING_")
         }
         if let maxConcurrency, maxConcurrency <= 0 {
             throw MLXServerCLIError.invalidPositiveInteger(
@@ -418,8 +422,11 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
 
         try await fallback.validateToolParserOverride(for: request)
-        let userInput = try fallback.prepareUserInput(for: request)
-        let effort = try MLXModelContainerEngine.effectiveReasoningEffort(for: request)
+        let windowEnvironment = reasoningWindowEnvironment
+        let userInput = try fallback.prepareUserInput(
+            for: request, environment: windowEnvironment)
+        let effort = try MLXModelContainerEngine.effectiveReasoningEffort(
+            for: request, environment: windowEnvironment)
         let guided = fallback.guided
         let modelLimits = fallback.modelLimits
         let environment = outputLimitEnvironment
@@ -432,9 +439,24 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             let promptTokens = input.text.tokens.asArray(Int.self)
             try MLXLMServer.validateContext(
                 modelLimits, promptTokens: promptTokens.count, requestedOutput: request.maxTokens)
-            let defaultOutputLimit = MLXLMServer.resolvedOutputTokenLimit(
+            var defaultOutputLimit = MLXLMServer.resolvedOutputTokenLimit(
                 nil, modelLimits: modelLimits, promptTokenCount: promptTokens.count,
                 environment: environment)
+            // An omitted budget keeps room for the requested tier plus its answer.
+            if request.maxTokens == nil, let current = defaultOutputLimit,
+                ReasoningWindowPolicy.isEnabled(environment: windowEnvironment),
+                let effort,
+                let tier = ReasoningWindowPolicy.tierTokens(
+                    effort: effort, environment: windowEnvironment)
+            {
+                let windowFloor =
+                    tier + ReasoningWindowPolicy.answerReserve(maxTokens: tier + 4096)
+                let remaining = modelLimits.contextWindow.map {
+                    max(0, $0 - promptTokens.count)
+                }
+                defaultOutputLimit = max(
+                    current, remaining.map { min(windowFloor, $0) } ?? windowFloor)
+            }
             let fits: (Int, Int) -> Bool = { limit, concurrentRequests in
                 (try? engine.requireRequestCanEverFit(
                     promptTokenCount: promptTokens.count, maxTokens: limit,
@@ -485,6 +507,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     stopStrings: [],
                     tokenConstraint: constraint,
                     reasoningBudget: nil,
+                    reasoningWindow: nil,
                     reasoningConfig: nil,
                     reasoningTokenConfig: nil,
                     toolFormat: format,
@@ -500,12 +523,17 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 stopTokens: stopTokens,
                 stopStrings: stopStrings,
                 tokenConstraint: nil,
-                reasoningBudget: Self.reasoningBudget(
+                reasoningBudget: nil,
+                reasoningWindow: ReasoningWindowPolicy.window(
                     effort: effort,
-                    configuration: context.configuration,
+                    family: ReasoningWindowPolicy.family(
+                        model: context.model, configuration: context.configuration,
+                        reasoningParser: request.reasoningParser),
                     tokenizer: context.tokenizer,
                     promptTokens: promptTokens,
-                    maxTokens: maxTokens),
+                    maxTokens: maxTokens,
+                    stopTokens: stopTokens,
+                    environment: windowEnvironment),
                 reasoningConfig: MLXModelContainerEngine.taggedReasoningConfig(
                     for: request.reasoningParser, configuration: context.configuration),
                 reasoningTokenConfig: Self.reasoningUsageConfig(
@@ -527,6 +555,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             multimodal: prepared.multimodal,
             tokenConstraint: prepared.tokenConstraint)
         cbv2Request.reasoningBudget = prepared.reasoningBudget
+        cbv2Request.reasoningWindow = prepared.reasoningWindow
         let events: AsyncStream<CBv2Event>
         do {
             events = try engine.submit(cbv2Request)
@@ -905,68 +934,12 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             logitBias: bias)
     }
 
-    private static func reasoningBudget(
-        effort: String?,
-        configuration: ModelConfiguration,
-        tokenizer: any Tokenizer,
-        promptTokens: [Int],
-        maxTokens: Int
-    ) -> CBv2ReasoningBudget? {
-        guard let effort, effort != "none", maxTokens > 2,
-            let reasoning = configuration.reasoningConfig,
-            let open = atomicTokenID(reasoning.startDelimiter, tokenizer: tokenizer),
-            let close = atomicTokenID(reasoning.endDelimiter, tokenizer: tokenizer), open != close
-        else { return nil }
-        let environment = ProcessInfo.processInfo.environment
-        let requested: Int
-        switch effort {
-        case "minimal":
-            requested = Self.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_MINIMAL", default: 64, environment: environment)
-        case "low":
-            requested = Self.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_LOW", default: 256, environment: environment)
-        case "medium":
-            requested = Self.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_MEDIUM", default: 512, environment: environment)
-        case "high":
-            requested = Self.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_HIGH", default: 1024, environment: environment)
-        case "xhigh":
-            requested = Self.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_XHIGH", default: 2048, environment: environment)
-        case "max":
-            requested = Self.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_MAX", default: 4096, environment: environment)
-        default: return nil
-        }
-        let tail = tokenizer.decode(
-            tokenIds: Array(promptTokens.suffix(64)), skipSpecialTokens: false)
-        let startsInsideThought = ReasoningEventEmitter.promptEndsInsideReasoning(
-            renderedPromptTail: tail, config: reasoning)
-        return try? CBv2ReasoningBudget(
-            maximumTokens: min(requested, maxTokens - 2),
-            openTokenID: open,
-            closeTokenID: close,
-            startsInsideThought: startsInsideThought)
-    }
-
     static func reasoningUsageConfig(
         for model: any LanguageModel, configured: ReasoningConfig?
     ) -> ReasoningConfig? {
         if let configured { return configured }
         // Qwen4 uses these tags without declaring a hard-budget protocol.
         return model is any Qwen4ExpMTPTargeting ? QwenReasoningProtocol.tagged : nil
-    }
-
-    /// Env-overridable reasoning token budgets for CBv2 hard caps.
-    static func envBudget(
-        _ key: String, default defaultValue: Int, environment: [String: String]
-    ) -> Int {
-        guard let raw = environment[key], let value = Int(raw), value > 0 else {
-            return defaultValue
-        }
-        return value
     }
 
     static func resolvedStopTokens(
@@ -1015,7 +988,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             finished >= usage.timing.promptComputedNanos
             ? finished - usage.timing.promptComputedNanos
             : 0
-        return .init(
+        var info = ServerGenerationInfo(
             promptTokens: usage.promptTokens,
             completionTokens: usage.completionTokens,
             promptTime: Double(promptNanos) / 1_000_000_000,
@@ -1023,6 +996,9 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             stopReason: reason == .length ? "length" : "stop",
             cachedPromptTokens: usage.prefixCachePrefillTokensSaved,
             reasoningTokens: reasoningTokens)
+        info.reasoningFinisherTriggered = usage.reasoningFinisherTriggered
+        info.reasoningWindowTokens = usage.reasoningWindowTokens
+        return info
     }
 
     struct ReasoningTokenCounter {
@@ -1179,6 +1155,7 @@ extension MLXCBv2ServerEngine {
         let stopStrings: [String]
         let tokenConstraint: (any CBv2TokenConstraint)?
         let reasoningBudget: CBv2ReasoningBudget?
+        let reasoningWindow: CBv2ReasoningWindow?
         let reasoningConfig: ReasoningConfig?
         let reasoningTokenConfig: ReasoningConfig?
         let toolFormat: ToolCallFormat

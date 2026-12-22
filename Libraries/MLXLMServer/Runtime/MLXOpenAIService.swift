@@ -254,9 +254,6 @@ public struct MLXOpenAIService: Sendable {
                 var reasoningParser = StreamingReasoningParser(
                     format: chatReasoningParser(for: request)
                 )
-                let reasoningBudget = Self.reasoningTokenBudget(
-                    effort: request.reasoning?.effort)
-                var streamedReasoning = ""
                 do {
                     continuation.yield(
                         try ServerSentEventEncoder.encode(
@@ -282,9 +279,6 @@ public struct MLXOpenAIService: Sendable {
                     )
 
                     func emitParsed(_ parsed: ParsedReasoning) throws {
-                        if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
-                            streamedReasoning += reasoning
-                        }
                         let content = parsed.content.isEmpty ? nil : parsed.content
                         guard content != nil || parsed.reasoningContent != nil else { return }
                         if let content { structuredContent?.append(content) }
@@ -344,66 +338,69 @@ public struct MLXOpenAIService: Sendable {
                             continue
                         case .output(let event):
                             switch event {
-                        case .logprobs(let entries):
-                            logprobs.append(entries)
-                        case .content(let text):
-                            for parsed in reasoningParser.parse(text) {
+                            case .logprobs(let entries):
+                                logprobs.append(entries)
+                            case .content(let text):
+                                for parsed in reasoningParser.parse(text) {
+                                    try emitParsed(parsed)
+                                }
+                            case .parsed(let parsed):
                                 try emitParsed(parsed)
-                            }
-                        case .parsed(let parsed):
-                            try emitParsed(parsed)
-                        case .toolCall(let toolCall):
-                            if request.parallelToolCalls == false,
-                                nextToolCallIndex > 0
-                            {
-                                throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
-                            }
-                            finishReason = "tool_calls"
-                            let openAIToolCall = try OpenAIToolCall(
-                                toolCall: toolCall,
-                                id: idProvider("call"),
-                                index: nextToolCallIndex
-                            )
-                            nextToolCallIndex += 1
-                            try emitToolCall(OpenAIToolCallDelta(openAIToolCall))
-                        case .toolCallDelta(let delta):
-                            if let name = delta.name {
+                            case .toolCall(let toolCall):
                                 if request.parallelToolCalls == false,
                                     nextToolCallIndex > 0
                                 {
                                     throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
                                 }
                                 finishReason = "tool_calls"
-                                streamedToolCallIndices[delta.index] = nextToolCallIndex
-                                openStreamedToolCalls.insert(delta.index)
-                                try emitToolCall(
-                                    .init(
-                                        index: nextToolCallIndex, id: idProvider("call"),
-                                        type: "function",
-                                        function: .init(name: name, arguments: delta.arguments)))
+                                let openAIToolCall = try OpenAIToolCall(
+                                    toolCall: toolCall,
+                                    id: idProvider("call"),
+                                    index: nextToolCallIndex
+                                )
                                 nextToolCallIndex += 1
-                            } else if let wireIndex = streamedToolCallIndices[delta.index],
-                                !delta.arguments.isEmpty
-                            {
-                                try emitToolCall(
-                                    .init(
-                                        index: wireIndex,
-                                        function: .init(arguments: delta.arguments)))
-                            }
-                            if delta.completed != nil {
-                                openStreamedToolCalls.remove(delta.index)
-                            }
-                        case .info(let info):
-                            usage = .init(
-                                promptTokens: info.promptTokens,
-                                completionTokens: info.completionTokens,
-                                cachedPromptTokens: info.cachedPromptTokens
-                            )
-                            // A call cut off by the token limit keeps the
-                            // engine's reason ("length"), as in OpenAI streams.
-                            if finishReason != "tool_calls" || !openStreamedToolCalls.isEmpty {
-                                finishReason = info.stopReason
-                            }
+                                try emitToolCall(OpenAIToolCallDelta(openAIToolCall))
+                            case .toolCallDelta(let delta):
+                                if let name = delta.name {
+                                    if request.parallelToolCalls == false,
+                                        nextToolCallIndex > 0
+                                    {
+                                        throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
+                                    }
+                                    finishReason = "tool_calls"
+                                    streamedToolCallIndices[delta.index] = nextToolCallIndex
+                                    openStreamedToolCalls.insert(delta.index)
+                                    try emitToolCall(
+                                        .init(
+                                            index: nextToolCallIndex, id: idProvider("call"),
+                                            type: "function",
+                                            function: .init(name: name, arguments: delta.arguments))
+                                    )
+                                    nextToolCallIndex += 1
+                                } else if let wireIndex = streamedToolCallIndices[delta.index],
+                                    !delta.arguments.isEmpty
+                                {
+                                    try emitToolCall(
+                                        .init(
+                                            index: wireIndex,
+                                            function: .init(arguments: delta.arguments)))
+                                }
+                                if delta.completed != nil {
+                                    openStreamedToolCalls.remove(delta.index)
+                                }
+                            case .info(let info):
+                                usage = .init(
+                                    promptTokens: info.promptTokens,
+                                    completionTokens: info.completionTokens,
+                                    cachedPromptTokens: info.cachedPromptTokens,
+                                    reasoningTokens: info.reasoningTokens,
+                                    reasoningFinisherTriggered: info.reasoningFinisherTriggered
+                                )
+                                // A call cut off by the token limit keeps the
+                                // engine's reason ("length"), as in OpenAI streams.
+                                if finishReason != "tool_calls" || !openStreamedToolCalls.isEmpty {
+                                    finishReason = info.stopReason
+                                }
                             }
                         }
                     }
@@ -505,8 +502,6 @@ public struct MLXOpenAIService: Sendable {
                 var guardStopReason: MLXServerGenerationGuard.StopReason?
                 var streamedReasoning = ""
                 var sentFrames = 0
-                let reasoningBudget = Self.reasoningTokenBudget(
-                    effort: request.reasoning?.effort)
 
                 func emit(_ frames: [String]) {
                     sentFrames += frames.count
@@ -746,9 +741,6 @@ public struct MLXOpenAIService: Sendable {
             engine: activeEngine, request: generationRequest)
         defer { generation.cancel() }
         var output = CollectedChatOutput()
-        let reasoningBudget = Self.reasoningTokenBudget(effort: request.reasoning?.effort)
-        var budgetParser = StreamingReasoningParser(format: chatReasoningParser(for: request))
-        var budgetReasoning = ""
 
         for try await guardedEvent in generation.events {
             try Task.checkCancellation()
@@ -763,11 +755,6 @@ public struct MLXOpenAIService: Sendable {
                     output.logprobs.append(entries)
                 case .content(let text):
                     output.content += text
-                    for parsed in budgetParser.parse(text) {
-                        if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
-                            budgetReasoning += reasoning
-                        }
-                    }
                 case .parsed(let parsed):
                     output.hasNativeChannels = true
                     output.content += parsed.content
@@ -798,8 +785,11 @@ public struct MLXOpenAIService: Sendable {
                     output.usage = .init(
                         promptTokens: info.promptTokens,
                         completionTokens: info.completionTokens,
-                        cachedPromptTokens: info.cachedPromptTokens
+                        cachedPromptTokens: info.cachedPromptTokens,
+                        reasoningTokens: info.reasoningTokens,
+                        reasoningFinisherTriggered: info.reasoningFinisherTriggered
                     )
+                    output.usage?.reasoningWindowTokens = info.reasoningWindowTokens
                     output.reasoningTokens = info.reasoningTokens
                     if output.finishReason != "tool_calls" {
                         output.finishReason = info.stopReason
@@ -908,12 +898,15 @@ public struct MLXOpenAIService: Sendable {
             output: outputItems,
             outputText: content,
             usage: output.usage.map {
-                OpenAIResponseUsage(
+                var usage = OpenAIResponseUsage(
                     inputTokens: $0.promptTokens,
                     outputTokens: $0.completionTokens,
                     cachedInputTokens: $0.promptTokensDetails?.cachedTokens,
-                    reasoningTokens: reasoningTokens
+                    reasoningTokens: reasoningTokens,
+                    reasoningFinisherTriggered: $0.reasoningFinisherTriggered
                 )
+                usage.reasoningWindowTokens = $0.reasoningWindowTokens
+                return usage
             },
             metadata: request.metadata,
             incompleteDetails: incomplete ? .init(reason: incompleteDetailReason) : nil
@@ -1004,31 +997,5 @@ public struct MLXOpenAIService: Sendable {
             return min(estimate, completionTokens)
         }
         return estimate
-    }
-
-    /// Soft reasoning token budget for `none` / `minimal` / `low`. Higher
-    /// efforts stay unbounded at this layer (engine hard budgets still apply).
-    static func reasoningTokenBudget(
-        effort: String?,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Int? {
-        switch effort?.lowercased() {
-        case "none":
-            return 0
-        case "minimal":
-            return MLXCBv2ServerEngine.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_MINIMAL", default: 64, environment: environment)
-        case "low":
-            return MLXCBv2ServerEngine.envBudget(
-                "MLX_SERVER_REASONING_BUDGET_LOW", default: 256, environment: environment)
-        default:
-            return nil
-        }
-    }
-
-    static func reasoningBudgetExceeded(text: String, budget: Int?) -> Bool {
-        guard let budget else { return false }
-        let estimate = estimatedReasoningTokens(from: text, completionTokens: 0) ?? 0
-        return estimate > budget
     }
 }

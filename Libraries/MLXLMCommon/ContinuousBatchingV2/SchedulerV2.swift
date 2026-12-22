@@ -66,6 +66,8 @@ public final class CBv2ScheduledRequest {
 
     /// Prompt + confirmed generated tokens.
     public internal(set) var tokens: [Int]
+    var reasoningWindowState: CBv2ReasoningWindowState?
+    var reasoningWindowTailActive: Bool { reasoningWindowState?.tailActive ?? false }
     /// Tokens fed through the model (optimistically advanced at plan time).
     public internal(set) var numComputedTokens: Int = 0
     /// Samples launched but not yet confirmed on the host.
@@ -120,6 +122,8 @@ public final class CBv2ScheduledRequest {
         self.submittedAt = submittedAt
         self.enqueuedNanos = enqueuedNanos
         self.tokens = request.promptTokens
+        self.reasoningWindowState = request.reasoningWindow.map(
+            CBv2ReasoningWindowState.init(window:))
         let (maximum, overflow) = request.promptTokens.count.addingReportingOverflow(
             max(1, request.maxTokens))
         self.fullSequenceCapacityTokens =
@@ -1097,6 +1101,12 @@ public final class SchedulerV2 {
     public func recordSampled(id: CBv2RequestID, token: Int) {
         guard let rec = byID[id] else { return }
         rec.tokens.append(token)
+        let tokens = rec.tokens
+        let promptCount = rec.request.promptTokens.count
+        rec.reasoningWindowState?.advance(token) {
+            let generated = max(0, tokens.count - promptCount)
+            return Array(tokens.suffix(min(generated, CBv2ReasoningWindow.classifierTailTokens)))
+        }
         rec.pendingSamples = max(0, rec.pendingSamples - 1)
     }
 

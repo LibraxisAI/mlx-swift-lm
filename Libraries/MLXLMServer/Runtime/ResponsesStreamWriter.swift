@@ -62,7 +62,8 @@ struct ResponsesStreamWriter {
         response.usage = .init(
             inputTokens: info.promptTokens, outputTokens: info.completionTokens,
             cachedInputTokens: info.cachedPromptTokens,
-            reasoningTokens: info.reasoningTokens)
+            reasoningTokens: info.reasoningTokens,
+            reasoningFinisherTriggered: info.reasoningFinisherTriggered)
         finishReason = info.stopReason
     }
 

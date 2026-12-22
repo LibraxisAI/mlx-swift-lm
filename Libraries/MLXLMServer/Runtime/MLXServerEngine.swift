@@ -75,6 +75,10 @@ public struct ServerGenerationInfo: Sendable, Equatable {
     public var cachedPromptTokens: Int?
     /// Request-owned reasoning token accounting; nil means the engine did not report it.
     public var reasoningTokens: Int?
+    /// True when a soft reasoning window committed its finisher.
+    public var reasoningFinisherTriggered: Bool = false
+    /// Effective soft reasoning window in tokens; nil when no window was attached.
+    public var reasoningWindowTokens: Int? = nil
 
     public init(
         promptTokens: Int,
