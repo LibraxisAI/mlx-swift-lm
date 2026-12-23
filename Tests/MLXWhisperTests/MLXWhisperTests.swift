@@ -114,9 +114,10 @@ struct MLXWhisperTests {
 
     @Test("Pure-Swift Slaney mel filterbank matches OpenAI mel_filters.npz when present")
     func slaneyMatchesPinnedNPZIfPresent() throws {
-        let cachedNPZ = URL(fileURLWithPath:
-            "/Users/polyversai/.cache/huggingface/hub/models--LibraxisAI--whisper-large-v3-turbo-mlx-q8/snapshots/eab9cd60acde7d1d8e295cf78170378ac66eb61a/mel_filters.npz"
-        )
+        guard let configuredDir = ProcessInfo.processInfo.environment["MLX_WHISPER_TEST_MODEL_DIR"],
+            !configuredDir.isEmpty
+        else { return }
+        let cachedNPZ = URL(fileURLWithPath: configuredDir).appendingPathComponent("mel_filters.npz")
         guard FileManager.default.fileExists(atPath: cachedNPZ.path) else { return }
 
         for nMels in [80, 128] {
@@ -134,9 +135,10 @@ struct MLXWhisperTests {
 
     @Test("Tokenizer loads tokenizer.json-only LibraxisAI bundle with exact v3 turbo IDs")
     func tokenizerLoadsLibraxisBundleIfPresent() throws {
-        let modelDir = URL(fileURLWithPath:
-            "/Users/polyversai/.cache/huggingface/hub/models--LibraxisAI--whisper-large-v3-turbo-mlx-q8/snapshots/eab9cd60acde7d1d8e295cf78170378ac66eb61a"
-        )
+        guard let configuredDir = ProcessInfo.processInfo.environment["MLX_WHISPER_TEST_MODEL_DIR"],
+            !configuredDir.isEmpty
+        else { return }
+        let modelDir = URL(fileURLWithPath: configuredDir)
         guard FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("tokenizer.json").path) else {
             return
         }

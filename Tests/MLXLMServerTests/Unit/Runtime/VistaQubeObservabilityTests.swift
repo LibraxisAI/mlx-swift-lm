@@ -14,7 +14,7 @@ extension UnitTests {
             #expect(MLXServer.prefixCacheAllowed(host: "127.0.0.1", apiKeyConfigured: false))
             #expect(MLXServer.prefixCacheAllowed(host: "::1", apiKeyConfigured: false))
             #expect(MLXServer.prefixCacheAllowed(host: "localhost", apiKeyConfigured: false))
-            #expect(MLXServer.prefixCacheAllowed(host: "100.75.30.90", apiKeyConfigured: false))
+            #expect(MLXServer.prefixCacheAllowed(host: "100.64.0.2", apiKeyConfigured: false))
             #expect(MLXServer.prefixCacheAllowed(host: "100.64.0.1", apiKeyConfigured: false))
             #expect(MLXServer.prefixCacheAllowed(host: "100.127.255.254", apiKeyConfigured: false))
             #expect(MLXServer.prefixCacheAllowed(host: "fd7a:115c:a1e0::1", apiKeyConfigured: false))

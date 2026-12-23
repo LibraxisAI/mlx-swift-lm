@@ -159,7 +159,7 @@ struct LibraxisEngineV1AcceptanceTests {
     func advertisedModelIDSanitizesLocalPaths() {
         #expect(
             MLXServer.advertisedModelID(
-                for: "/Users/polyversai/.cache/huggingface/hub/models--libraxisai--whisper-large-v3-mlx-q8/snapshots/5d93afbef880702ff2a7f102353b133068444990"
+                for: "/Users/tester/.cache/huggingface/hub/models--libraxisai--whisper-large-v3-mlx-q8/snapshots/5d93afbef880702ff2a7f102353b133068444990"
             ) == "libraxisai/whisper-large-v3-mlx-q8")
         #expect(
             MLXServer.advertisedModelID(for: "/tmp/local-whisper-model") == "local-whisper-model")
