@@ -139,7 +139,7 @@ struct TranscriptionEndpointTests {
                 #expect(response.status == .ok)
                 let payload = try JSONDecoder().decode(
                     OpenAITranscriptionJSONResponse.self, from: Data(buffer: response.body))
-                #expect(payload.text == "Cześć Maciej, testujemy Swift Whisper.")
+                #expect(payload.text == "Cześć, testujemy Swift Whisper.")
             }
 
             // verbose_json via /audio/transcriptions using "audio" alias
@@ -188,7 +188,7 @@ struct TranscriptionEndpointTests {
                 body: ByteBuffer(data: textBody)
             ) { response in
                 #expect(response.status == .ok)
-                #expect(String(buffer: response.body) == "Cześć Maciej, testujemy Swift Whisper.")
+                #expect(String(buffer: response.body) == "Cześć, testujemy Swift Whisper.")
             }
 
             // missing file returns 400
@@ -277,12 +277,12 @@ private actor StubWhisperEngine: MLXWhisperServerEngine {
     ) async throws -> OpenAITranscriptionResponse {
         OpenAITranscriptionResponse(
             responseFormat: request.responseFormat,
-            text: "Cześć Maciej, testujemy Swift Whisper.",
+            text: "Cześć, testujemy Swift Whisper.",
             language: request.language ?? "pl",
             duration: 4.25,
             segments: [
                 OpenAITranscriptionSegment(
-                    id: 0, start: 0.0, end: 4.25, text: "Cześć Maciej, testujemy Swift Whisper.")
+                    id: 0, start: 0.0, end: 4.25, text: "Cześć, testujemy Swift Whisper.")
             ],
             usage: OpenAITranscriptionUsage(
                 elapsedSeconds: 0.21,
