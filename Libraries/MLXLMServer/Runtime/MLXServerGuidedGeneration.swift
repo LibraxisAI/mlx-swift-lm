@@ -7,6 +7,11 @@ import MLXLMCommon
 
 /// Caches grammar templates for the loaded model. Each request owns its matcher.
 actor MLXServerGuidedGeneration {
+    /// Caps consecutive JSON whitespace characters in XGrammar's FSM so
+    /// pretty-printed multiline output works while CBv2 cannot enter an
+    /// unbounded whitespace loop.
+    static let defaultMaxWhitespaceCount = 32
+
     struct RequestGrammar: Sendable {
         let matcher: GrammarConstraint
         let vocabSize: Int
@@ -69,7 +74,8 @@ actor MLXServerGuidedGeneration {
         let template: GrammarConstraint
         do {
             template = try GrammarConstraint(
-                tokenizer: grammarTokenizer, jsonSchema: source, anyWhitespace: false)
+                tokenizer: grammarTokenizer, jsonSchema: source,
+                anyWhitespace: true, maxWhitespaceCount: Self.defaultMaxWhitespaceCount)
         } catch GrammarError.invalidJSONSchema {
             throw MLXOpenAIServiceError.invalidResponseFormatOutput("Invalid JSON schema")
         }

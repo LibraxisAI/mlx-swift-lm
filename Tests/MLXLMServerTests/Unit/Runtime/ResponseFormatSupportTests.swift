@@ -190,5 +190,48 @@ extension UnitTests {
             #expect(
                 try Support.normalizedContent("[true]", for: schemaFormat(.bool(true))) == "[true]")
         }
+
+        @Test
+        func multilinePrettyPrintedJSONPreservesFormattingForStreamingAndNormalizedOutput() throws {
+            let twoSpace = """
+                {
+                  "name": "ok",
+                  "items": [
+                    1,
+                    2
+                  ]
+                }
+                """
+            let fourSpace = """
+                {
+                    "name": "ok",
+                    "items": [
+                        1,
+                        2
+                    ]
+                }
+                """
+            let tabs = "{\n\t\"name\":\t\"ok\",\n\t\"items\":\n\t[\n\t\t1,\n\t\t2\n\t]\n}"
+            let schema = schemaFormat(
+                .object([
+                    "type": .string("object"),
+                    "required": .array([.string("name"), .string("items")]),
+                    "properties": .object([
+                        "name": .object(["type": .string("string")]),
+                        "items": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("integer")]),
+                        ]),
+                    ]),
+                    "additionalProperties": .bool(false),
+                ]))
+
+            for payload in [twoSpace, fourSpace, tabs] {
+                for format in [OpenAIResponseFormat.jsonObject(), schema] {
+                    #expect(try Support.normalizedContent(payload, for: format) == payload)
+                    try Support.validateStreamingContent(payload, for: format)
+                }
+            }
+        }
     }
 }

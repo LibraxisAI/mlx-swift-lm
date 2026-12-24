@@ -209,6 +209,22 @@ XGStatus xg_compile_json_schema_with_whitespace(
 );
 
 /*
+ * Same as `xg_compile_json_schema_with_whitespace`, with an optional cap
+ * on consecutive whitespace characters (`max_whitespace_cnt`) when
+ * `any_whitespace` is nonzero. Values `> 0` pass
+ * `std::optional<int>(max_whitespace_cnt)` to
+ * `GrammarCompiler::CompileJSONSchema`; values `<= 0` pass `std::nullopt`
+ * (unbounded whitespace).
+ */
+XGStatus xg_compile_json_schema_with_options(
+    XGGrammarCompiler *compiler,
+    const char *schema_json,
+    int32_t any_whitespace,
+    int32_t max_whitespace_cnt,
+    XGCompiledGrammar **out_compiled
+);
+
+/*
  * Release a handle returned by `xg_compile_json_schema`. Safe to call
  * with a NULL pointer.
  */
