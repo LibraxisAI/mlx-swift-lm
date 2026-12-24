@@ -81,20 +81,8 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
         let totalClock = ContinuousClock()
         let totalStart = totalClock.now
 
-        // The decoder reads the container format from the file extension.
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mlx-whisper-\(UUID().uuidString)")
-            .appendingPathExtension(Self.fileExtension(for: request.filename))
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        try request.fileData.write(to: tempURL, options: .atomic)
-
         let decodeStart = totalClock.now
-        let pcm: [Float]
-        do {
-            pcm = try await WhisperAudio.loadPCM16kMono(from: tempURL)
-        } catch WhisperError.audioLoadFailed {
-            throw MLXWhisperServerEngineError.undecodableAudio
-        }
+        let pcm = try Self.decodeAudio(for: request)
         let decodeMs = Self.milliseconds(totalClock.now - decodeStart)
 
         let alignWords = request.wantsDiarization || request.timestampGranularities.contains("word")
@@ -240,6 +228,19 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
         let secondsMs = components.seconds * 1_000
         let attosecondsMs = components.attoseconds / 1_000_000_000_000_000
         return Int(max(0, secondsMs + attosecondsMs))
+    }
+
+    /// Decode uploaded audio bytes purely in memory (zero temp files) and map
+    /// decoder failures onto the stable `undecodableAudio` HTTP 400 error.
+    static func decodeAudio(for request: OpenAITranscriptionRequest) throws -> [Float] {
+        do {
+            return try WhisperAudio.loadPCM16kMono(
+                from: request.fileData,
+                fileExtension: Self.fileExtension(for: request.filename)
+            )
+        } catch WhisperError.audioLoadFailed {
+            throw MLXWhisperServerEngineError.undecodableAudio
+        }
     }
 
     /// The upload's extension, reduced to at most 8 ASCII letters and digits.

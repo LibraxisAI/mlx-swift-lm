@@ -377,6 +377,67 @@ struct TranscriptionEndpointTests {
             }
         }
     }
+
+    @Test("MLXWhisperContainerEngine decodes audio in memory without creating mlx-whisper temp files")
+    func serverEngineDecodesInMemoryAndMapsErrors() throws {
+        let before = Set(
+            (try? FileManager.default.contentsOfDirectory(
+                atPath: FileManager.default.temporaryDirectory.path)) ?? []
+        ).filter { $0.hasPrefix("mlx-whisper-") }
+
+        // Minimal 0.1 s 16 kHz mono 16-bit PCM WAV generated in memory.
+        let sampleCount = 1_600
+        var wav = Data()
+        let dataBytes = sampleCount * 2
+        wav.append(Data("RIFF".utf8))
+        var u32 = UInt32(36 + dataBytes).littleEndian
+        withUnsafeBytes(of: &u32) { wav.append(contentsOf: $0) }
+        wav.append(Data("WAVEfmt ".utf8))
+        var fmtLen = UInt32(16).littleEndian
+        withUnsafeBytes(of: &fmtLen) { wav.append(contentsOf: $0) }
+        var u16 = UInt16(1).littleEndian
+        withUnsafeBytes(of: &u16) { wav.append(contentsOf: $0) }  // PCM
+        withUnsafeBytes(of: &u16) { wav.append(contentsOf: $0) }  // mono
+        var sr = UInt32(16_000).littleEndian
+        withUnsafeBytes(of: &sr) { wav.append(contentsOf: $0) }
+        var byteRate = UInt32(32_000).littleEndian
+        withUnsafeBytes(of: &byteRate) { wav.append(contentsOf: $0) }
+        var align = UInt16(2).littleEndian
+        withUnsafeBytes(of: &align) { wav.append(contentsOf: $0) }
+        var bits = UInt16(16).littleEndian
+        withUnsafeBytes(of: &bits) { wav.append(contentsOf: $0) }
+        wav.append(Data("data".utf8))
+        var dSize = UInt32(dataBytes).littleEndian
+        withUnsafeBytes(of: &dSize) { wav.append(contentsOf: $0) }
+        for i in 0 ..< sampleCount {
+            let s = sin(2.0 * .pi * 440.0 * Double(i) / 16_000.0)
+            var v = Int16((0.4 * s * Double(Int16.max)).rounded()).littleEndian
+            withUnsafeBytes(of: &v) { wav.append(contentsOf: $0) }
+        }
+
+        let validReq = OpenAITranscriptionRequest(
+            fileData: wav, filename: "clinical.wav", responseFormat: .json)
+        let pcm = try MLXWhisperContainerEngine.decodeAudio(for: validReq)
+        #expect(pcm.count == sampleCount)
+
+        let badReq = OpenAITranscriptionRequest(
+            fileData: Data("corrupt bytes".utf8), filename: "clinical.wav", responseFormat: .json)
+        #expect(throws: MLXWhisperServerEngineError.undecodableAudio) {
+            _ = try MLXWhisperContainerEngine.decodeAudio(for: badReq)
+        }
+
+        let emptyReq = OpenAITranscriptionRequest(
+            fileData: Data(), filename: "clinical.m4a", responseFormat: .json)
+        #expect(throws: MLXWhisperServerEngineError.undecodableAudio) {
+            _ = try MLXWhisperContainerEngine.decodeAudio(for: emptyReq)
+        }
+
+        let after = Set(
+            (try? FileManager.default.contentsOfDirectory(
+                atPath: FileManager.default.temporaryDirectory.path)) ?? []
+        ).filter { $0.hasPrefix("mlx-whisper-") }
+        #expect(after == before, "mlx-whisper temp files created: \(after.subtracting(before))")
+    }
 }
 
 private func multipartBody(
