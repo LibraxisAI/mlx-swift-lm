@@ -49,13 +49,25 @@ extension UnitTests {
             // Repeated identical compact JSON objects in an array must also not
             // trip the periodic detector, while a loop inside a string still aborts.
             var compactArrayGuard = MLXServerRepetitionGuard(structured: true)
+            // 4 repeats of this object span the 192-char period window.
+            let repeatedObject =
+                "{\"enabled\":true,\"status\":\"active\",\"payload\":\"0123456789abcdef\"}"
             let identicalArray =
                 "["
-                + Array(repeating: "{\"enabled\":true,\"status\":\"active\"}", count: 16)
-                .joined(separator: ",")
+                + Array(repeating: repeatedObject, count: 16).joined(separator: ",")
                 + "]"
             let compactHit = compactArrayGuard.append(identicalArray)
             #expect(!compactHit)
+
+            var prettyArrayGuard = MLXServerRepetitionGuard(structured: true)
+            var prettyHit = false
+            for _ in 0 ..< 12 {
+                if prettyArrayGuard.append(repeatedObject + ",\n") {
+                    prettyHit = true
+                    break
+                }
+            }
+            #expect(!prettyHit)
 
             var stringLoopGuard = MLXServerRepetitionGuard(structured: true)
             let stringLoop =
@@ -128,6 +140,53 @@ extension UnitTests {
             #expect(!MLXOpenAIService.reasoningBudgetExceeded(text: text, budget: nil))
         }
 
+        @Test func containerBackedMinimalEffortStopsWhenReasoningBudgetIsExceeded() async throws {
+            let reasoning = String(
+                repeating: "step by step reasoning about the question. ", count: 20)
+            #expect(MLXOpenAIService.reasoningBudgetExceeded(text: reasoning, budget: 64))
+            let engine = ReasoningBudgetHeldEngine(reasoning: reasoning)
+            let service = MLXOpenAIService(engine: engine)
+            var request = OpenAIChatCompletionRequest(
+                model: "fixture",
+                messages: [.init(role: .user, content: .text("hi"))],
+                reasoning: .init(effort: "minimal"))
+
+            let collected = try await service.createChatCompletion(request: request)
+            #expect(collected.choices.first?.finishReason == "length")
+            #expect(collected.choices.first?.message.reasoningContent == reasoning)
+            #expect(collected.choices.first?.message.textContent != "leaked-answer")
+
+            request.stream = true
+            var streamedReasoning = ""
+            var streamedContent = ""
+            var finishReason: String?
+            for try await frame in try await service.streamChatCompletionFrames(request: request) {
+                for line in frame.split(separator: "\n") where line.hasPrefix("data: {") {
+                    let value =
+                        try JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8))
+                        as? [String: Any]
+                    for choice in value?["choices"] as? [[String: Any]] ?? [] {
+                        let delta = choice["delta"] as? [String: Any]
+                        streamedReasoning += delta?["reasoning_content"] as? String ?? ""
+                        streamedContent += delta?["content"] as? String ?? ""
+                        if let reason = choice["finish_reason"] as? String {
+                            finishReason = reason
+                        }
+                    }
+                }
+            }
+            #expect(streamedReasoning == reasoning)
+            #expect(!streamedContent.contains("leaked-answer"))
+            #expect(finishReason == "length")
+
+            let response = try await service.createResponse(
+                request: .init(
+                    model: "fixture", input: .text("hi"),
+                    reasoning: .init(effort: "minimal")))
+            #expect(response.status == .incomplete)
+            #expect(response.incompleteDetails?.reason == "max_output_tokens")
+        }
+
         @Test func responsesWriterTreatsRepetitionLoopAsIncomplete() throws {
             var writer = ResponsesStreamWriter(
                 request: .init(model: "fixture", input: .text("hello")),
@@ -147,5 +206,48 @@ extension UnitTests {
             #expect(frames.contains { $0.contains("response.incomplete") })
             #expect(!frames.contains { $0.contains("response.completed") })
         }
+    }
+}
+
+private struct ReasoningBudgetHeldEngine: MLXServerEngine {
+    let reasoning: String
+
+    func availableModels() async throws -> [MLXServerModel] { [] }
+
+    func streamChatCompletion(
+        request: OpenAIChatCompletionRequest
+    ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                continuation.yield(
+                    .parsed(.init(content: "", reasoningContent: reasoning)))
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                    continuation.yield(
+                        .parsed(.init(content: "leaked-answer", reasoningContent: nil)))
+                    continuation.yield(
+                        .info(
+                            .init(
+                                promptTokens: 3, completionTokens: 80, promptTime: 0,
+                                generationTime: 0, stopReason: "stop")))
+                    continuation.finish()
+                } catch {
+                    continuation.finish()
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
+        .init(tokens: [])
+    }
+
+    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
+        .init(text: "")
+    }
+
+    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
+        .init(tokens: [])
     }
 }

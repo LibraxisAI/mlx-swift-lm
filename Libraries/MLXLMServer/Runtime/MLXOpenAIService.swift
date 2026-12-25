@@ -288,11 +288,11 @@ public struct MLXOpenAIService: Sendable {
                     )
 
                     func emitParsed(_ parsed: ParsedReasoning) throws {
+                        if reasoningBudgetStopped { return }
                         if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
                             streamedReasoning += reasoning
-                            if !reasoningBudgetStopped,
-                                Self.reasoningBudgetExceeded(
-                                    text: streamedReasoning, budget: reasoningBudget)
+                            if Self.reasoningBudgetExceeded(
+                                text: streamedReasoning, budget: reasoningBudget)
                             {
                                 reasoningBudgetStopped = true
                                 finishReason = "length"
@@ -350,81 +350,92 @@ public struct MLXOpenAIService: Sendable {
                             )
                         )
                     }
-                    for try await guardedEvent in generation.events {
-                        try Task.checkCancellation()
-                        switch guardedEvent {
-                        case .limitReached(let reason):
-                            finishReason = Self.incompleteReason(for: reason).finishReason
-                            continue
-                        case .output(let event):
-                            switch event {
-                            case .logprobs(let entries):
-                                logprobs.append(entries)
-                            case .content(let text):
-                                for parsed in reasoningParser.parse(text) {
+                    do {
+                        for try await guardedEvent in generation.events {
+                            try Task.checkCancellation()
+                            switch guardedEvent {
+                            case .limitReached(let reason):
+                                finishReason = Self.incompleteReason(for: reason).finishReason
+                                continue
+                            case .output(let event):
+                                switch event {
+                                case .logprobs(let entries):
+                                    logprobs.append(entries)
+                                case .content(let text):
+                                    if reasoningBudgetStopped { continue }
+                                    for parsed in reasoningParser.parse(text) {
+                                        try emitParsed(parsed)
+                                    }
+                                case .parsed(let parsed):
                                     try emitParsed(parsed)
-                                }
-                            case .parsed(let parsed):
-                                try emitParsed(parsed)
-                            case .toolCall(let toolCall):
-                                if request.parallelToolCalls == false,
-                                    nextToolCallIndex > 0
-                                {
-                                    throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
-                                }
-                                finishReason = "tool_calls"
-                                let openAIToolCall = try OpenAIToolCall(
-                                    toolCall: toolCall,
-                                    id: idProvider("call"),
-                                    index: nextToolCallIndex
-                                )
-                                nextToolCallIndex += 1
-                                try emitToolCall(OpenAIToolCallDelta(openAIToolCall))
-                            case .toolCallDelta(let delta):
-                                if let name = delta.name {
+                                case .toolCall(let toolCall):
+                                    if reasoningBudgetStopped { continue }
                                     if request.parallelToolCalls == false,
                                         nextToolCallIndex > 0
                                     {
                                         throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
                                     }
                                     finishReason = "tool_calls"
-                                    streamedToolCallIndices[delta.index] = nextToolCallIndex
-                                    openStreamedToolCalls.insert(delta.index)
-                                    try emitToolCall(
-                                        .init(
-                                            index: nextToolCallIndex, id: idProvider("call"),
-                                            type: "function",
-                                            function: .init(name: name, arguments: delta.arguments))
+                                    let openAIToolCall = try OpenAIToolCall(
+                                        toolCall: toolCall,
+                                        id: idProvider("call"),
+                                        index: nextToolCallIndex
                                     )
                                     nextToolCallIndex += 1
-                                } else if let wireIndex = streamedToolCallIndices[delta.index],
-                                    !delta.arguments.isEmpty
-                                {
-                                    try emitToolCall(
-                                        .init(
-                                            index: wireIndex,
-                                            function: .init(arguments: delta.arguments)))
-                                }
-                                if delta.completed != nil {
-                                    openStreamedToolCalls.remove(delta.index)
-                                }
-                            case .info(let info):
-                                usage = .init(
-                                    promptTokens: info.promptTokens,
-                                    completionTokens: info.completionTokens,
-                                    cachedPromptTokens: info.cachedPromptTokens
-                                )
-                                // A call cut off by the token limit keeps the
-                                // engine's reason ("length"), as in OpenAI streams.
-                                if reasoningBudgetStopped {
-                                    finishReason = "length"
-                                } else if finishReason != "tool_calls"
-                                    || !openStreamedToolCalls.isEmpty
-                                {
-                                    finishReason = info.stopReason
+                                    try emitToolCall(OpenAIToolCallDelta(openAIToolCall))
+                                case .toolCallDelta(let delta):
+                                    if reasoningBudgetStopped { continue }
+                                    if let name = delta.name {
+                                        if request.parallelToolCalls == false,
+                                            nextToolCallIndex > 0
+                                        {
+                                            throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
+                                        }
+                                        finishReason = "tool_calls"
+                                        streamedToolCallIndices[delta.index] = nextToolCallIndex
+                                        openStreamedToolCalls.insert(delta.index)
+                                        try emitToolCall(
+                                            .init(
+                                                index: nextToolCallIndex, id: idProvider("call"),
+                                                type: "function",
+                                                function: .init(
+                                                    name: name, arguments: delta.arguments))
+                                        )
+                                        nextToolCallIndex += 1
+                                    } else if let wireIndex = streamedToolCallIndices[delta.index],
+                                        !delta.arguments.isEmpty
+                                    {
+                                        try emitToolCall(
+                                            .init(
+                                                index: wireIndex,
+                                                function: .init(arguments: delta.arguments)))
+                                    }
+                                    if delta.completed != nil {
+                                        openStreamedToolCalls.remove(delta.index)
+                                    }
+                                case .info(let info):
+                                    usage = .init(
+                                        promptTokens: info.promptTokens,
+                                        completionTokens: info.completionTokens,
+                                        cachedPromptTokens: info.cachedPromptTokens
+                                    )
+                                    // A call cut off by the token limit keeps the
+                                    // engine's reason ("length"), as in OpenAI streams.
+                                    if reasoningBudgetStopped {
+                                        finishReason = "length"
+                                    } else if finishReason != "tool_calls"
+                                        || !openStreamedToolCalls.isEmpty
+                                    {
+                                        finishReason = info.stopReason
+                                    }
                                 }
                             }
                         }
+                    } catch {
+                        guard reasoningBudgetStopped, error is CancellationError else {
+                            throw error
+                        }
+                        finishReason = "length"
                     }
 
                     try Task.checkCancellation()
@@ -548,59 +559,70 @@ public struct MLXOpenAIService: Sendable {
                     }
                 }
 
+                func appendParsed(_ parsed: ParsedReasoning) throws {
+                    let alreadyStopped = guardStoppedGeneration
+                    note(parsed)
+                    if alreadyStopped { return }
+                    try writer.append(parsed)
+                }
+
                 do {
                     try writer.start()
                     emit(writer.takeFrames())
-                    for try await guardedEvent in generation.events {
-                        try Task.checkCancellation()
-                        switch guardedEvent {
-                        case .limitReached(let reason):
-                            guardStoppedGeneration = true
-                            guardStopReason = reason
-                            continue
-                        case .output(let event):
-                            switch event {
-                            case .logprobs: break
-                            case .content(let text):
-                                for parsed in parser.parse(text) {
-                                    note(parsed)
-                                    try writer.append(parsed)
-                                }
-                            case .parsed(let parsed):
-                                note(parsed)
-                                try writer.append(parsed)
-                            case .toolCall(let call):
-                                for parsed in parser.finish() {
-                                    note(parsed)
-                                    try writer.append(parsed)
-                                }
-                                try writer.append(call)
-                            case .toolCallDelta(let delta):
-                                // Not requested on this surface; keep whole calls.
-                                if let call = delta.completed {
+                    do {
+                        for try await guardedEvent in generation.events {
+                            try Task.checkCancellation()
+                            switch guardedEvent {
+                            case .limitReached(let reason):
+                                guardStoppedGeneration = true
+                                guardStopReason = reason
+                                continue
+                            case .output(let event):
+                                switch event {
+                                case .logprobs: break
+                                case .content(let text):
+                                    if guardStoppedGeneration { continue }
+                                    for parsed in parser.parse(text) {
+                                        try appendParsed(parsed)
+                                    }
+                                case .parsed(let parsed):
+                                    try appendParsed(parsed)
+                                case .toolCall(let call):
+                                    if guardStoppedGeneration { continue }
                                     for parsed in parser.finish() {
-                                        note(parsed)
-                                        try writer.append(parsed)
+                                        try appendParsed(parsed)
                                     }
                                     try writer.append(call)
+                                case .toolCallDelta(let delta):
+                                    // Not requested on this surface; keep whole calls.
+                                    if guardStoppedGeneration { continue }
+                                    if let call = delta.completed {
+                                        for parsed in parser.finish() {
+                                            try appendParsed(parsed)
+                                        }
+                                        try writer.append(call)
+                                    }
+                                case .info(let info):
+                                    var resolved = info
+                                    if (resolved.reasoningTokens ?? 0) == 0 {
+                                        resolved.reasoningTokens = Self.estimatedReasoningTokens(
+                                            from: streamedReasoning,
+                                            completionTokens: resolved.completionTokens)
+                                    }
+                                    lastInfo = resolved
+                                    writer.update(resolved)
                                 }
-                            case .info(let info):
-                                var resolved = info
-                                if (resolved.reasoningTokens ?? 0) == 0 {
-                                    resolved.reasoningTokens = Self.estimatedReasoningTokens(
-                                        from: streamedReasoning,
-                                        completionTokens: resolved.completionTokens)
-                                }
-                                lastInfo = resolved
-                                writer.update(resolved)
+                                emit(writer.takeFrames())
                             }
-                            emit(writer.takeFrames())
+                        }
+                    } catch {
+                        guard guardStoppedGeneration, error is CancellationError else {
+                            throw error
                         }
                     }
                     try Task.checkCancellation()
                     for parsed in parser.finish() {
-                        note(parsed)
-                        try writer.append(parsed)
+                        try appendParsed(parsed)
                     }
                     let incompleteReason = Self.incompleteReason(for: guardStopReason)
                     if guardStoppedGeneration {
@@ -782,77 +804,84 @@ public struct MLXOpenAIService: Sendable {
         var budgetParser = StreamingReasoningParser(format: chatReasoningParser(for: request))
         var budgetReasoning = ""
 
-        for try await guardedEvent in generation.events {
-            try Task.checkCancellation()
-            switch guardedEvent {
-            case .limitReached(let reason):
-                output.guardStoppedGeneration = true
-                output.finishReason = Self.incompleteReason(for: reason).finishReason
-                continue
-            case .output(let event):
-                switch event {
-                case .logprobs(let entries):
-                    output.logprobs.append(entries)
-                case .content(let text):
-                    output.content += text
-                    for parsed in budgetParser.parse(text) {
-                        if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
-                            budgetReasoning += reasoning
+        do {
+            for try await guardedEvent in generation.events {
+                try Task.checkCancellation()
+                switch guardedEvent {
+                case .limitReached(let reason):
+                    output.guardStoppedGeneration = true
+                    output.finishReason = Self.incompleteReason(for: reason).finishReason
+                    continue
+                case .output(let event):
+                    switch event {
+                    case .logprobs(let entries):
+                        output.logprobs.append(entries)
+                    case .content(let text):
+                        if output.guardStoppedGeneration { continue }
+                        output.content += text
+                        for parsed in budgetParser.parse(text) {
+                            if let reasoning = parsed.reasoningContent, !reasoning.isEmpty {
+                                budgetReasoning += reasoning
+                            }
                         }
-                    }
-                    if !output.guardStoppedGeneration,
-                        Self.reasoningBudgetExceeded(text: budgetReasoning, budget: reasoningBudget)
-                    {
-                        output.guardStoppedGeneration = true
-                        output.finishReason = "length"
-                        generation.cancel()
-                    }
-                case .parsed(let parsed):
-                    output.hasNativeChannels = true
-                    output.content += parsed.content
-                    output.nativeReasoning += parsed.reasoningContent ?? ""
-                    if !output.guardStoppedGeneration,
-                        Self.reasoningBudgetExceeded(
+                        if Self.reasoningBudgetExceeded(
+                            text: budgetReasoning, budget: reasoningBudget)
+                        {
+                            output.guardStoppedGeneration = true
+                            output.finishReason = "length"
+                            generation.cancel()
+                        }
+                    case .parsed(let parsed):
+                        if output.guardStoppedGeneration { continue }
+                        output.hasNativeChannels = true
+                        output.content += parsed.content
+                        output.nativeReasoning += parsed.reasoningContent ?? ""
+                        if Self.reasoningBudgetExceeded(
                             text: output.nativeReasoning, budget: reasoningBudget)
-                    {
-                        output.guardStoppedGeneration = true
-                        output.finishReason = "length"
-                        generation.cancel()
-                    }
-                case .toolCall(let toolCall):
-                    if request.parallelToolCalls == false,
-                        !output.toolCalls.isEmpty
-                    {
-                        throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
-                    }
-                    output.toolCalls.append(
-                        try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
-                    )
-                    output.finishReason = "tool_calls"
-                case .toolCallDelta(let delta):
-                    // Not requested on this surface; keep whole calls.
-                    guard let toolCall = delta.completed else { continue }
-                    if request.parallelToolCalls == false,
-                        !output.toolCalls.isEmpty
-                    {
-                        throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
-                    }
-                    output.toolCalls.append(
-                        try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
-                    )
-                    output.finishReason = "tool_calls"
-                case .info(let info):
-                    output.usage = .init(
-                        promptTokens: info.promptTokens,
-                        completionTokens: info.completionTokens,
-                        cachedPromptTokens: info.cachedPromptTokens
-                    )
-                    output.reasoningTokens = info.reasoningTokens
-                    if output.finishReason != "tool_calls" && !output.guardStoppedGeneration {
-                        output.finishReason = info.stopReason
+                        {
+                            output.guardStoppedGeneration = true
+                            output.finishReason = "length"
+                            generation.cancel()
+                        }
+                    case .toolCall(let toolCall):
+                        if output.guardStoppedGeneration { continue }
+                        if request.parallelToolCalls == false,
+                            !output.toolCalls.isEmpty
+                        {
+                            throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
+                        }
+                        output.toolCalls.append(
+                            try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
+                        )
+                        output.finishReason = "tool_calls"
+                    case .toolCallDelta(let delta):
+                        // Not requested on this surface; keep whole calls.
+                        if output.guardStoppedGeneration { continue }
+                        guard let toolCall = delta.completed else { continue }
+                        if request.parallelToolCalls == false,
+                            !output.toolCalls.isEmpty
+                        {
+                            throw MLXOpenAIServiceError.multipleToolCallsNotAllowed
+                        }
+                        output.toolCalls.append(
+                            try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
+                        )
+                        output.finishReason = "tool_calls"
+                    case .info(let info):
+                        output.usage = .init(
+                            promptTokens: info.promptTokens,
+                            completionTokens: info.completionTokens,
+                            cachedPromptTokens: info.cachedPromptTokens
+                        )
+                        output.reasoningTokens = info.reasoningTokens
+                        if output.finishReason != "tool_calls" && !output.guardStoppedGeneration {
+                            output.finishReason = info.stopReason
+                        }
                     }
                 }
             }
+        } catch {
+            guard output.guardStoppedGeneration, error is CancellationError else { throw error }
         }
 
         try Task.checkCancellation()
