@@ -13,7 +13,7 @@ import MLXLMCommon
 ///
 /// Enforces bounded MLX allocator limits at startup and continuously monitors
 /// Darwin kernel VM pressure (`kern.memorystatus_vm_pressure_level`),
-/// VM compressor segment saturation (`vm.compressor.segment.total / limit`),
+/// VM compressor saturation adjusted for empty segments and page occupancy,
 /// and process physical footprint (`proc_pid_rusage` `ri_phys_footprint`, plus
 /// MLX Metal memory as a secondary signal) on a dedicated background GCD queue
 /// independent of Swift's cooperative thread pool.
@@ -73,29 +73,64 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         public let vmPressureLevel: Int?
         public let compressorSegmentTotal: Int?
         public let compressorSegmentLimit: Int?
+        public let compressorSegmentMinorCompact: Int?
+        public let compressorSegmentEmpty: Int?
+        public let compressorPagesCompressed: Int?
+        public let compressorPagesCompressedLimit: Int?
 
         public init(
             metalBytes: Int,
             physFootprintBytes: Int? = nil,
             vmPressureLevel: Int?,
             compressorSegmentTotal: Int?,
-            compressorSegmentLimit: Int?
+            compressorSegmentLimit: Int?,
+            compressorSegmentMinorCompact: Int? = nil,
+            compressorSegmentEmpty: Int? = nil,
+            compressorPagesCompressed: Int? = nil,
+            compressorPagesCompressedLimit: Int? = nil
         ) {
             self.metalBytes = metalBytes
             self.physFootprintBytes = physFootprintBytes
             self.vmPressureLevel = vmPressureLevel
             self.compressorSegmentTotal = compressorSegmentTotal
             self.compressorSegmentLimit = compressorSegmentLimit
+            self.compressorSegmentMinorCompact = compressorSegmentMinorCompact
+            self.compressorSegmentEmpty = compressorSegmentEmpty
+            self.compressorPagesCompressed = compressorPagesCompressed
+            self.compressorPagesCompressedLimit = compressorPagesCompressedLimit
         }
 
         public var effectiveFootprintBytes: Int {
             max(metalBytes, physFootprintBytes ?? 0)
         }
 
+        private var effectiveCompressorSegments: Double? {
+            guard let total = compressorSegmentTotal else { return nil }
+            let nonEmpty = max(0, max(0, total) - max(0, compressorSegmentEmpty ?? 0))
+
+            // XNU queues partially occupied segments for minor compaction.
+            // Only discount them when compressed pages bound the discount.
+            guard let limit = compressorSegmentLimit, limit > 0,
+                let minorCompact = compressorSegmentMinorCompact, minorCompact > 0,
+                let pages = compressorPagesCompressed, pages >= 0,
+                let pageLimit = compressorPagesCompressedLimit, pageLimit > 0
+            else { return Double(nonEmpty) }
+
+            let pageFloor = Double(pages) * Double(limit) / Double(pageLimit)
+            let outsideQueue = max(0, nonEmpty - minorCompact)
+            return min(Double(nonEmpty), max(Double(outsideQueue), pageFloor))
+        }
+
+        public var activeCompressorSegments: Int? {
+            guard let effective = effectiveCompressorSegments else { return nil }
+            return Int(exactly: effective.rounded(.up)) ?? Int.max
+        }
+
         public var compressorSegmentRatio: Double? {
-            guard let total = compressorSegmentTotal, let limit = compressorSegmentLimit, limit > 0
+            guard let active = effectiveCompressorSegments, let limit = compressorSegmentLimit,
+                limit > 0
             else { return nil }
-            return Double(total) / Double(limit)
+            return active / Double(limit)
         }
     }
 
@@ -332,22 +367,24 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
     /// Lock-free kernel-only sample (no MLX mutexes, safe even if a Metal eval
     /// is wedged inside the allocator).
     public static func sampleKernelSnapshot() -> Snapshot {
-        Snapshot(
-            metalBytes: 0,
-            physFootprintBytes: readProcessFootprintBytes(),
-            vmPressureLevel: readSysctlInt("kern.memorystatus_vm_pressure_level"),
-            compressorSegmentTotal: readSysctlInt("vm.compressor.segment.total"),
-            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit")
-        )
+        sampleSnapshot(metalBytes: 0)
     }
 
     public static func sampleSnapshot() -> Snapshot {
+        sampleSnapshot(metalBytes: MLX.Memory.activeMemory + MLX.Memory.cacheMemory)
+    }
+
+    private static func sampleSnapshot(metalBytes: Int) -> Snapshot {
         Snapshot(
-            metalBytes: MLX.Memory.activeMemory + MLX.Memory.cacheMemory,
+            metalBytes: metalBytes,
             physFootprintBytes: readProcessFootprintBytes(),
             vmPressureLevel: readSysctlInt("kern.memorystatus_vm_pressure_level"),
             compressorSegmentTotal: readSysctlInt("vm.compressor.segment.total"),
-            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit")
+            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit"),
+            compressorSegmentMinorCompact: readSysctlInt("vm.compressor.segment.minorcompact"),
+            compressorSegmentEmpty: readSysctlInt("vm.compressor.segment.empty"),
+            compressorPagesCompressed: readSysctlInt("vm.compressor.pages_compressed"),
+            compressorPagesCompressedLimit: readSysctlInt("vm.compressor.pages_compressed_limit")
         )
     }
 
@@ -439,7 +476,11 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
                 metalBytes: metalBytes, physFootprintBytes: kernelSnap.physFootprintBytes,
                 vmPressureLevel: kernelSnap.vmPressureLevel,
                 compressorSegmentTotal: kernelSnap.compressorSegmentTotal,
-                compressorSegmentLimit: kernelSnap.compressorSegmentLimit)
+                compressorSegmentLimit: kernelSnap.compressorSegmentLimit,
+                compressorSegmentMinorCompact: kernelSnap.compressorSegmentMinorCompact,
+                compressorSegmentEmpty: kernelSnap.compressorSegmentEmpty,
+                compressorPagesCompressed: kernelSnap.compressorPagesCompressed,
+                compressorPagesCompressedLimit: kernelSnap.compressorPagesCompressedLimit)
             if metalBytes > config.footprintCeilingBytes {
                 let usedMB = metalBytes / (1 << 20)
                 let capMB = config.footprintCeilingBytes / (1 << 20)

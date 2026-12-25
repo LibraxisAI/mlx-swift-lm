@@ -463,6 +463,8 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
             let multimodal = try Self.prepareCausalMultimodalInput(
                 for: input, promptTokens: promptTokens, model: context.model, hasMedia: hasMedia)
             let format = context.configuration.toolCallFormat ?? .json
+            let stopTokens = Self.resolvedStopTokens(
+                tokenizer: context.tokenizer, configuration: context.configuration)
             if request.responseFormat?.requiresJSONOutput == true {
                 guard let primaryEOS = context.tokenizer.eosTokenId else {
                     throw MLXOpenAIServiceError.invalidResponseFormatOutput(
@@ -479,7 +481,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     maxTokens: maxTokens,
                     sampling: sampling,
                     multimodal: multimodal,
-                    stopTokens: [primaryEOS],
+                    stopTokens: stopTokens,
                     stopStrings: [],
                     tokenConstraint: constraint,
                     reasoningBudget: nil,
@@ -487,13 +489,6 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                     reasoningTokenConfig: nil,
                     toolFormat: format,
                     tokenizer: context.tokenizer)
-            }
-            var stopTokens = context.configuration.eosTokenIds
-            if let primaryEOS = context.tokenizer.eosTokenId { stopTokens.insert(primaryEOS) }
-            for token in context.configuration.extraEOSTokens {
-                if let id = Self.atomicTokenID(token, tokenizer: context.tokenizer) {
-                    stopTokens.insert(id)
-                }
             }
             let stopStrings = context.configuration.effectiveStopStrings
                 .union(request.stop ?? []).sorted()
@@ -974,7 +969,20 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         return value
     }
 
-    private static func atomicTokenID(_ text: String, tokenizer: any Tokenizer) -> Int? {
+    static func resolvedStopTokens(
+        tokenizer: any Tokenizer, configuration: ModelConfiguration
+    ) -> Set<Int> {
+        var stopTokens = configuration.eosTokenIds
+        if let primaryEOS = tokenizer.eosTokenId { stopTokens.insert(primaryEOS) }
+        for token in configuration.extraEOSTokens {
+            if let id = atomicTokenID(token, tokenizer: tokenizer) {
+                stopTokens.insert(id)
+            }
+        }
+        return stopTokens
+    }
+
+    static func atomicTokenID(_ text: String, tokenizer: any Tokenizer) -> Int? {
         if let token = tokenizer.convertTokenToId(text) { return token }
         let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
         return tokens.count == 1 ? tokens[0] : nil

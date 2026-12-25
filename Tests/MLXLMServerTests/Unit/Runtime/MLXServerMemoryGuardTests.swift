@@ -225,7 +225,139 @@ extension UnitTests {
             #expect(box.criticalReason?.contains("phys_footprint=") == true)
         }
 
+        private func dragonSnapshot(
+            minorCompact: Int? = 2_000_000, empty: Int = 0,
+            pages: Int?, pageLimit: Int? = 40_265_312
+        ) -> MLXServerMemoryGuard.Snapshot {
+            .init(
+                metalBytes: 0, physFootprintBytes: 20 * gib, vmPressureLevel: 1,
+                compressorSegmentTotal: 2_359_419, compressorSegmentLimit: 2_516_582,
+                compressorSegmentMinorCompact: minorCompact, compressorSegmentEmpty: empty,
+                compressorPagesCompressed: pages, compressorPagesCompressedLimit: pageLimit
+            )
+        }
+
+        @Test("Sparse minorcompact segments on Dragon stay below the warning threshold")
+        func sparseMinorCompact() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
+            let snap = dragonSnapshot(minorCompact: 2_342_767, pages: 100_000)
+            #expect(snap.activeCompressorSegments == 16_652)
+            #expect((snap.compressorSegmentRatio ?? 1) < 0.01)
+            #expect(MLXServerMemoryGuard.classify(snapshot: snap, config: cfg) == .ok)
+
+            let guardInstance = MLXServerMemoryGuard(
+                config: cfg, onWarn: { _ in }, onCritical: { _ in })
+            let verdict = guardInstance.evaluatePollStep(
+                kernelSample: { snap }, metalBytesSample: { 18 * gib })
+            #expect(verdict == .ok)
+            let recorded = guardInstance.lastObservation.snapshot
+            #expect(recorded?.metalBytes == 18 * gib)
+            #expect(recorded?.compressorSegmentRatio == snap.compressorSegmentRatio)
+            #expect(recorded?.compressorSegmentEmpty == 0)
+        }
+
+        @Test("Partially occupied minorcompact segments still trigger critical pressure")
+        func minorCompactOccupancyFloor() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
+            let snap = dragonSnapshot(pages: 36_000_000)
+            #expect(snap.activeCompressorSegments == 2_250_000)
+            #expect(snap.compressorSegmentRatio == 36_000_000.0 / 40_265_312)
+            #expect(
+                MLXServerMemoryGuard.classify(snapshot: snap, config: cfg).wireName == "critical")
+        }
+
+        @Test("Missing or invalid page counters prevent a minorcompact discount")
+        func missingOccupancyFailsClosed() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
+            for snap in [
+                dragonSnapshot(pages: nil),
+                dragonSnapshot(pages: -1),
+                dragonSnapshot(pages: 100_000, pageLimit: nil),
+                dragonSnapshot(pages: 100_000, pageLimit: 0),
+                dragonSnapshot(pages: 100_000, pageLimit: -1),
+            ] {
+                #expect(snap.activeCompressorSegments == 2_359_419)
+                #expect(snap.compressorSegmentRatio == 2_359_419.0 / 2_516_582)
+                #expect(
+                    MLXServerMemoryGuard.classify(snapshot: snap, config: cfg).wireName
+                        == "critical")
+            }
+        }
+
+        @Test("Empty segments stay excluded even without page counters or with a stale high floor")
+        func emptySegmentsExcluded() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
+            for snap in [
+                dragonSnapshot(minorCompact: nil, empty: 2_000_000, pages: nil),
+                dragonSnapshot(empty: 2_000_000, pages: nil),
+                dragonSnapshot(empty: 2_000_000, pages: 36_000_000),
+            ] {
+                #expect(snap.activeCompressorSegments == 359_419)
+                #expect(snap.compressorSegmentRatio == 359_419.0 / 2_516_582)
+                #expect(MLXServerMemoryGuard.classify(snapshot: snap, config: cfg) == .ok)
+            }
+        }
+
+        @Test("Only the segment count rounds up at the critical threshold")
+        func fractionalOccupancy() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
+            let snap = MLXServerMemoryGuard.Snapshot(
+                metalBytes: 0, vmPressureLevel: 1,
+                compressorSegmentTotal: 100, compressorSegmentLimit: 100,
+                compressorSegmentMinorCompact: 90,
+                compressorPagesCompressed: 849, compressorPagesCompressedLimit: 1000)
+            #expect(snap.activeCompressorSegments == 85)
+            #expect(abs((snap.compressorSegmentRatio ?? 0) - 0.849) < 1e-12)
+            #expect(MLXServerMemoryGuard.classify(snapshot: snap, config: cfg).wireName == "warn")
+        }
+
+        @Test("A missing or invalid segment limit preserves the nonempty count without a ratio")
+        func invalidSegmentLimit() {
+            for limit in [nil, 0, -1] {
+                let snap = MLXServerMemoryGuard.Snapshot(
+                    metalBytes: 0, vmPressureLevel: 1,
+                    compressorSegmentTotal: 100, compressorSegmentLimit: limit,
+                    compressorSegmentMinorCompact: 50, compressorSegmentEmpty: 10,
+                    compressorPagesCompressed: 0, compressorPagesCompressedLimit: 1000)
+                #expect(snap.activeCompressorSegments == 90)
+                #expect(snap.compressorSegmentRatio == nil)
+            }
+        }
+
+        @Test("Minorcompact discounts clamp at zero and preserve pressure outside the queue")
+        func minorCompactBounds() {
+            let cfg = MLXServerMemoryGuard.resolveConfig(environment: [:], hostBytes: 512 * gib)
+            let clamped = MLXServerMemoryGuard.Snapshot(
+                metalBytes: 0, vmPressureLevel: 1,
+                compressorSegmentTotal: 100, compressorSegmentLimit: 1000,
+                compressorSegmentMinorCompact: 200,
+                compressorPagesCompressed: 0, compressorPagesCompressedLimit: 1000)
+            #expect(clamped.activeCompressorSegments == 0)
+            #expect(clamped.compressorSegmentRatio == 0.0)
+
+            let realPressure = MLXServerMemoryGuard.Snapshot(
+                metalBytes: 0, vmPressureLevel: 1,
+                compressorSegmentTotal: 950, compressorSegmentLimit: 1000,
+                compressorSegmentMinorCompact: 50,
+                compressorPagesCompressed: 100, compressorPagesCompressedLimit: 1000)
+            #expect(realPressure.activeCompressorSegments == 900)
+            #expect(
+                MLXServerMemoryGuard.classify(snapshot: realPressure, config: cfg).wireName
+                    == "critical")
+        }
+
         #if canImport(Darwin)
+        @Test("Darwin kernel sampling reads empty segments and compressed page counters")
+        func darwinCompressorCountersReadLive() throws {
+            let snap = MLXServerMemoryGuard.sampleKernelSnapshot()
+            let empty = try #require(snap.compressorSegmentEmpty)
+            let pages = try #require(snap.compressorPagesCompressed)
+            let limit = try #require(snap.compressorPagesCompressedLimit)
+            #expect(empty >= 0)
+            #expect(pages >= 0)
+            #expect(limit > 0)
+        }
+
         @Test("Darwin proc_pid_rusage reports positive process physical footprint")
         func darwinProcessFootprintReadsLive() {
             let footprint = MLXServerMemoryGuard.readProcessFootprintBytes()
