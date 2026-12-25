@@ -485,3 +485,13 @@ extension Qwen4Exp: CBv2MTPPolicyTopTwoProviding {
         languageModel.cbv2MTPTopTwo(logits)
     }
 }
+
+extension Qwen4Exp: CBv2DecodeCommandBufferLimitsProviding {
+    public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
+        languageModel.decodeCommandBufferLimits
+    }
+
+    public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
+        languageModel.speculativeCommandBufferLimits
+    }
+}

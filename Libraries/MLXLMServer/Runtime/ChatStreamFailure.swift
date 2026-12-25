@@ -16,14 +16,32 @@ enum ChatStreamFailure {
     static func encode(
         _ error: any Error, id: String, model: String, created: Int, usage: OpenAIUsage?
     ) throws -> String {
-        let code = error as? MLXOpenAIServiceError == .multipleToolCallsNotAllowed
-            ? "tool_noncompliance" : "server_error"
-        return try ServerSentEventEncoder.encode(Frame(
-            id: id, created: created, model: model,
-            choices: [.init(index: 0,
-                delta: .init(role: nil, content: "", reasoningContent: nil, toolCalls: nil),
-                finishReason: "error")],
-            usage: usage,
-            error: OpenAIErrorResponse(message: "Response generation failed", code: code).error))
+        let (code, message) = publicFailure(for: error)
+        return try ServerSentEventEncoder.encode(
+            Frame(
+                id: id, created: created, model: model,
+                choices: [
+                    .init(
+                        index: 0,
+                        delta: .init(role: nil, content: "", reasoningContent: nil, toolCalls: nil),
+                        finishReason: "error")
+                ],
+                usage: usage,
+                error: OpenAIErrorResponse(message: message, code: code).error))
+    }
+
+    /// Wire codes for a stream that already sent headers. Arbitrary error
+    /// descriptions stay off the wire; typed admission busy is the busy contract.
+    static func publicFailure(for error: any Error) -> (code: String, message: String) {
+        if error as? MLXOpenAIServiceError == .multipleToolCallsNotAllowed {
+            return ("tool_noncompliance", "Response generation failed")
+        }
+        if let error = error as? MLXCBv2ServerEngineError, error.isRetryableBusy {
+            return (
+                MLXCBv2ServerEngineError.retryableBusyCode,
+                MLXCBv2ServerEngineError.retryableBusyMessage
+            )
+        }
+        return ("server_error", "Response generation failed")
     }
 }

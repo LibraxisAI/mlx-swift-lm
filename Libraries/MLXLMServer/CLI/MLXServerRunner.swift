@@ -4,6 +4,7 @@ import Foundation
 import Hummingbird
 import MLX
 import MLXLMCommon
+import MLXWhisper
 
 public enum MLXServer {
     public static func run(configuration: MLXServerConfiguration) async throws {
@@ -11,30 +12,38 @@ public enum MLXServer {
         let wiredMemoryTicket = await MLXServerMemoryGuard.startWiredMemoryTicket(
             config: memoryGuardConfig
         )
-        let primaryModelConfiguration = modelConfiguration(
-            for: configuration.model,
-            revision: configuration.revision
-        )
-        let loaded = try await MLXServerModelLoader.load(
-            configuration: primaryModelConfiguration,
-            toolCallParser: configuration.toolCallParser,
-            modelType: configuration.modelType,
-            preferCBv2Text: configuration.batchV2
-        )
         let loopbackPrefixCache = prefixCacheAllowed(
             host: configuration.host, apiKeyConfigured: configuration.apiKey != nil)
         let containerPrefixCacheBytes =
             configuration.kvCacheMB.map { max(1, $0) * (1 << 20) / 2 }
             ?? MLXModelContainerEngine.defaultPromptCacheMaxBytes
-        let containerEngine = MLXModelContainerEngine(
-            modelID: configuration.servedModelName ?? advertisedModelID(for: configuration.model),
-            model: loaded.model,
-            modelType: configuration.modelType,
-            supportsVision: loaded.supportsVision,
-            modelDirectory: loaded.modelDirectory,
-            enablePrefixCache: loopbackPrefixCache,
-            promptCacheMaxBytes: containerPrefixCacheBytes
-        )
+
+        let containerEngine: MLXModelContainerEngine?
+        if let primaryModel = configuration.model {
+            let primaryModelConfiguration = modelConfiguration(
+                for: primaryModel,
+                revision: configuration.revision
+            )
+            let loaded = try await MLXServerModelLoader.load(
+                configuration: primaryModelConfiguration,
+                toolCallParser: configuration.toolCallParser,
+                modelType: configuration.modelType,
+                preferCBv2Text: configuration.batchV2
+            )
+            containerEngine = MLXModelContainerEngine(
+                modelID: configuration.servedModelName ?? advertisedModelID(for: primaryModel),
+                model: loaded.model,
+                modelType: configuration.modelType,
+                supportsVision: loaded.supportsVision,
+                modelDirectory: loaded.modelDirectory,
+                enablePrefixCache: loopbackPrefixCache,
+                promptCacheMaxBytes: containerPrefixCacheBytes
+            )
+        } else {
+            containerEngine = nil
+            FileHandle.standardError.write(
+                Data("mlx-server: whisper-only mode (no primary LLM loaded).\n".utf8))
+        }
 
         let embeddingEngine: MLXEmbedderContainerEngine?
         if let embeddingModelID = configuration.embeddingModel {
@@ -51,7 +60,7 @@ public enum MLXServer {
 
         let metrics = ServerMetrics()
         let batchEngine: MLXCBv2ServerEngine?
-        if configuration.batchV2 {
+        if configuration.batchV2, let containerEngine {
             let batch = try await MLXCBv2ServerEngine(
                 fallback: containerEngine,
                 maxConcurrency: configuration.maxConcurrency,
@@ -70,22 +79,43 @@ public enum MLXServer {
         } else {
             batchEngine = nil
         }
-        if (batchEngine == nil || batchEngine?.usesBatching == false) && loopbackPrefixCache {
+        if containerEngine != nil,
+            (batchEngine == nil || batchEngine?.usesBatching == false) && loopbackPrefixCache
+        {
             let msg =
                 "mlx-server: container prefix cache active (maxMB=\(containerPrefixCacheBytes / (1 << 20)), maxEntries=\(MLXModelContainerEngine.defaultPromptCacheMaxSize)).\n"
             FileHandle.standardError.write(Data(msg.utf8))
         }
-        let engine: any MLXServerEngine = batchEngine.map { $0 as any MLXServerEngine }
-            ?? containerEngine
+        let engine: (any MLXServerEngine)? =
+            batchEngine.map { $0 as any MLXServerEngine } ?? containerEngine
 
+        let sortformer = try configuration.sortformerModelDirectory.map { directory in
+            guard
+                configuration.whisperModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty == false
+            else {
+                throw MLXServerCLIError.sortformerRequiresWhisper
+            }
+            guard !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw MLXServerCLIError.missingValue("--sortformer-model-dir")
+            }
+            return try MLXSortformerDiarizer(
+                directory: URL(fileURLWithPath: directory, isDirectory: true),
+                sampleRate: WhisperAudioConfig.sampleRate)
+        }
         let whisperEngine: MLXWhisperContainerEngine?
         if let whisperModelID = configuration.whisperModel {
             let whisperModel = try await MLXServerWhisperLoader.load(
                 configuration: modelConfiguration(for: whisperModelID)
             )
+            let whisperAdvertisedID =
+                configuration.model == nil
+                ? (configuration.servedModelName ?? advertisedModelID(for: whisperModelID))
+                : advertisedModelID(for: whisperModelID)
             whisperEngine = MLXWhisperContainerEngine(
-                modelID: advertisedModelID(for: whisperModelID),
-                engine: whisperModel
+                modelID: whisperAdvertisedID,
+                engine: whisperModel,
+                diarizer: sortformer
             )
         } else {
             whisperEngine = nil
@@ -97,7 +127,7 @@ public enum MLXServer {
                 let msg =
                     "mlx-server: memory_guard WARN (\(reason)) — clearing prefix & Metal buffer cache.\n"
                 FileHandle.standardError.write(Data(msg.utf8))
-                containerEngine.clearPromptCache()
+                containerEngine?.clearPromptCache()
                 if let released = batchEngine?.clearPromptCache(reason: "memory_guard_warn") {
                     let purged =
                         "mlx-server: memory_guard purged CBv2 prefix caches "
@@ -118,11 +148,15 @@ public enum MLXServer {
             defaultReasoningParser: configuration.reasoningParser,
             servedModelName: configuration.servedModelName,
             modelAliases: configuration.modelAliases,
-            canonicalModelID: advertisedModelID(for: configuration.model)
+            canonicalModelID: configuration.model.map(advertisedModelID)
         )
+        let telemetryServedModel =
+            configuration.servedModelName
+            ?? configuration.model.map(advertisedModelID)
+            ?? configuration.whisperModel.map(advertisedModelID)
+            ?? "mlx-server"
         let telemetry = MLXServerTelemetrySampler(
-            servedModel: configuration.servedModelName
-                ?? advertisedModelID(for: configuration.model),
+            servedModel: telemetryServedModel,
             modelAliases: configuration.modelAliases,
             provider: service.telemetryProvider,
             memoryGuard: memoryGuard,
@@ -169,12 +203,15 @@ public enum MLXServer {
         return normalized.hasPrefix("fd7a:115c:a1e0:")
     }
 
-    static func modelConfiguration(for idOrPath: String, revision: String = "main") -> ModelConfiguration {
+    static func modelConfiguration(for idOrPath: String, revision: String = "main")
+        -> ModelConfiguration
+    {
         let expandedPath: String
         if idOrPath == "~" {
             expandedPath = FileManager.default.homeDirectoryForCurrentUser.path
         } else if idOrPath.hasPrefix("~/") {
-            expandedPath = FileManager.default.homeDirectoryForCurrentUser
+            expandedPath =
+                FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: String(idOrPath.dropFirst(2)))
                 .path
         } else {
@@ -197,8 +234,9 @@ public enum MLXServer {
     /// and restores `org/repo`; other local paths fall back to their final directory name.
     static func advertisedModelID(for idOrPath: String) -> String {
         let trimmed = idOrPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.hasPrefix("./")
-            || trimmed.hasPrefix("../")
+        guard
+            trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.hasPrefix("./")
+                || trimmed.hasPrefix("../")
         else {
             return trimmed
         }

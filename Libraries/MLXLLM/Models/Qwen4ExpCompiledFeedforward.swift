@@ -67,7 +67,7 @@ struct Qwen4ExpFeedforwardCompilationState {
         } else {
             return false
         }
-        if case .parameters(let bias)? = bank.items()[unwrapping: "bias"] { parameters.append(bias) }
+        if let bias = bank.switchBias { parameters.append(bias) }
         modules.append(bank)
         return true
     }
@@ -125,6 +125,102 @@ final class Qwen4ExpCompiledFeedforwardCache: CompiledTraceInvalidating {
                 && state.modules.elementsEqual(next.modules, by: { $0 === $1 })
                 && state.parameters.elementsEqual(next.parameters, by: { $0 === $1 })
         }
+
+        /// Zero-allocation fast-path validation for the hot decode loop
+        /// (48 layers × every step). Checks identical module & parameter
+        /// object identities in the exact order `feedforwardCompilationState()`
+        /// records them; any mismatch falls back to full state rebuild.
+        func matchesFast(layer: Qwen4ExpDecoderLayer, generation: UInt64) -> Bool {
+            guard self.generation == generation else { return false }
+            let mixer = layer.mlpHyperConnection
+            let mlp = layer.mlp
+            let switchMLP = mlp.switchMLP
+            let sharedExpert = mlp.sharedExpert
+            guard !layer.training,
+                let inject = mixer.blockInjectWeight,
+                state.suppliesHostRowIndices == switchMLP.suppliesHostRowIndices
+            else { return false }
+
+            let modules = state.modules
+            let parameters = state.parameters
+            var mIdx = 0
+            var pIdx = 0
+
+            @inline(__always)
+            func checkModule(_ module: Module) -> Bool {
+                guard mIdx < modules.count, modules[mIdx] === module, !module.training else {
+                    return false
+                }
+                mIdx += 1
+                return true
+            }
+
+            @inline(__always)
+            func checkParam(_ param: MLXArray) -> Bool {
+                guard pIdx < parameters.count, parameters[pIdx] === param else { return false }
+                pIdx += 1
+                return true
+            }
+
+            @inline(__always)
+            func checkLinear(_ linear: Linear) -> Bool {
+                guard checkModule(linear) else { return false }
+                if let packed = linear as? QuantizedLinear {
+                    guard checkParam(packed.weight), checkParam(packed.scales) else { return false }
+                    if let offsets = packed.biases, !checkParam(offsets) { return false }
+                    if let scale = packed.globalScale, !checkParam(scale) { return false }
+                } else {
+                    guard checkParam(linear.weight) else { return false }
+                }
+                if let bias = linear.bias, !checkParam(bias) { return false }
+                return true
+            }
+
+            @inline(__always)
+            func checkSwitchLinear(_ bank: SwitchLinear) -> Bool {
+                guard checkModule(bank) else { return false }
+                if let packed = bank as? QuantizedSwitchLinear {
+                    guard checkParam(packed.weight), checkParam(packed.scales) else { return false }
+                    if let offsets = packed.biases, !checkParam(offsets) { return false }
+                    if let scales = packed.globalScales, !checkParam(scales) { return false }
+                } else {
+                    guard checkParam(bank.weight) else { return false }
+                }
+                if let bias = bank.switchBias, !checkParam(bias) { return false }
+                return true
+            }
+
+            guard checkModule(mixer),
+                checkModule(mixer.hcNorm),
+                checkParam(mixer.hcNorm.weight),
+                checkLinear(mixer.inputMixWeightDown),
+                checkLinear(mixer.inputMixWeightUp),
+                checkLinear(inject),
+                checkModule(mlp),
+                checkModule(switchMLP),
+                checkModule(sharedExpert),
+                checkLinear(mlp.gate),
+                checkLinear(mlp.sharedExpertGate),
+                checkLinear(sharedExpert.gateProj),
+                checkLinear(sharedExpert.upProj),
+                checkLinear(sharedExpert.downProj)
+            else { return false }
+
+            if switchMLP.hasFusedGateUp {
+                guard let gateUp = switchMLP.switchGateUpProj,
+                    checkSwitchLinear(gateUp),
+                    checkSwitchLinear(switchMLP.switchDownProj)
+                else { return false }
+            } else {
+                guard let gate = switchMLP.switchGateProj,
+                    let up = switchMLP.switchUpProj,
+                    checkSwitchLinear(gate),
+                    checkSwitchLinear(up),
+                    checkSwitchLinear(switchMLP.switchDownProj)
+                else { return false }
+            }
+            return mIdx == modules.count && pIdx == parameters.count
+        }
     }
 
     static let maximumWidth = 6
@@ -166,11 +262,21 @@ final class Qwen4ExpCompiledFeedforwardCache: CompiledTraceInvalidating {
             input.dim(2) == mixer.hcCount * mixer.hiddenSize,
             Self.admitsShape(rows: input.dim(0), width: input.dim(1))
         else { return Count.bypass(Count.bypassShape) }
+        let generation = Qwen4ExpEnvironment.generation
+        if let fastForward = lock.withLock({ () -> ((MLXArray) -> MLXArray)? in
+            guard let entry, entry.matchesFast(layer: layer, generation: generation) else {
+                return nil
+            }
+            return entry.forward
+        }) {
+            let output = fastForward(input)
+            Count.compiled.increment()
+            return output
+        }
         guard let state = layer.feedforwardCompilationState() else {
             invalidate()
             return Count.bypass(Count.bypassState)
         }
-        let generation = Qwen4ExpEnvironment.generation
         let result: (forward: (MLXArray) -> MLXArray, retired: Entry?) = lock.withLock {
             if let entry, entry.matches(state, generation: generation) { return (entry.forward, nil) }
             let retired = entry

@@ -61,6 +61,12 @@ extension EngineLoopV2 {
                 preconditionFailure("CBv2 recurrent MTP bind failed for \(id): \(error)")
             }
         }
+        let deferredFills = CBv2DeferredHostFill.hasOpenScope
+            ? nil : CBv2DeferredHostFill.open()
+        defer {
+            deferredFills?.close()
+            deferredFills?.run()
+        }
         let output = try withQwen4PositionScope(ids: ids, positionIds: positionIds) {
             try checkedModelForward(phase: phase) {
                 recurrentModel.forwardWithHidden(

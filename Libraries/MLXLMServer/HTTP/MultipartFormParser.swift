@@ -178,12 +178,14 @@ public enum MultipartFormParser {
         if let raw = try textField("response_format", in: parts) {
             guard let format = OpenAITranscriptionResponseFormat(rawValue: raw) else {
                 throw MultipartFormError.invalidField(
-                    name: "response_format", reason: "use json, verbose_json or text")
+                    name: "response_format", reason: "use json, verbose_json, diarized_json or text"
+                )
             }
             request.responseFormat = format
         }
         if let raw = try textField("temperature", in: parts) {
-            guard let temperature = Float(raw), temperature.isFinite, (0 ... 1).contains(temperature)
+            guard let temperature = Float(raw), temperature.isFinite,
+                (0 ... 1).contains(temperature)
             else {
                 throw MultipartFormError.invalidField(
                     name: "temperature", reason: "use a number from 0 to 1")
@@ -194,7 +196,69 @@ public enum MultipartFormParser {
             throw MultipartFormError.invalidField(
                 name: "stream", reason: "streaming transcriptions are not supported")
         }
+        if let raw = try textField("diarize", in: parts) {
+            switch raw.lowercased() {
+            case "true", "1":
+                request.diarize = true
+            case "false", "0":
+                break
+            default:
+                throw MultipartFormError.invalidField(
+                    name: "diarize", reason: "use true or false")
+            }
+        }
+        for field in [
+            "num_speakers", "min_speakers", "max_speakers",
+            "known_speaker_names", "known_speaker_references",
+        ] where parts.contains(where: { $0.name == field }) {
+            throw MultipartFormError.invalidField(
+                name: field, reason: "Sortformer supports automatic anonymous speaker detection")
+        }
+        request.timestampGranularities = try timestampGranularitiesField(in: parts)
+        request.hotwords = try hotwordsField(in: parts)
         return request
+    }
+
+    private static func timestampGranularitiesField(
+        in parts: [MultipartFormPart]
+    ) throws -> [String] {
+        var values: [String] = []
+        for part in parts
+        where part.name == "timestamp_granularities[]" || part.name == "timestamp_granularities" {
+            guard let text = String(data: part.data, encoding: .utf8) else {
+                throw MultipartFormError.invalidField(
+                    name: "timestamp_granularities[]", reason: "the value is not UTF-8 text")
+            }
+            for item in text.split(separator: ",") {
+                let normalized = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !normalized.isEmpty else { continue }
+                guard normalized == "segment" || normalized == "word" else {
+                    throw MultipartFormError.invalidField(
+                        name: "timestamp_granularities[]", reason: "use segment or word")
+                }
+                if !values.contains(normalized) {
+                    values.append(normalized)
+                }
+            }
+        }
+        return values
+    }
+
+    private static func hotwordsField(in parts: [MultipartFormPart]) throws -> [String] {
+        var terms: [String] = []
+        for part in parts where part.name == "hotwords" || part.name == "hotwords[]" {
+            guard let text = String(data: part.data, encoding: .utf8) else {
+                throw MultipartFormError.invalidField(
+                    name: "hotwords", reason: "the value is not UTF-8 text")
+            }
+            for piece in text.split(whereSeparator: { $0 == "," || $0.isNewline }) {
+                let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, !terms.contains(trimmed) {
+                    terms.append(trimmed)
+                }
+            }
+        }
+        return terms
     }
 
     /// A text field's trimmed value, or `nil` when the field is absent or empty.
@@ -255,7 +319,8 @@ public enum MultipartFormParser {
         for segment in segments.dropFirst() {
             guard let equals = segment.firstIndex(of: "=") else { continue }
             let key = segment[..<equals].trimmingCharacters(in: .whitespaces).lowercased()
-            var value = segment[segment.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+            var value = segment[segment.index(after: equals)...].trimmingCharacters(
+                in: .whitespaces)
             if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
                 value = String(value.dropFirst().dropLast())
             }
