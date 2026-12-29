@@ -59,9 +59,11 @@ public final class CompiledTrace<Owner: Module>: CompiledTraceInvalidating {
     private let state: StateProvider
     private let body: Body
 
-    // Compiled on first call rather than at init, because weights load later.
-    // The lock keeps two concurrent first calls from installing rival traces.
-    private let lock = NSLock()
+    // Lock order: executionLock < MLX eval-lock < stateLock.
+    // `invalidate()` and `isCompiled` acquire only `stateLock`, never
+    // `executionLock`, keeping trace teardown safe against MLX's eval lock.
+    private let executionLock = NSLock()
+    private let stateLock = NSLock()
     private var function: (@Sendable ([MLXArray]) -> [MLXArray])?
     private var tracedOwner: ObjectIdentifier?
 
@@ -76,20 +78,25 @@ public final class CompiledTrace<Owner: Module>: CompiledTraceInvalidating {
 
     /// Whether the trace has been compiled.
     public var isCompiled: Bool {
-        lock.withLock { function != nil }
+        stateLock.withLock { function != nil }
     }
 
     /// Drops the compiled trace; the next call re-reads the module tree.
     public func invalidate() {
-        lock.withLock {
+        let retired = stateLock.withLock {
+            let retired = function
             function = nil
             tracedOwner = nil
+            return retired
         }
+        withExtendedLifetime(retired) {}
     }
 
     /// Runs the trace, compiling it on first use.
     public func callAsFunction(_ owner: Owner, _ arguments: [MLXArray]) -> [MLXArray] {
-        let traced = lock.withLock {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        let traced = stateLock.withLock {
             if let function {
                 precondition(
                     tracedOwner == ObjectIdentifier(owner),

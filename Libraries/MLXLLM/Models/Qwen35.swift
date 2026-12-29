@@ -270,10 +270,69 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     @ModuleInfo(key: "in_proj_b") var inProjB: Linear
     @ModuleInfo(key: "in_proj_a") var inProjA: Linear
 
+    private struct FusedInputSourceSignature {
+        let qkv: QuantizedLinear
+        let z: QuantizedLinear
+        let b: QuantizedLinear
+        let a: QuantizedLinear
+        let qkvWeight: MLXArray
+        let qkvScales: MLXArray
+        let qkvBiases: MLXArray?
+        let zWeight: MLXArray
+        let zScales: MLXArray
+        let zBiases: MLXArray?
+        let bWeight: MLXArray
+        let bScales: MLXArray
+        let bBiases: MLXArray?
+        let aWeight: MLXArray
+        let aScales: MLXArray
+        let aBiases: MLXArray?
+
+        init(
+            _ projections: (
+                qkv: QuantizedLinear, z: QuantizedLinear,
+                b: QuantizedLinear, a: QuantizedLinear
+            )
+        ) {
+            self.qkv = projections.qkv
+            self.z = projections.z
+            self.b = projections.b
+            self.a = projections.a
+            self.qkvWeight = projections.qkv.weight
+            self.qkvScales = projections.qkv.scales
+            self.qkvBiases = projections.qkv.biases
+            self.zWeight = projections.z.weight
+            self.zScales = projections.z.scales
+            self.zBiases = projections.z.biases
+            self.bWeight = projections.b.weight
+            self.bScales = projections.b.scales
+            self.bBiases = projections.b.biases
+            self.aWeight = projections.a.weight
+            self.aScales = projections.a.scales
+            self.aBiases = projections.a.biases
+        }
+
+        func matches(_ layer: Qwen35GatedDeltaNet) -> Bool {
+            layer.inProjQKV === qkv && layer.inProjZ === z
+                && layer.inProjB === b && layer.inProjA === a
+                && qkv.weight === qkvWeight && qkv.scales === qkvScales && qkv.biases === qkvBiases
+                && z.weight === zWeight && z.scales === zScales && z.biases === zBiases
+                && b.weight === bWeight && b.scales === bScales && b.biases === bBiases
+                && a.weight === aWeight && a.scales === aScales && a.biases === aBiases
+                && qkv.bias == nil && z.bias == nil && b.bias == nil && a.bias == nil
+                && qkv.globalScale == nil && z.globalScale == nil
+                && b.globalScale == nil && a.globalScale == nil
+                && Qwen35GatedDeltaNet.isQuantizedProjectionFrozen(qkv)
+                && Qwen35GatedDeltaNet.isQuantizedProjectionFrozen(z)
+                && Qwen35GatedDeltaNet.isQuantizedProjectionFrozen(b)
+                && Qwen35GatedDeltaNet.isQuantizedProjectionFrozen(a)
+        }
+    }
+
     // Inference-only cache. It is intentionally not registered in the module
     // topology, so checkpoint and adapter paths remain stable.
     private var fusedInProj: Linear?
-    private var fusedInputSourceSignature: [MLXArray]?
+    private var fusedInputSourceSignature: FusedInputSourceSignature?
     private var fusedInputPermanentlyIneligible = false
 
     @ParameterInfo(key: "dt_bias") var dtBias: MLXArray
@@ -395,35 +454,18 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     /// trace state registration.
     var fusedInputProjectionModule: Linear? { fusedInProj }
 
-    private func inputProjectionSourceSignature(
-        _ projections: (
-            qkv: QuantizedLinear, z: QuantizedLinear,
-            b: QuantizedLinear, a: QuantizedLinear
-        )
-    ) -> [MLXArray] {
-        [
-            projections.qkv.weight, projections.qkv.scales,
-            projections.z.weight, projections.z.scales,
-            projections.b.weight, projections.b.scales,
-            projections.a.weight, projections.a.scales,
-        ]
-            + [
-                projections.qkv.biases, projections.z.biases,
-                projections.b.biases, projections.a.biases,
-            ].compactMap { $0 }
-    }
-
-    private func sourceSignatureMatches(_ current: [MLXArray], _ cached: [MLXArray]) -> Bool {
-        current.count == cached.count
-            && zip(current, cached).allSatisfy { $0 === $1 }
+    private static func isQuantizedProjectionFrozen(_ linear: QuantizedLinear) -> Bool {
+        let frozen = linear.noGrad()
+        guard frozen.contains("weight"), frozen.contains("scales") else { return false }
+        if linear.biases != nil, !frozen.contains("biases") { return false }
+        return true
     }
 
     private func exactFrozenQuantizedInputProjections() -> (
         qkv: QuantizedLinear, z: QuantizedLinear,
         b: QuantizedLinear, a: QuantizedLinear
     )? {
-        // Reject ineligible module types and policies before traversing the
-        // trainable-parameter tree on hot decode forwards.
+        // Reject ineligible module types and policies before checking frozen state.
         guard let qkv = inProjQKV as? QuantizedLinear,
             let z = inProjZ as? QuantizedLinear,
             let b = inProjB as? QuantizedLinear,
@@ -446,11 +488,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             fusedInputPermanentlyIneligible = true
             return nil
         }
-        let prefixes = ["in_proj_qkv.", "in_proj_z.", "in_proj_b.", "in_proj_a."]
-        guard
-            !trainableParameters().flattened().contains(where: { key, _ in
-                prefixes.contains(where: key.hasPrefix)
-            })
+        guard Self.isQuantizedProjectionFrozen(qkv),
+            Self.isQuantizedProjectionFrozen(z),
+            Self.isQuantizedProjectionFrozen(b),
+            Self.isQuantizedProjectionFrozen(a)
         else { return nil }
         return (qkv, z, b, a)
     }
@@ -459,10 +500,7 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     func prepareFusedInputProjection() -> Bool {
         if fusedInputPermanentlyIneligible { return false }
         if let fusedInputSourceSignature {
-            guard let projections = exactFrozenQuantizedInputProjections(),
-                sourceSignatureMatches(
-                    inputProjectionSourceSignature(projections), fusedInputSourceSignature)
-            else {
+            guard fusedInputSourceSignature.matches(self) else {
                 fusedInProj = nil
                 self.fusedInputSourceSignature = nil
                 return false
@@ -540,7 +578,7 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             fusedInProj = nil
             return false
         }
-        fusedInputSourceSignature = inputProjectionSourceSignature(current)
+        fusedInputSourceSignature = FusedInputSourceSignature(current)
         return true
     }
 
@@ -2058,12 +2096,17 @@ extension Qwen35SparseMoeBlock {
         for linear in [gate, sharedExpertGate, sharedExpert.gateProj, sharedExpert.upProj, sharedExpert.downProj] {
             guard state.append(linear) else { return false }
         }
-        // Module.items() caches these child slots and refreshes them on module replacement.
-        let children = switchMLP.items()
-        let keys = switchMLP.hasFusedGateUp ? ["gate_up_proj", "down_proj"] : ["gate_proj", "up_proj", "down_proj"]
-        for key in keys {
-            guard case .module(let child)? = children[unwrapping: key],
-                let bank = child as? SwitchLinear, state.append(bank)
+        if switchMLP.hasFusedGateUp {
+            guard let gateUp = switchMLP.switchGateUpProj,
+                state.append(gateUp),
+                state.append(switchMLP.switchDownProj)
+            else { return false }
+        } else {
+            guard let gate = switchMLP.switchGateProj,
+                let up = switchMLP.switchUpProj,
+                state.append(gate),
+                state.append(up),
+                state.append(switchMLP.switchDownProj)
             else { return false }
         }
         return true

@@ -193,6 +193,23 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     public func streamChatCompletion(
         request: OpenAIChatCompletionRequest
     ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
+        try await streamChatCompletion(request: request, onRelease: nil)
+    }
+
+    /// Runs container generation while invoking `onRelease` exactly once after
+    /// the request fails before streaming OR after its underlying
+    /// `generationTask` finishes (`Stream.defaultStream.synchronize()` done)
+    /// and `executionGate` is released.
+    func streamChatCompletion(
+        request: OpenAIChatCompletionRequest,
+        onRelease: (@Sendable () -> Void)?
+    ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
+        var releaseTransferred = false
+        defer {
+            if !releaseTransferred {
+                onRelease?()
+            }
+        }
         try Self.validateSamplingControls(request)
         let userInput = try prepareUserInput(for: request)
         do {
@@ -248,6 +265,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 constraint: constraint)
             let gate = executionGate
             gateTransferred = true
+            releaseTransferred = true
             return AsyncThrowingStream { continuation in
                 let task = Task {
                     var failure: (any Error)? = nil
@@ -266,6 +284,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         MLX.Memory.clearCache()
                     }
                     gate.release()
+                    onRelease?()
                     continuation.finish(throwing: failure)
                 }
                 continuation.onTermination = { _ in
@@ -339,6 +358,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         let tok = tokenizer
         let parserFormat = request.reasoningParser ?? .none
         gateTransferred = true
+        releaseTransferred = true
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var reasoning = emitter
@@ -434,6 +454,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                     MLX.Memory.clearCache()
                 }
                 gate.release()
+                onRelease?()
                 continuation.finish()
             }
             continuation.onTermination = { _ in

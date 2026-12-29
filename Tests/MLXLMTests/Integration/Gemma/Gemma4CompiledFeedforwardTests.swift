@@ -522,4 +522,95 @@ struct Gemma4CompiledFeedforwardTests {
         }
         #expect(retained == nil)
     }
+
+    /// Hammers a fresh uncompiled MoE `Gemma4DecoderLayer` from multiple
+    /// concurrent threads across mixed decode shapes so first-time
+    /// `compile_fuse` overlaps with `feedforwardCompilationState()` callers.
+    /// Must never crash in `mlx_array_dtype` and must match eager bytes.
+    @Test func concurrentFirstCompileAndMixedDecodeShapesAreRaceFree() throws {
+        let layer = try layer()
+        let shapes: [(rows: Int, width: Int)] = [
+            (1, 1), (2, 1), (4, 1), (7, 1), (1, 2), (2, 2), (8, 1), (1, 3),
+        ]
+        var inputs: [MLXArray] = []
+        var references: [Data] = []
+        for (index, shape) in shapes.enumerated() {
+            let x = MLXRandom.normal(
+                [shape.rows, shape.width, 128], key: MLXRandom.key(UInt64(9900 + index))
+            ).asType(.bfloat16)
+            eval(x)
+            let expected = layer.feedforward(x, isExpertPrefill: false)
+            eval(expected)
+            inputs.append(x)
+            references.append(expected.asData(access: .copy).data)
+        }
+        #expect(!layer.feedforwardTraceIsCompiled)
+
+        final class ConcurrentStressState: @unchecked Sendable {
+            let readyLock = NSLock()
+            var readyCount = 0
+            let startGate = DispatchSemaphore(value: 0)
+            let failureLock = NSLock()
+            var mismatches: [String] = []
+            var stateProbeNilCount = 0
+
+            func waitForStart(workerCount: Int) {
+                readyLock.lock()
+                readyCount += 1
+                let releaseAll = readyCount == workerCount
+                readyLock.unlock()
+                if releaseAll {
+                    for _ in 0 ..< workerCount { startGate.signal() }
+                }
+                startGate.wait()
+            }
+
+            func recordNilState() {
+                failureLock.withLock { stateProbeNilCount += 1 }
+            }
+
+            func recordMismatch(_ message: String) {
+                failureLock.withLock { mismatches.append(message) }
+            }
+
+            func summary() -> (nilCount: Int, mismatches: [String]) {
+                failureLock.withLock { (stateProbeNilCount, mismatches) }
+            }
+        }
+
+        let workerCount = 8
+        let iterationsPerWorker = 12
+        let state = ConcurrentStressState()
+
+        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+            // Release all workers together so they collide on the first
+            // uncompiled `callAsFunction` -> `compile_fuse` transition.
+            state.waitForStart(workerCount: workerCount)
+
+            for iter in 0 ..< iterationsPerWorker {
+                let shapeIndex = (worker + iter) % shapes.count
+                let x = inputs[shapeIndex]
+                let expectedData = references[shapeIndex]
+                // Interleave direct state reads alongside compiled calls,
+                // mirroring the production Thread 38 / Thread 43 crash shape.
+                if iter.isMultiple(of: 2), layer.feedforwardCompilationState() == nil {
+                    state.recordNilState()
+                }
+                let actual = layer.feedforwardWithCompilation(x, isExpertPrefill: false)
+                eval(actual)
+                let actualData = actual.asData(access: .copy).data
+                if actualData != expectedData {
+                    state.recordMismatch(
+                        "worker=\(worker) iter=\(iter) shape=\(shapes[shapeIndex])")
+                }
+            }
+        }
+
+        let summary = state.summary()
+        #expect(summary.nilCount == 0)
+        #expect(summary.mismatches.isEmpty, "Mismatches: \(summary.mismatches.prefix(5))")
+        if compiledEnabled {
+            #expect(layer.feedforwardTraceIsCompiled)
+        }
+    }
 }
