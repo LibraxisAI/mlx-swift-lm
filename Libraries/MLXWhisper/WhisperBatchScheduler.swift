@@ -15,6 +15,18 @@ public struct WhisperBatchConfig: Sendable, Equatable {
     public var maxWaitSeconds: Double
     /// Trigger `Memory.clearCache()` after a batch when cached Metal buffers exceed this limit.
     public var cacheClearThresholdBytes: Int
+    /// Longest single-window request that gets live priority, in seconds.
+    public var livePriorityMaxSeconds: Double
+    /// Decode steps a background batch runs between checks for waiting live requests.
+    public var yieldStride: Int
+    /// Windows a background batch encodes between checks for waiting live requests.
+    public var backgroundEncoderMicroBatchSize: Int
+    /// Maximum live batches served during one pause of a background batch.
+    public var maxLiveYieldBurst: Int
+    /// Maximum pauses per background batch. Zero turns preemption off.
+    public var maxYieldsPerBatch: Int
+    /// Total paused seconds after which a background batch stops yielding.
+    public var maxPreemptWaitSeconds: Double
 
     public init(
         maxBatchSize: Int = 8,
@@ -22,7 +34,13 @@ public struct WhisperBatchConfig: Sendable, Equatable {
         coalesceDelaySeconds: Double = 0.020,
         maxShortBypassRounds: Int = 3,
         maxWaitSeconds: Double = 6.0,
-        cacheClearThresholdBytes: Int = 512 * 1024 * 1024
+        cacheClearThresholdBytes: Int = 512 * 1024 * 1024,
+        livePriorityMaxSeconds: Double = 12.0,
+        yieldStride: Int = 4,
+        backgroundEncoderMicroBatchSize: Int = 2,
+        maxLiveYieldBurst: Int = 2,
+        maxYieldsPerBatch: Int = 8,
+        maxPreemptWaitSeconds: Double = 6.0
     ) {
         self.maxBatchSize = max(1, maxBatchSize)
         self.maxLongWaveBatchSize = max(1, min(maxLongWaveBatchSize, self.maxBatchSize))
@@ -30,6 +48,13 @@ public struct WhisperBatchConfig: Sendable, Equatable {
         self.maxShortBypassRounds = max(1, maxShortBypassRounds)
         self.maxWaitSeconds = max(0.1, maxWaitSeconds)
         self.cacheClearThresholdBytes = max(0, cacheClearThresholdBytes)
+        self.livePriorityMaxSeconds = max(0.0, livePriorityMaxSeconds)
+        self.yieldStride = max(1, yieldStride)
+        self.backgroundEncoderMicroBatchSize = max(
+            1, min(backgroundEncoderMicroBatchSize, self.maxBatchSize))
+        self.maxLiveYieldBurst = max(1, maxLiveYieldBurst)
+        self.maxYieldsPerBatch = max(0, maxYieldsPerBatch)
+        self.maxPreemptWaitSeconds = max(0.0, maxPreemptWaitSeconds)
     }
 
     /// Resolve runtime overrides from `MLX_WHISPER_BATCH_*` environment variables.
@@ -50,6 +75,26 @@ public struct WhisperBatchConfig: Sendable, Equatable {
         if let raw = env["MLX_WHISPER_BATCH_MAX_BYPASS"].flatMap(Int.init), raw >= 1 {
             config.maxShortBypassRounds = raw
         }
+        if let raw = env["MLX_WHISPER_BATCH_LIVE_MAX_SECONDS"].flatMap(Double.init), raw >= 0 {
+            config.livePriorityMaxSeconds = raw
+        }
+        if let raw = env["MLX_WHISPER_BATCH_YIELD_STRIDE"].flatMap(Int.init), raw >= 1 {
+            config.yieldStride = raw
+        }
+        if let raw = env["MLX_WHISPER_BATCH_ENCODER_MICRO_SIZE"].flatMap(Int.init), raw >= 1 {
+            config.backgroundEncoderMicroBatchSize = raw
+        }
+        config.backgroundEncoderMicroBatchSize = min(
+            config.backgroundEncoderMicroBatchSize, config.maxBatchSize)
+        if let raw = env["MLX_WHISPER_BATCH_LIVE_BURST"].flatMap(Int.init), raw >= 1 {
+            config.maxLiveYieldBurst = raw
+        }
+        if let raw = env["MLX_WHISPER_BATCH_MAX_YIELDS"].flatMap(Int.init), raw >= 0 {
+            config.maxYieldsPerBatch = raw
+        }
+        if let raw = env["MLX_WHISPER_BATCH_MAX_PREEMPT_SECONDS"].flatMap(Double.init), raw >= 0 {
+            config.maxPreemptWaitSeconds = raw
+        }
         return config
     }
 }
@@ -61,6 +106,7 @@ struct WhisperBatchInput: @unchecked Sendable {
     let samples: [Float]
     let windowStartSeconds: Double
     let windowSeconds: Double
+    /// Live priority: one window no longer than `livePriorityMaxSeconds`.
     let isShortRequest: Bool
     let options: WhisperTranscriptionOptions
     let withTimestamps: Bool
@@ -109,35 +155,66 @@ struct WhisperWindowOutcome: Sendable {
     }
 }
 
+/// Cooperative preemption hook for one background batch.
+/// The executor calls it only on the scheduler's worker queue.
+struct WhisperBatchYieldControl {
+    /// Windows to encode between checks.
+    let encoderMicroBatchSize: Int
+    /// Decode steps between checks.
+    let decodeStride: Int
+    /// True when a live request waits and this batch still has pause budget.
+    let shouldYield: () -> Bool
+    /// Runs waiting live batches, then returns.
+    let yieldNow: () -> Void
+    /// Decoders this deep drop cross-attention KV while paused and rebuild it on resume.
+    var releaseCrossKVMinLayers = 16
+}
+
 /// Deterministic shortest-job-first queue with bounded anti-starvation.
+///
+/// Three tiers: live clips, longer single-window chunks, and multi-window requests.
+/// Live and chunk items batch across requests and never share a batch.
 struct WhisperBatchQueue {
+    private enum Tier {
+        case live
+        case chunk
+        case long
+    }
+
     private struct RequestMeta {
         var remainingQueued: Int
         var hasStarted: Bool
         var skippedShortRounds: Int
         var oldestEnqueuedAt: Double
         var oldestSeq: UInt64
-        var isShort: Bool
+        var tier: Tier
     }
 
     private(set) var items: [WhisperBatchInput] = []
+    private(set) var liveCount = 0
     private var metaByRequest: [UUID: RequestMeta] = [:]
 
     var isEmpty: Bool { items.isEmpty }
     var count: Int { items.count }
 
     var hasLongRequest: Bool {
-        metaByRequest.values.contains { !$0.isShort && $0.remainingQueued > 0 }
+        metaByRequest.values.contains { $0.tier == .long && $0.remainingQueued > 0 }
     }
 
-    var shortCount: Int {
-        items.reduce(0) { $0 + ($1.isShortRequest ? 1 : 0) }
+    var chunkCount: Int {
+        items.reduce(0) { $0 + (Self.tier(of: $1) == .chunk ? 1 : 0) }
+    }
+
+    private static func tier(of item: WhisperBatchInput) -> Tier {
+        if item.isShortRequest { return .live }
+        return item.windowCount == 1 ? .chunk : .long
     }
 
     mutating func enqueue(_ newItems: [WhisperBatchInput]) {
         guard !newItems.isEmpty else { return }
         for item in newItems {
             items.append(item)
+            if item.isShortRequest { liveCount += 1 }
             if var meta = metaByRequest[item.requestId] {
                 meta.remainingQueued += 1
                 meta.oldestEnqueuedAt = min(meta.oldestEnqueuedAt, item.enqueuedAt)
@@ -150,7 +227,7 @@ struct WhisperBatchQueue {
                     skippedShortRounds: 0,
                     oldestEnqueuedAt: item.enqueuedAt,
                     oldestSeq: item.enqueueSeq,
-                    isShort: item.isShortRequest
+                    tier: Self.tier(of: item)
                 )
             }
         }
@@ -166,6 +243,7 @@ struct WhisperBatchQueue {
             return false
         }
         metaByRequest.removeValue(forKey: requestId)
+        liveCount -= removed.filter(\.isShortRequest).count
         return removed
     }
 
@@ -180,39 +258,18 @@ struct WhisperBatchQueue {
     mutating func popNextBatch(config: WhisperBatchConfig, now: Double) -> [WhisperBatchInput] {
         guard !items.isEmpty else { return [] }
 
-        let starvedLongId = findStarvedLongRequest(config: config, now: now)
-        if let starvedLongId {
-            return popLongRequestBatch(requestId: starvedLongId, config: config)
+        if let starvedId = findStarvedRequest(config: config, now: now) {
+            if metaByRequest[starvedId]?.tier == .long {
+                return popLongRequestBatch(requestId: starvedId, config: config)
+            }
+            return popSingleWindowBatch(tier: .chunk, config: config)
         }
 
-        if items.contains(where: \.isShortRequest) {
-            var batch: [WhisperBatchInput] = []
-            var remaining: [WhisperBatchInput] = []
-            remaining.reserveCapacity(items.count)
-
-            let shortCandidates = items.filter(\.isShortRequest)
-                .sorted { $0.enqueueSeq < $1.enqueueSeq }
-            let selectedSeqs = Set(shortCandidates.prefix(config.maxBatchSize).map(\.enqueueSeq))
-
-            for item in items {
-                if item.isShortRequest && selectedSeqs.contains(item.enqueueSeq) {
-                    batch.append(item)
-                } else {
-                    remaining.append(item)
-                }
-            }
-            batch.sort { $0.enqueueSeq < $1.enqueueSeq }
-            items = remaining
-
-            for item in batch {
-                markDispatched(item)
-            }
-            // Age every long request that yielded this round to prevent starvation.
-            for (reqId, var meta) in metaByRequest where !meta.isShort && meta.remainingQueued > 0 {
-                meta.skippedShortRounds += 1
-                metaByRequest[reqId] = meta
-            }
-            return batch
+        if liveCount > 0 {
+            return popSingleWindowBatch(tier: .live, config: config)
+        }
+        if chunkCount > 0 {
+            return popSingleWindowBatch(tier: .chunk, config: config)
         }
 
         guard let targetLongId = pickShortestLongRequest() else {
@@ -223,9 +280,39 @@ struct WhisperBatchQueue {
         return popLongRequestBatch(requestId: targetLongId, config: config)
     }
 
-    private func findStarvedLongRequest(config: WhisperBatchConfig, now: Double) -> UUID? {
+    /// Live items only, for serving a paused background batch.
+    mutating func popLiveBatch(config: WhisperBatchConfig) -> [WhisperBatchInput] {
+        guard liveCount > 0 else { return [] }
+        return popSingleWindowBatch(tier: .live, config: config)
+    }
+
+    private mutating func popSingleWindowBatch(
+        tier: Tier,
+        config: WhisperBatchConfig
+    ) -> [WhisperBatchInput] {
+        let candidates = items.filter { Self.tier(of: $0) == tier }
+            .sorted { $0.enqueueSeq < $1.enqueueSeq }
+        let batch = Array(candidates.prefix(config.maxBatchSize))
+        let selectedSeqs = Set(batch.map(\.enqueueSeq))
+        items.removeAll { selectedSeqs.contains($0.enqueueSeq) }
+
+        for item in batch {
+            markDispatched(item)
+        }
+        // Age every request in a lower tier to prevent starvation.
+        for (reqId, var meta) in metaByRequest where meta.remainingQueued > 0 {
+            let bypassed = tier == .live ? meta.tier != .live : meta.tier == .long
+            if bypassed {
+                meta.skippedShortRounds += 1
+                metaByRequest[reqId] = meta
+            }
+        }
+        return batch
+    }
+
+    private func findStarvedRequest(config: WhisperBatchConfig, now: Double) -> UUID? {
         metaByRequest.compactMap { reqId, meta -> (UUID, Int, Double, UInt64)? in
-            guard !meta.isShort, meta.remainingQueued > 0 else { return nil }
+            guard meta.tier != .live, meta.remainingQueued > 0 else { return nil }
             let waited = now - meta.oldestEnqueuedAt
             guard meta.skippedShortRounds >= config.maxShortBypassRounds
                 || waited >= config.maxWaitSeconds
@@ -244,7 +331,7 @@ struct WhisperBatchQueue {
 
     private func pickShortestLongRequest() -> UUID? {
         metaByRequest.compactMap { reqId, meta -> (UUID, Int, UInt64)? in
-            guard !meta.isShort, meta.remainingQueued > 0 else { return nil }
+            guard meta.tier == .long, meta.remainingQueued > 0 else { return nil }
             return (reqId, meta.remainingQueued, meta.oldestSeq)
         }
         .sorted { lhs, rhs in
@@ -280,6 +367,7 @@ struct WhisperBatchQueue {
     }
 
     private mutating func markDispatched(_ item: WhisperBatchInput) {
+        if item.isShortRequest { liveCount -= 1 }
         guard var meta = metaByRequest[item.requestId] else { return }
         meta.hasStarted = true
         meta.remainingQueued = max(0, meta.remainingQueued - 1)
@@ -301,6 +389,14 @@ protocol WhisperBatchExecuting: AnyObject, Sendable {
         onLanguageDetected: (UUID, Int) -> Void,
         onWindowComplete: (Int, WhisperWindowOutcome) -> Void
     ) throws
+    /// Same as above with a preemption hook. `nil` means run to completion.
+    func executeBatch(
+        _ items: [WhisperBatchInput],
+        isCancelled: (UUID) -> Bool,
+        onLanguageDetected: (UUID, Int) -> Void,
+        onWindowComplete: (Int, WhisperWindowOutcome) -> Void,
+        yieldControl: WhisperBatchYieldControl?
+    ) throws
     func detectLanguage(pcm16kMono samples: [Float]) throws -> String
     func assembleTokens(_ tokens: [Int]) -> String
     func currentPeakMemoryBytes() -> Int
@@ -309,8 +405,27 @@ protocol WhisperBatchExecuting: AnyObject, Sendable {
     func unload()
 }
 
+extension WhisperBatchExecuting {
+    /// Executors without yield points run the whole batch.
+    func executeBatch(
+        _ items: [WhisperBatchInput],
+        isCancelled: (UUID) -> Bool,
+        onLanguageDetected: (UUID, Int) -> Void,
+        onWindowComplete: (Int, WhisperWindowOutcome) -> Void,
+        yieldControl: WhisperBatchYieldControl?
+    ) throws {
+        try executeBatch(
+            items,
+            isCancelled: isCancelled,
+            onLanguageDetected: onLanguageDetected,
+            onWindowComplete: onWindowComplete
+        )
+    }
+}
+
 /// Event-driven single-worker GPU scheduler owning `WhisperModel` execution.
 /// Accepts concurrent submissions without blocking Swift's cooperative thread pool.
+/// A background batch pauses at the executor's yield points so live clips run first.
 final class WhisperBatchScheduler: @unchecked Sendable {
     private final class PendingRequest {
         let id: UUID
@@ -369,6 +484,8 @@ final class WhisperBatchScheduler: @unchecked Sendable {
     private var workerRunning: Bool = false
     private var coalesceScheduled: Bool = false
     private var coalesceGeneration: UInt64 = 0
+    /// Confined to `workerQueue`. At most one batch is ever suspended.
+    private var yieldDepth = 0
 
     init(
         executor: any WhisperBatchExecuting,
@@ -406,9 +523,10 @@ final class WhisperBatchScheduler: @unchecked Sendable {
         }
 
         let windows = WhisperAudio.splitIntoWindows(samples: samples)
-        let isShort = windows.count == 1
+        let isSingleWindow = windows.count == 1
+        let isLive = isSingleWindow && durationSeconds <= batchConfig.livePriorityMaxSeconds
         let withTimestamps: Bool
-        if isShort {
+        if isSingleWindow {
             withTimestamps = options.withTimestamps
         } else {
             withTimestamps = true
@@ -437,7 +555,7 @@ final class WhisperBatchScheduler: @unchecked Sendable {
                         samples: slice,
                         windowStartSeconds: window.startSeconds,
                         windowSeconds: window.durationSeconds,
-                        isShortRequest: isShort,
+                        isShortRequest: isLive,
                         options: options,
                         withTimestamps: withTimestamps,
                         initialPromptTokens: idx == 0 ? initialPromptTokens : [],
@@ -547,7 +665,8 @@ final class WhisperBatchScheduler: @unchecked Sendable {
         let shouldStartImmediately =
             batchConfig.coalesceDelaySeconds <= 0
             || queue.hasLongRequest
-            || queue.shortCount >= batchConfig.maxBatchSize
+            || queue.liveCount >= batchConfig.maxBatchSize
+            || queue.chunkCount >= batchConfig.maxBatchSize
             || !controlOps.isEmpty
 
         if shouldStartImmediately {
@@ -629,7 +748,61 @@ final class WhisperBatchScheduler: @unchecked Sendable {
         }
     }
 
+    /// Pause budget and hooks for one background batch. Runs on `workerQueue` only.
+    private func makeYieldControl() -> WhisperBatchYieldControl {
+        var pauses = 0
+        var pausedSeconds = 0.0
+        return WhisperBatchYieldControl(
+            encoderMicroBatchSize: batchConfig.backgroundEncoderMicroBatchSize,
+            decodeStride: batchConfig.yieldStride,
+            shouldYield: { [self] in
+                pauses < batchConfig.maxYieldsPerBatch
+                    && pausedSeconds < batchConfig.maxPreemptWaitSeconds
+                    && shouldYieldForLive()
+            },
+            yieldNow: { [self] in
+                let pauseStart = clock()
+                if yieldToLiveIfNeeded() {
+                    pauses += 1
+                    pausedSeconds += clock() - pauseStart
+                }
+            }
+        )
+    }
+
+    /// True when a live request waits and no batch is already suspended. `workerQueue` only.
+    private func shouldYieldForLive() -> Bool {
+        guard yieldDepth == 0 else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return queue.liveCount > 0
+    }
+
+    /// Run up to `maxLiveYieldBurst` live batches inside a paused background batch.
+    /// Control ops and cache clears wait for `drainLoop`. Returns true if any batch ran.
+    private func yieldToLiveIfNeeded() -> Bool {
+        dispatchPrecondition(condition: .onQueue(workerQueue))
+        guard yieldDepth == 0 else { return false }
+        yieldDepth += 1
+        defer { yieldDepth -= 1 }
+
+        var served = 0
+        while served < batchConfig.maxLiveYieldBurst {
+            lock.lock()
+            let batch = queue.popLiveBatch(config: batchConfig)
+            lock.unlock()
+            if batch.isEmpty { break }
+            execute(batch: batch)
+            served += 1
+        }
+        return served > 0
+    }
+
     private func execute(batch: [WhisperBatchInput]) {
+        // Live batches never yield, so live work cannot preempt live work.
+        let canYield =
+            batchConfig.maxYieldsPerBatch > 0 && !batch.allSatisfy(\.isShortRequest)
+        let yieldControl = canYield ? makeYieldControl() : nil
         do {
             try executor.executeBatch(
                 batch,
@@ -653,7 +826,8 @@ final class WhisperBatchScheduler: @unchecked Sendable {
                     guard let self else { return }
                     let item = batch[slotIndex]
                     self.recordWindowOutcome(requestId: item.requestId, outcome: outcome)
-                }
+                },
+                yieldControl: yieldControl
             )
         } catch {
             failRequests(in: batch, error: error)
