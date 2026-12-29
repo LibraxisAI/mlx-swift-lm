@@ -66,6 +66,10 @@ public struct ServerPropsResponse: Codable, Sendable, Equatable {
     public var supportsChatCompletions: Bool
     public var supportsResponses: Bool
     public var supportsTokenUtilities: Bool
+    /// Where uploads to `/v1/audio/transcriptions` live while they are decoded.
+    /// Clients that carry audio which must not be stored require `memory`; builds that
+    /// staged uploads in temporary files do not report this field.
+    public var transcriptionAudioStorage: String
     public var engine: ServerEngineCapabilities?
 
     private enum CodingKeys: String, CodingKey {
@@ -74,6 +78,7 @@ public struct ServerPropsResponse: Codable, Sendable, Equatable {
         case supportsChatCompletions = "supports_chat_completions"
         case supportsResponses = "supports_responses"
         case supportsTokenUtilities = "supports_token_utilities"
+        case transcriptionAudioStorage = "transcription_audio_storage"
         case engine
     }
 
@@ -86,6 +91,7 @@ public struct ServerPropsResponse: Codable, Sendable, Equatable {
         self.supportsChatCompletions = true
         self.supportsResponses = true
         self.supportsTokenUtilities = true
+        self.transcriptionAudioStorage = MLXWhisperContainerEngine.uploadStorage
         self.engine = engine
     }
 }

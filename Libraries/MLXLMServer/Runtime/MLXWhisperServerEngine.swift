@@ -230,6 +230,9 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
         return Int(max(0, secondsMs + attosecondsMs))
     }
 
+    /// Reported by `/props`. `decodeAudio(for:)` must never stage an upload on disk.
+    static let uploadStorage = "memory"
+
     /// Decode uploaded audio bytes purely in memory (zero temp files) and map
     /// decoder failures onto the stable `undecodableAudio` HTTP 400 error.
     static func decodeAudio(for request: OpenAITranscriptionRequest) throws -> [Float] {
