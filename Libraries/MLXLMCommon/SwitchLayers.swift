@@ -481,6 +481,11 @@ open class SwitchGLU: Module {
     @ModuleInfo(key: "gate_up_proj") var gateUpProj: SwitchLinear?
     @ModuleInfo(key: "down_proj") var downProj: SwitchLinear
 
+    package var switchGateProj: SwitchLinear? { gateProj }
+    package var switchUpProj: SwitchLinear? { upProj }
+    package var switchGateUpProj: SwitchLinear? { gateUpProj }
+    package var switchDownProj: SwitchLinear { downProj }
+
     let inputDims: Int
     let hiddenDims: Int
     let numExperts: Int
@@ -1295,6 +1300,7 @@ open class SwitchGLU: Module {
 open class SwitchLinear: Module, Quantizable {
     @ModuleInfo(key: "weight") public internal(set) var weight: MLXArray
     @ModuleInfo(key: "bias") var bias: MLXArray?
+    package var switchBias: MLXArray? { bias }
 
     let inputDims: Int
     let outputDims: Int

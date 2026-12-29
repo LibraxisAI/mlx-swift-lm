@@ -30,7 +30,8 @@ public enum MLXServerMTPMode: Sendable, Equatable {
 }
 
 public struct MLXServerConfiguration: Sendable, Equatable {
-    public var model: String
+    /// Primary generation model id or path; `nil` in whisper-only mode.
+    public var model: String?
     public var revision: String
     public var host: String
     public var port: Int
@@ -39,6 +40,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var reasoningParser: ReasoningParserFormat?
     public var embeddingModel: String?
     public var whisperModel: String?
+    public var sortformerModelDirectory: String?
     public var servedModelName: String?
     public var batchV2: Bool
     public var maxConcurrency: Int?
@@ -53,7 +55,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
     public var modelAliases: [String]
 
     public init(
-        model: String,
+        model: String?,
         revision: String = "main",
         host: String = "127.0.0.1",
         port: Int = 8080,
@@ -62,6 +64,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         reasoningParser: ReasoningParserFormat? = nil,
         embeddingModel: String? = nil,
         whisperModel: String? = nil,
+        sortformerModelDirectory: String? = nil,
         servedModelName: String? = nil,
         batchV2: Bool = false,
         maxConcurrency: Int? = nil,
@@ -81,6 +84,7 @@ public struct MLXServerConfiguration: Sendable, Equatable {
         self.reasoningParser = reasoningParser
         self.embeddingModel = embeddingModel
         self.whisperModel = whisperModel
+        self.sortformerModelDirectory = sortformerModelDirectory
         self.servedModelName = servedModelName
         self.batchV2 = batchV2
         self.maxConcurrency = maxConcurrency
@@ -109,6 +113,7 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
     case invalidMTPMode(String, String)
     case invalidMTPMaxDraft(String, String)
     case emptyServedModelName
+    case sortformerRequiresWhisper
 
     public var errorDescription: String? {
         switch self {
@@ -130,6 +135,8 @@ public enum MLXServerCLIError: Error, LocalizedError, Equatable {
             return "\(option) requires an integer in 1...5 (got '\(value)')"
         case .emptyServedModelName:
             return "The served model name must not be empty"
+        case .sortformerRequiresWhisper:
+            return "Sortformer requires a configured Whisper model"
         }
     }
 }
@@ -139,13 +146,18 @@ public enum MLXServerCLI {
         arguments: [String] = CommandLine.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> MLXServerCLICommand {
-        var model = environment["MLX_SERVER_MODEL"] ?? "mlx-community/Qwen3-0.6B-4bit"
+        var explicitModel = environment["MLX_SERVER_MODEL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if explicitModel?.isEmpty == true {
+            explicitModel = nil
+        }
         var revision = environment["MLX_SERVER_REVISION"] ?? "main"
         var host = environment["MLX_SERVER_HOST"] ?? "127.0.0.1"
         var port = Int(environment["MLX_SERVER_PORT"] ?? "") ?? 8080
         var modelType = environment["MLX_SERVER_MODEL_TYPE"]
         var toolCallParser = environment["MLX_SERVER_TOOL_CALL_PARSER"]
         var embeddingModel = environment["MLX_SERVER_EMBEDDING_MODEL"]
+        var sortformerModelDirectory = environment["MLX_SERVER_SORTFORMER_MODEL_DIR"]
         var whisperModel = environment["MLX_SERVER_WHISPER_MODEL"]
         var servedModelName = environment["MLX_SERVER_SERVED_MODEL_NAME"]
         var batchV2 = environment["MLX_SERVER_BATCH_V2"]
@@ -171,7 +183,7 @@ public enum MLXServerCLI {
             case "--list-routes":
                 return .listRoutes
             case "--model", "-m":
-                model = try value(after: option, arguments: arguments, index: &index)
+                explicitModel = try value(after: option, arguments: arguments, index: &index)
             case "--revision":
                 revision = try value(after: option, arguments: arguments, index: &index)
             case "--host":
@@ -194,6 +206,9 @@ public enum MLXServerCLI {
                 embeddingModel = try value(after: option, arguments: arguments, index: &index)
             case "--whisper-model":
                 whisperModel = try value(after: option, arguments: arguments, index: &index)
+            case "--sortformer-model-dir":
+                sortformerModelDirectory = try value(
+                    after: option, arguments: arguments, index: &index)
             case "--served-model-name":
                 servedModelName = try value(after: option, arguments: arguments, index: &index)
             case "--batch-v2":
@@ -222,7 +237,7 @@ public enum MLXServerCLI {
                 if option.hasPrefix("-") {
                     throw MLXServerCLIError.unknownOption(option)
                 }
-                model = option
+                explicitModel = option
             }
             index += 1
         }
@@ -238,6 +253,18 @@ public enum MLXServerCLI {
         let parsedMTPMode = try parseMTPMode(mtpMode, option: mtpModeOption)
         let parsedMTPMaxDraft = try parseMTPMaxDraft(mtpMaxDraft, option: mtpMaxDraftOption)
 
+        let hasWhisperModel =
+            whisperModel.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            ?? false
+        let model: String?
+        if let explicitModel {
+            model = explicitModel
+        } else if hasWhisperModel {
+            model = nil
+        } else {
+            model = "mlx-community/Qwen3-0.6B-4bit"
+        }
+
         return .run(
             .init(
                 model: model,
@@ -249,6 +276,7 @@ public enum MLXServerCLI {
                 reasoningParser: reasoningParser,
                 embeddingModel: embeddingModel,
                 whisperModel: whisperModel,
+                sortformerModelDirectory: sortformerModelDirectory,
                 servedModelName: servedModelName,
                 batchV2: enableBatchV2,
                 maxConcurrency: try positiveInteger(maxConcurrency, option: "--max-concurrency"),
@@ -288,7 +316,9 @@ public enum MLXServerCLI {
               --tool-call-parser <parser>  auto, json, lfm2, xml_function, glm4, gemma, gemma4, kimi_k2, minimax_m2, mistral, llama3_json, harmony
               --reasoning-parser <parser>  none, deepseek_r1, qwen3, harmony
               --embedding-model <id>       Optional embedding model id for /v1/embeddings
-              --whisper-model <id-or-path> Optional Whisper model for /v1/audio/transcriptions
+              --whisper-model <id-or-path> Whisper model for /v1/audio/transcriptions
+              --sortformer-model-dir <path> Local Sortformer weights for optional diarization
+                                           (omit --model to run whisper-only mode)
               --batch-v2                   Enable continuous batching on supported text models
               --max-concurrency <N>        Maximum active continuous-batching requests
               --kv-cache-mb <N>            Continuous-batching KV budget in MiB

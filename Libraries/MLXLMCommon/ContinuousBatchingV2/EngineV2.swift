@@ -14,6 +14,108 @@ import os
 
 private let log = Logger(subsystem: "darkbloom", category: "CBv2Engine")
 
+/// Errors surfaced when an external caller requests exclusive model access
+/// while `EngineV2` cannot quiesce for it.
+public enum CBv2ExclusiveModelAccessError: Error, LocalizedError, Equatable, Sendable {
+    case engineShuttingDown
+    case engineUnhealthy
+
+    public var errorDescription: String? {
+        switch self {
+        case .engineShuttingDown:
+            "The batching engine is shutting down."
+        case .engineUnhealthy:
+            "The batching engine is unhealthy."
+        }
+    }
+}
+
+/// Idempotent lease that keeps `EngineLoopV2` quiesced between steps while an
+/// external caller (for example the container fallback engine) owns the shared
+/// model weights and compiled caches. Dropping the lease releases it safely.
+///
+/// A holder may cooperatively lend the model back to `EngineLoopV2` via
+/// `yieldToEngine()` without relinquishing its slot at the head of the waiter
+/// queue, keeping the same lease token across the pause.
+public final class CBv2ExclusiveModelAccessLease: @unchecked Sendable {
+    /// `lock` guards `shouldYield`, `onRelease`, `lend`, and `revocation`. It
+    /// is never held across an `await` or while calling into `EngineLoopV2`.
+    private let lock = NSLock()
+    private var shouldYield: (@Sendable () -> Bool)?
+    private var onRelease: (@Sendable () -> Void)?
+    private var lend: (@Sendable () async throws -> Void)?
+    private var revocation: (any Error)?
+
+    init(
+        shouldYield: @escaping @Sendable () -> Bool = { false },
+        onRelease: @escaping @Sendable () -> Void,
+        lend: @escaping @Sendable () async throws -> Void = {}
+    ) {
+        self.shouldYield = shouldYield
+        self.onRelease = onRelease
+        self.lend = lend
+    }
+
+    package var isHeld: Bool {
+        lock.withLock { onRelease != nil }
+    }
+
+    /// True while the lease is active and `EngineV2` has queued/active work
+    /// or needs to unwind for shutdown or health failure. Always `false` after `release()`.
+    public var shouldYieldToEngine: Bool {
+        let probe: (@Sendable () -> Bool)? = lock.withLock {
+            guard onRelease != nil else { return nil }
+            return shouldYield
+        }
+        return probe?() ?? false
+    }
+
+    /// Lends the model to `EngineLoopV2` for a bounded burst of steps and
+    /// suspends until ownership returns under the same lease token.
+    ///
+    /// Call only between model operations, after all GPU/CPU work issued by
+    /// the caller has been evaluated and synchronized. Throwing means the
+    /// caller no longer owns the model and `release()` has already been called.
+    package func yieldToEngine() async throws {
+        let lendFn: (@Sendable () async throws -> Void)? = lock.withLock {
+            guard onRelease != nil else { return nil }
+            return lend
+        }
+        guard let lendFn else {
+            throw lock.withLock { revocation } ?? CancellationError()
+        }
+        do {
+            try await lendFn()
+        } catch {
+            lock.withLock {
+                if revocation == nil {
+                    revocation = error
+                }
+            }
+            release()
+            throw error
+        }
+        guard isHeld else {
+            throw lock.withLock { revocation } ?? CancellationError()
+        }
+    }
+
+    public func release() {
+        let callback: (@Sendable () -> Void)? = lock.withLock {
+            let cb = onRelease
+            onRelease = nil
+            shouldYield = nil
+            lend = nil
+            return cb
+        }
+        callback?()
+    }
+
+    deinit {
+        release()
+    }
+}
+
 /// Breaks the stream-initializer cycle while preserving the exact stream
 /// generation in its abandonment callback. The identifier is installed
 /// before the stream escapes `registerSubmission`.
@@ -32,6 +134,9 @@ final class CBv2EngineGauges: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: CBv2CapacitySnapshot
     private var pendingSubmits = 0
+    /// Bridges the gap on `engineQueue` between `scheduler.enqueue` / `endSubmit()`
+    /// and `publishGauges()` so `hasPendingWork` never flickers false mid-enqueue.
+    private var hasUnpublishedEnqueue = false
     private var stepTelemetry = CBv2StepTelemetrySnapshot()
 
     init(
@@ -54,6 +159,13 @@ final class CBv2EngineGauges: @unchecked Sendable {
     func update(_ newValue: CBv2CapacitySnapshot) {
         lock.lock()
         snapshot = newValue
+        hasUnpublishedEnqueue = false
+        lock.unlock()
+    }
+
+    func markWorkEnqueued() {
+        lock.lock()
+        hasUnpublishedEnqueue = true
         lock.unlock()
     }
 
@@ -92,6 +204,13 @@ final class CBv2EngineGauges: @unchecked Sendable {
     }
 
     var hasPendingSubmissions: Bool { lock.withLock { pendingSubmits != 0 } }
+
+    var hasPendingWork: Bool {
+        lock.withLock {
+            snapshot.activeRequests > 0 || snapshot.waitingRequests > 0
+                || pendingSubmits != 0 || hasUnpublishedEnqueue
+        }
+    }
 
     /// Point update for runtime KV-capacity changes: an idle engine
     /// publishes no step snapshots, so `capacity()` must reflect a
@@ -2058,6 +2177,34 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         }
     }
 
+    /// True when CBv2 has active, queued, or in-flight submitted work waiting on the model.
+    public var hasPendingCBv2Work: Bool {
+        gauges.hasPendingWork
+    }
+
+    /// True when an exclusive-access holder should yield at its next checkpoint
+    /// due to pending CBv2 work, shutdown, or unhealthy engine state.
+    public var shouldYieldExclusiveModelAccess: Bool {
+        loop.shouldYieldExclusiveAccess
+    }
+
+    package var exclusiveYieldCountForTesting: Int {
+        loop.exclusiveLendCountForTesting
+    }
+
+    /// Acquires exclusive access to the shared model weights and compiled
+    /// caches by quiescing `EngineLoopV2` between steps and synchronizing
+    /// Metal GPU/CPU streams. Keep the returned lease alive until the caller's
+    /// generation task and stream synchronization have completely finished.
+    public func acquireExclusiveModelAccess() async throws -> CBv2ExclusiveModelAccessLease {
+        try Task.checkCancellation()
+        let accepting = stateLock.withLock { !rejectingSubmissions }
+        guard accepting else {
+            throw CBv2ExclusiveModelAccessError.engineShuttingDown
+        }
+        return try await loop.acquireExclusiveModelAccess()
+    }
+
     /// Graceful drain: new submissions are rejected, waiting requests are
     /// cancelled, running requests finish naturally, then the loop stops.
     /// Bounded by `CBv2EngineLoopConfig.shutdownTimeout` (default 10 s): if
@@ -2069,6 +2216,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             return  // Never run legacy post-timeout cleanup for a tracked engine.
         }
         beginRejectingSubmissions()
+        loop.beginRejectingExclusiveAccess()
         completeCheckpointCapture?.close()
         completePrefixCache?.close()
         await loop.drain()
@@ -2082,6 +2230,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 .init(engineID: nativeShutdownEngineID, generation: 1, reason: .notTracked))
         }
         beginRejectingSubmissions()
+        loop.beginRejectingExclusiveAccess()
         // Admission close is part of the loop's one post-fence commit, not a
         // repeated/unconditional action by each concurrent shutdown waiter.
         return await loop.drainReportingNativeCompletion()

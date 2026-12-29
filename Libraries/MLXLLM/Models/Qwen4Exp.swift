@@ -2339,24 +2339,35 @@ public enum Qwen4ExpPLEResidency: Sendable {
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
         explicitFlag: String? = ProcessInfo.processInfo.environment[mmapFlag]
     ) -> Bool {
-        guard normalizedFlag(explicitFlag) == "auto" else {
+        let normalized = normalizedFlag(explicitFlag)
+        if normalized == "auto" {
+            guard let directory else {
+                return shouldUseMmap(
+                    estimatedPLEBytes: nil,
+                    physicalMemoryBytes: physicalMemoryBytes,
+                    explicitFlag: explicitFlag)
+            }
+            let probe = estimateForDirectory(directory)
+            guard probe.residentLoadable else { return true }
             return shouldUseMmap(
-                estimatedPLEBytes: nil,
+                estimatedPLEBytes: probe.estimatedBytes,
                 physicalMemoryBytes: physicalMemoryBytes,
                 explicitFlag: explicitFlag)
         }
-        guard let directory else {
-            return shouldUseMmap(
-                estimatedPLEBytes: nil,
-                physicalMemoryBytes: physicalMemoryBytes,
-                explicitFlag: explicitFlag)
-        }
-        let probe = estimateForDirectory(directory)
-        guard probe.residentLoadable else { return true }
-        return shouldUseMmap(
-            estimatedPLEBytes: probe.estimatedBytes,
+        let requestedMmap = shouldUseMmap(
+            estimatedPLEBytes: nil,
             physicalMemoryBytes: physicalMemoryBytes,
             explicitFlag: explicitFlag)
+        if !requestedMmap, let directory {
+            // Sidecar checkpoints (e.g. ngram-table.safetensors on Qwen3.8-Flash)
+            // have no resident-loadable shard tensors; force mmap instead of crashing
+            // mid-load on missing `ngram_embedding.shards.0.weight`.
+            let probe = estimateForDirectory(directory)
+            if probe.estimatedBytes != nil && !probe.residentLoadable {
+                return true
+            }
+        }
+        return requestedMmap
     }
 
     public static var useMmap: Bool {

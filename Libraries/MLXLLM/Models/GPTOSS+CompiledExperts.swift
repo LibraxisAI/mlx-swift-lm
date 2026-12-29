@@ -38,11 +38,16 @@ private final class GPTOSSWeakExpertState: Updatable {
 
 /// Opaque non-Module holder: Module.items must not snapshot the cached closure.
 final class GPTOSSCompiledExpertCache {
-    private let lock = NSLock()
+    // Lock order: executionLock < MLX eval-lock < stateLock.
+    // `clear()` acquires only `stateLock`, never `executionLock`.
+    private let executionLock = NSLock()
+    private let stateLock = NSLock()
     private var cached: ((MLXArray, MLXArray) -> MLXArray)?
 
     func callAsFunction(_ owner: SwiGLUSwitchGLU, _ x: MLXArray, _ indices: MLXArray) -> MLXArray {
-        let forward = lock.withLock {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        let forward = stateLock.withLock {
             if let cached { return cached }
             let state = GPTOSSWeakExpertState(owner)
             let created = compile(inputs: [state], shapeless: false) {
@@ -65,7 +70,14 @@ final class GPTOSSCompiledExpertCache {
         return forward(x, indices)
     }
 
-    func clear() { lock.withLock { cached = nil } }
+    func clear() {
+        let retired = stateLock.withLock {
+            let retired = cached
+            cached = nil
+            return retired
+        }
+        withExtendedLifetime(retired) {}
+    }
 }
 
 extension SwiGLUSwitchGLU {

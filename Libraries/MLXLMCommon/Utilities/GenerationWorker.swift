@@ -11,8 +11,8 @@ actor GenerationWorker {
         queue.asUnownedSerialExecutor()
     }
 
-    // Keep the body synchronous so all evaluation and cleanup stay on this executor.
-    func run<R: Sendable>(_ body: @Sendable () -> R) -> R {
-        body()
+    // Keep evaluation on this executor, including after an async checkpoint.
+    func run<R: Sendable>(_ body: @Sendable (isolated GenerationWorker) async -> R) async -> R {
+        await body(self)
     }
 }

@@ -225,6 +225,54 @@ extension UnitTests {
             #expect(box.criticalReason?.contains("phys_footprint=") == true)
         }
 
+        @Test("Minorcompact sparse shells are excluded from active compressor segment ratio")
+        func minorCompactExcludedFromCompressorRatio() {
+            let cfg = MLXServerMemoryGuard.Config(
+                hostBytes: 512 * gib,
+                cacheLimitBytes: 2 * gib,
+                memoryLimitBytes: 48 * gib,
+                footprintCeilingBytes: 48 * gib,
+                warnCompressorRatio: 0.70,
+                criticalCompressorRatio: 0.85
+            )
+            let idleWithMinorCompact = MLXServerMemoryGuard.Snapshot(
+                metalBytes: 18 * gib,
+                physFootprintBytes: 20 * gib,
+                vmPressureLevel: 1,
+                compressorSegmentTotal: 2_359_419,
+                compressorSegmentLimit: 2_516_582,
+                compressorSegmentMinorCompact: 2_342_767
+            )
+            #expect(idleWithMinorCompact.activeCompressorSegments == 16_652)
+            #expect((idleWithMinorCompact.compressorSegmentRatio ?? 1.0) < 0.01)
+            #expect(
+                MLXServerMemoryGuard.classify(snapshot: idleWithMinorCompact, config: cfg) == .ok
+            )
+
+            let clamped = MLXServerMemoryGuard.Snapshot(
+                metalBytes: 18 * gib,
+                vmPressureLevel: 1,
+                compressorSegmentTotal: 100,
+                compressorSegmentLimit: 1000,
+                compressorSegmentMinorCompact: 200
+            )
+            #expect(clamped.activeCompressorSegments == 0)
+            #expect(clamped.compressorSegmentRatio == 0.0)
+
+            let realPressure = MLXServerMemoryGuard.Snapshot(
+                metalBytes: 18 * gib,
+                vmPressureLevel: 1,
+                compressorSegmentTotal: 950,
+                compressorSegmentLimit: 1000,
+                compressorSegmentMinorCompact: 50
+            )
+            #expect(realPressure.activeCompressorSegments == 900)
+            if case .critical = MLXServerMemoryGuard.classify(snapshot: realPressure, config: cfg) {
+            } else {
+                Issue.record("Expected .critical when active compressor segments reach 90%")
+            }
+        }
+
         #if canImport(Darwin)
         @Test("Darwin proc_pid_rusage reports positive process physical footprint")
         func darwinProcessFootprintReadsLive() {

@@ -73,29 +73,40 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
         public let vmPressureLevel: Int?
         public let compressorSegmentTotal: Int?
         public let compressorSegmentLimit: Int?
+        public let compressorSegmentMinorCompact: Int?
 
         public init(
             metalBytes: Int,
             physFootprintBytes: Int? = nil,
             vmPressureLevel: Int?,
             compressorSegmentTotal: Int?,
-            compressorSegmentLimit: Int?
+            compressorSegmentLimit: Int?,
+            compressorSegmentMinorCompact: Int? = nil
         ) {
             self.metalBytes = metalBytes
             self.physFootprintBytes = physFootprintBytes
             self.vmPressureLevel = vmPressureLevel
             self.compressorSegmentTotal = compressorSegmentTotal
             self.compressorSegmentLimit = compressorSegmentLimit
+            self.compressorSegmentMinorCompact = compressorSegmentMinorCompact
         }
 
         public var effectiveFootprintBytes: Int {
             max(metalBytes, physFootprintBytes ?? 0)
         }
 
+        /// Active compressed segments excluding XNU `minorcompact` sparse shells.
+        public var activeCompressorSegments: Int? {
+            guard let total = compressorSegmentTotal else { return nil }
+            let minorCompact = max(0, compressorSegmentMinorCompact ?? 0)
+            return max(0, total - minorCompact)
+        }
+
         public var compressorSegmentRatio: Double? {
-            guard let total = compressorSegmentTotal, let limit = compressorSegmentLimit, limit > 0
+            guard let active = activeCompressorSegments, let limit = compressorSegmentLimit,
+                limit > 0
             else { return nil }
-            return Double(total) / Double(limit)
+            return Double(active) / Double(limit)
         }
     }
 
@@ -337,7 +348,8 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             physFootprintBytes: readProcessFootprintBytes(),
             vmPressureLevel: readSysctlInt("kern.memorystatus_vm_pressure_level"),
             compressorSegmentTotal: readSysctlInt("vm.compressor.segment.total"),
-            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit")
+            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit"),
+            compressorSegmentMinorCompact: readSysctlInt("vm.compressor.segment.minorcompact")
         )
     }
 
@@ -347,7 +359,8 @@ public final class MLXServerMemoryGuard: @unchecked Sendable {
             physFootprintBytes: readProcessFootprintBytes(),
             vmPressureLevel: readSysctlInt("kern.memorystatus_vm_pressure_level"),
             compressorSegmentTotal: readSysctlInt("vm.compressor.segment.total"),
-            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit")
+            compressorSegmentLimit: readSysctlInt("vm.compressor.segment.limit"),
+            compressorSegmentMinorCompact: readSysctlInt("vm.compressor.segment.minorcompact")
         )
     }
 

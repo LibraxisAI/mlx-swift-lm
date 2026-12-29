@@ -883,6 +883,28 @@ struct CBv2MTPDepthControllerTests {
         #expect(truncated.probabilities[2] == truncatedNextPosition)
     }
 
+    @Test func fixedDepthRemainsVisibleAcrossSeedAndTailSteps() throws {
+        let model = MTPControllerTestModel()
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model,
+                drafter: MTPControllerTestDrafter(target: model),
+                config: CBv2MTPConfig(
+                    enabled: true, maxDraftTokens: 2,
+                    maxSpeculativeBatch: 4, fixedDraftTokens: 2)))
+
+        driver.beginPlan(plannedDecodeRows: 1, canSpeculate: true)
+        #expect(driver.metricsSnapshot().selectedDepth == 2)
+
+        // Seed / non-speculative step must not erase configured fixed depth from telemetry.
+        driver.beginPlan(plannedDecodeRows: 1, canSpeculate: false)
+        #expect(driver.metricsSnapshot().selectedDepth == 2)
+
+        // Request-tail clamp to depth 0 must also preserve configured fixed depth.
+        driver.clampPlanDepth(to: 0, reason: "remaining_tokens")
+        #expect(driver.metricsSnapshot().selectedDepth == 2)
+    }
+
     @Test func acceptanceStateHasPerRequestValueIsolation() {
         var firstRequest = CBv2MTPRequestAcceptanceState()
         let secondRequest = firstRequest
