@@ -268,6 +268,96 @@ public enum WhisperAudio {
         #endif
     }
 
+    /// Contiguous sample range for one `<= 30 s` Whisper encoder window.
+    public struct AudioWindow: Sendable, Equatable {
+        public let index: Int
+        public let startSample: Int
+        public let endSample: Int
+
+        public var sampleCount: Int { endSample - startSample }
+        public var startSeconds: Double { Double(startSample) / Double(WhisperAudioConfig.sampleRate) }
+        public var durationSeconds: Double {
+            Double(sampleCount) / Double(WhisperAudioConfig.sampleRate)
+        }
+    }
+
+    /// Split 16 kHz mono PCM into contiguous non-overlapping `<= maxWindowSeconds` windows,
+    /// snapping interior splits to the lowest-RMS-energy valley in `[searchStartSeconds, maxWindowSeconds]`.
+    public static func splitIntoWindows(
+        samples: [Float],
+        maxWindowSeconds: Double = Double(WhisperAudioConfig.chunkLengthSeconds),
+        searchStartSeconds: Double = 25.0
+    ) -> [AudioWindow] {
+        let total = samples.count
+        guard total > 0 else { return [] }
+
+        let sampleRate = WhisperAudioConfig.sampleRate
+        let hop = WhisperAudioConfig.hopLength
+        let maxSamples = max(hop, min(WhisperAudioConfig.chunkLengthSamples, Int((maxWindowSeconds * Double(sampleRate)).rounded(.down))))
+        guard total > maxSamples else {
+            return [AudioWindow(index: 0, startSample: 0, endSample: total)]
+        }
+
+        let searchStartSamples = max(hop, min(maxSamples, Int((searchStartSeconds * Double(sampleRate)).rounded(.down))))
+        // Align interior cuts to STFT hop boundaries so window timestamps line up cleanly.
+        let rmsWindow = min(maxSamples, max(hop, sampleRate / 20))  // 50 ms RMS window
+
+        // Build prefix sums of squared samples only once for O(1) RMS lookup per candidate cut.
+        var prefixEnergy = [Double](repeating: 0.0, count: total + 1)
+        samples.withUnsafeBufferPointer { src in
+            for i in 0 ..< total {
+                let v = Double(src[i])
+                prefixEnergy[i + 1] = prefixEnergy[i] + v * v
+            }
+        }
+
+        var windows: [AudioWindow] = []
+        var cursor = 0
+        var windowIndex = 0
+        while cursor < total {
+            let remaining = total - cursor
+            if remaining <= maxSamples {
+                windows.append(AudioWindow(index: windowIndex, startSample: cursor, endSample: total))
+                break
+            }
+
+            let latestCut = cursor + ((maxSamples / hop) * hop)
+            let earliestCut = min(latestCut, cursor + max(hop, (searchStartSamples / hop) * hop))
+            var bestCut = latestCut
+            var bestEnergy = Double.infinity
+
+            // Walk backwards with strict `<` so uniform/silent audio cuts cleanly at maxSamples.
+            let halfWindow = rmsWindow / 2
+            var candidate = latestCut
+            while candidate >= earliestCut {
+                let lo = max(cursor, candidate - halfWindow)
+                let hi = min(total, candidate + halfWindow)
+                let count = hi - lo
+                let meanSq = count > 0 ? (prefixEnergy[hi] - prefixEnergy[lo]) / Double(count) : 0.0
+                if meanSq < bestEnergy {
+                    bestEnergy = meanSq
+                    bestCut = candidate
+                }
+                candidate -= hop
+            }
+
+            if bestCut <= cursor {
+                bestCut = min(total, cursor + maxSamples)
+            }
+            windows.append(AudioWindow(index: windowIndex, startSample: cursor, endSample: bestCut))
+            cursor = bestCut
+            windowIndex += 1
+        }
+        return windows
+    }
+
+    /// Build the cached Hann analysis window for Whisper STFT.
+    static func makeHannWindow() -> MLXArray {
+        let nFft = WhisperAudioConfig.nFft
+        let nIdx = MLXArray(0 ..< nFft).asType(.float32)
+        return 0.5 * (1.0 - cos((2.0 * Float.pi * nIdx) / Float(nFft)))
+    }
+
     /// Pad or trim a 1D waveform to the 30 s window Whisper expects.
     static func padOrTrimToWindow(_ audio: MLXArray) -> MLXArray {
         let target = WhisperAudioConfig.chunkLengthSamples
@@ -279,13 +369,15 @@ public enum WhisperAudio {
 
     /// Compute the log-mel spectrogram for a 1D, 16 kHz, mono waveform.
     /// `melFilters` has shape `[nMels, nFft / 2 + 1]`. Output shape is `[nMels, nFrames]`.
-    static func logMelSpectrogram(_ audio: MLXArray, melFilters: MLXArray) -> MLXArray {
+    static func logMelSpectrogram(
+        _ audio: MLXArray,
+        melFilters: MLXArray,
+        window cachedWindow: MLXArray? = nil
+    ) -> MLXArray {
         let nFft = WhisperAudioConfig.nFft
         let hop = WhisperAudioConfig.hopLength
         let nMels = melFilters.dim(0)
-
-        let nIdx = MLXArray(0 ..< nFft).asType(.float32)
-        let window = 0.5 * (1.0 - cos((2.0 * Float.pi * nIdx) / Float(nFft)))
+        let window = cachedWindow ?? makeHannWindow()
 
         let mono: MLXArray = audio.ndim > 1 ? audio.reshaped([-1]) : audio
         let padded = reflectPad(mono.asType(.float32), pad: nFft / 2)
@@ -323,10 +415,34 @@ public enum WhisperAudio {
     }
 
     /// Pad/trim to 30 s and return the encoder's input features `[1, nFrames, nMels]`.
-    static func encoderFeatures(audio: MLXArray, melFilters: MLXArray) -> MLXArray {
-        let window = padOrTrimToWindow(audio)
-        let mel = logMelSpectrogram(window, melFilters: melFilters)
+    static func encoderFeatures(
+        audio: MLXArray,
+        melFilters: MLXArray,
+        window cachedWindow: MLXArray? = nil
+    ) -> MLXArray {
+        let padded = padOrTrimToWindow(audio)
+        let mel = logMelSpectrogram(padded, melFilters: melFilters, window: cachedWindow)
         return mel.transposed(1, 0).expandedDimensions(axis: 0)
+    }
+
+    /// Compute per-sample log-mel spectrograms and stack into `[B, nFrames, nMels]`.
+    /// Each item computes its own `logSpec.max()` floor so loud clips never mask quiet clips.
+    static func encoderFeaturesBatch(
+        audios: [MLXArray],
+        melFilters: MLXArray,
+        window cachedWindow: MLXArray? = nil
+    ) -> MLXArray {
+        precondition(!audios.isEmpty, "encoderFeaturesBatch requires at least one audio window")
+        let window = cachedWindow ?? makeHannWindow()
+        let features = audios.map { audio -> MLXArray in
+            let padded = padOrTrimToWindow(audio)
+            return logMelSpectrogram(padded, melFilters: melFilters, window: window)
+                .transposed(1, 0)
+        }
+        if features.count == 1 {
+            return features[0].expandedDimensions(axis: 0)
+        }
+        return MLX.stacked(features, axis: 0)
     }
 
     private static func reflectPad(_ audio: MLXArray, pad: Int) -> MLXArray {

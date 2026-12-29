@@ -407,31 +407,91 @@ final class WhisperDecoder: Module {
     ) -> MLXArray {
         let Tnew = tokens.shape[1]
         let posIndices = MLXArray((startPosition ..< (startPosition + Tnew)).map { Int32($0) })
-        let positions = embedPositions(posIndices).expandedDimensions(axis: 0)
-
-        var h = embedTokens(tokens) + positions
+            .expandedDimensions(axis: 0)
 
         let selfMask: MLXFast.ScaledDotProductAttentionMaskMode
         if Tnew > 1 {
             let total = startPosition + Tnew
-            selfMask = .array(causalMask(Tnew: Tnew, Ttotal: total, dtype: h.dtype))
+            selfMask = .array(causalMask(Tnew: Tnew, Ttotal: total, dtype: encoderHidden.dtype))
         } else {
             selfMask = .none
         }
+
+        return self(
+            tokens: tokens,
+            positions: posIndices,
+            encoderHidden: encoderHidden,
+            selfMask: selfMask,
+            caches: &caches
+        )
+    }
+
+    /// Batched decoder step supporting per-slot position IDs (`[B, Tnew]` or `[1, Tnew]`)
+    /// and an explicit self-attention mask for left-padded heterogeneous prompts.
+    func callAsFunction(
+        tokens: MLXArray,
+        positions: MLXArray,
+        encoderHidden: MLXArray,
+        selfMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        maxCacheLength: Int? = nil,
+        caches: inout [WhisperLayerCache]
+    ) -> MLXArray {
+        var h = embedTokens(tokens) + embedPositions(positions)
+        let cacheLimit = maxCacheLength ?? config.maxTargetPositions
 
         for index in layers.indices {
             h = layers[index](
                 h,
                 encoderHidden: encoderHidden,
                 selfMask: selfMask,
-                maxCacheLength: config.maxTargetPositions,
+                maxCacheLength: cacheLimit,
                 cache: &caches[index]
             )
         }
         return layerNorm(h)
     }
 
-    private func causalMask(Tnew: Int, Ttotal: Int, dtype: DType) -> MLXArray {
+    /// Additive causal mask `[B, 1, maxLen, maxLen]` for left-padded batched prefill.
+    /// Padded query rows attend to themselves so softmax never produces NaN.
+    static func leftPaddedPrefillMask(padLengths: [Int], maxLen: Int, dtype: DType) -> MLXArray {
+        let batch = padLengths.count
+        var values = [Float](repeating: -1e9, count: batch * maxLen * maxLen)
+        for b in 0 ..< batch {
+            let pad = padLengths[b]
+            let batchBase = b * maxLen * maxLen
+            for q in 0 ..< maxLen {
+                let rowBase = batchBase + q * maxLen
+                if q < pad {
+                    values[rowBase + q] = 0.0
+                } else {
+                    for k in pad ... q {
+                        values[rowBase + k] = 0.0
+                    }
+                }
+            }
+        }
+        return MLXArray(values).reshaped([batch, 1, maxLen, maxLen]).asType(dtype)
+    }
+
+    /// Additive mask `[B, 1, 1, maxTotalLen]` hiding left-padded prefix keys during decode.
+    static func leftPaddedDecodeMask(
+        padLengths: [Int],
+        maxTotalLen: Int,
+        dtype: DType
+    ) -> MLXArray {
+        let batch = padLengths.count
+        var values = [Float](repeating: 0.0, count: batch * maxTotalLen)
+        for b in 0 ..< batch {
+            let pad = min(padLengths[b], maxTotalLen)
+            let base = b * maxTotalLen
+            for k in 0 ..< pad {
+                values[base + k] = -1e9
+            }
+        }
+        return MLXArray(values).reshaped([batch, 1, 1, maxTotalLen]).asType(dtype)
+    }
+
+    func causalMask(Tnew: Int, Ttotal: Int, dtype: DType) -> MLXArray {
         let startPosition = Ttotal - Tnew
         let rows = MLXArray((0 ..< Tnew).map { Int32($0 + startPosition) }).expandedDimensions(
             axis: 1)

@@ -438,6 +438,128 @@ struct TranscriptionEndpointTests {
         ).filter { $0.hasPrefix("mlx-whisper-") }
         #expect(after == before, "mlx-whisper temp files created: \(after.subtracting(before))")
     }
+
+    @Test("GET /props reports transcription_audio_storage as memory")
+    func propsReportsInMemoryAudioStorage() async throws {
+        let whisper = StubWhisperEngine(modelID: "LibraxisAI/whisper-large-v3-mlx-q8")
+        let service = MLXOpenAIService(engine: nil, whisperEngine: whisper)
+        let app = MLXServerApplication.buildApplication(
+            service: service, host: "127.0.0.1", port: 0)
+
+        try await app.test(.router) { client in
+            try await client.execute(uri: "/props", method: .get) { response in
+                #expect(response.status == .ok)
+                let props = try JSONDecoder().decode(
+                    ServerPropsResponse.self, from: Data(buffer: response.body))
+                #expect(props.transcriptionAudioStorage == "memory")
+            }
+        }
+    }
+
+    @Test("POST /v1/audio/transcriptions dispatches concurrent requests without serialization")
+    func transcriptionRouteAllowsConcurrentRequests() async throws {
+        let barrier = ConcurrentArrivalBarrier(target: 3)
+        let whisper = BarrierWhisperEngine(
+            modelID: "LibraxisAI/whisper-large-v3-mlx-q8",
+            barrier: barrier
+        )
+        let service = MLXOpenAIService(engine: nil, whisperEngine: whisper)
+        let app = MLXServerApplication.buildApplication(
+            service: service, host: "127.0.0.1", port: 0)
+        let boundary = "----concurrentBoundary"
+        let wavBytes = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x02, 0x03])
+
+        try await app.test(.router) { client in
+            try await withThrowingTaskGroup(of: String.self) { group in
+                for lang in ["pl", "en", "de"] {
+                    let body = multipartBody(
+                        boundary: boundary,
+                        parts: [
+                            (
+                                name: "file", filename: "\(lang).wav", contentType: "audio/wav",
+                                data: wavBytes
+                            ),
+                            (name: "language", filename: nil, contentType: nil, data: Data(lang.utf8)),
+                        ]
+                    )
+                    group.addTask {
+                        try await client.execute(
+                            uri: "/v1/audio/transcriptions",
+                            method: .post,
+                            headers: [.contentType: "multipart/form-data; boundary=\(boundary)"],
+                            body: ByteBuffer(data: body)
+                        ) { response in
+                            #expect(response.status == .ok)
+                            let payload = try JSONDecoder().decode(
+                                OpenAITranscriptionJSONResponse.self,
+                                from: Data(buffer: response.body))
+                            return payload.text
+                        }
+                    }
+                }
+                var texts: Set<String> = []
+                for try await text in group {
+                    texts.insert(text)
+                }
+                #expect(texts == ["lang=pl", "lang=en", "lang=de"])
+            }
+        }
+        #expect(await barrier.peakInFlight == 3)
+    }
+}
+
+private actor ConcurrentArrivalBarrier {
+    private let target: Int
+    private var arrived = 0
+    private(set) var peakInFlight = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(target: Int) {
+        self.target = target
+    }
+
+    func waitForAll() async {
+        arrived += 1
+        if arrived > peakInFlight {
+            peakInFlight = arrived
+        }
+        if arrived >= target {
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+}
+
+private struct BarrierWhisperEngine: MLXWhisperServerEngine {
+    let modelID: String
+    let barrier: ConcurrentArrivalBarrier
+
+    func availableModels() async throws -> [MLXServerModel] {
+        [MLXServerModel(id: modelID)]
+    }
+
+    func createTranscription(
+        request: OpenAITranscriptionRequest
+    ) async throws -> OpenAITranscriptionResponse {
+        await barrier.waitForAll()
+        let lang = request.language ?? "unknown"
+        return OpenAITranscriptionResponse(
+            responseFormat: request.responseFormat,
+            text: "lang=\(lang)",
+            language: lang,
+            duration: 1.0,
+            segments: [],
+            usage: .init(
+                elapsedSeconds: 0.01, promptTokens: 1, generationTokens: 1, peakMemoryBytes: 0)
+        )
+    }
 }
 
 private func multipartBody(

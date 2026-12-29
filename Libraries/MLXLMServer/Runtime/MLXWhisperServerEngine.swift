@@ -99,7 +99,6 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
         let inferStart = totalClock.now
         let result = try await engine.transcribe(pcm16kMono: pcm, options: options)
         let inferMs = Self.milliseconds(totalClock.now - inferStart)
-        await engine.releaseMetalCache()
         let speakerTimeline = try await requestDiarizer?.diarize(pcm16kMono: pcm)
 
         let resolvedLanguage = result.detectedLanguage ?? request.language ?? ""

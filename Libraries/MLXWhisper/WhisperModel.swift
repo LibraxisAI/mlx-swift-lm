@@ -19,12 +19,14 @@ final class WhisperModel: Module {
     let alignmentHeads: [(layer: Int, head: Int)]
     let modelMetadata: WhisperModelMetadata
     private let melFiltersBox: NonParameterMLXArray
+    private let hannWindowBox: NonParameterMLXArray
 
     var melFilters: MLXArray { melFiltersBox.value }
+    var hannWindow: MLXArray { hannWindowBox.value }
 
     @ModuleInfo(key: "model") var model: WhisperSubmodels
 
-    private init(
+    init(
         config: WhisperConfig,
         generationConfig: WhisperGenerationConfig?,
         tokenizer: WhisperTokenizer,
@@ -38,6 +40,7 @@ final class WhisperModel: Module {
         self.alignmentHeads = alignmentHeads
         self.modelMetadata = modelMetadata
         self.melFiltersBox = NonParameterMLXArray(value: melFilters)
+        self.hannWindowBox = NonParameterMLXArray(value: WhisperAudio.makeHannWindow())
         self._model.wrappedValue = WhisperSubmodels(config: config)
     }
 
@@ -1494,27 +1497,1022 @@ final class WhisperModel: Module {
     }
 
     private func detectLanguage(encoderHidden: MLXArray) -> Int? {
+        detectLanguageBatch(encoderHidden: encoderHidden).first ?? nil
+    }
+
+    func detectLanguageBatch(encoderHidden: MLXArray) -> [Int?] {
+        let batch = encoderHidden.shape[0]
+        guard batch > 0 else { return [] }
         var caches = (0 ..< config.decoderLayers).map { _ in WhisperLayerCache() }
-        let sot = MLXArray([Int32(tokenizer.startOfTranscriptId)]).expandedDimensions(axis: 0)
+        let sot = MLXArray(
+            Array(repeating: Int32(tokenizer.startOfTranscriptId), count: batch)
+        ).reshaped([batch, 1])
         let hidden = model.decoder(
             tokens: sot,
             startPosition: 0,
             encoderHidden: encoderHidden,
             caches: &caches
         )
-        let logitsArray = model.decoder.projectToVocab(hidden[0, -1])
+        let logitsArray = model.decoder.projectToVocab(hidden[0..., -1, 0...]).asType(.float32)
         eval(logitsArray)
-        let logits = logitsArray.asType(.float32).asArray(Float.self)
+        let vocabSize = logitsArray.shape[1]
+        let allLogits = logitsArray.asArray(Float.self)
+        let candidateIds = Array(tokenizer.languageToId.values).filter { $0 >= 0 && $0 < vocabSize }
 
-        var bestId: Int? = nil
-        var bestScore = -Float.infinity
-        for id in tokenizer.languageToId.values where id >= 0 && id < logits.count {
-            if logits[id] > bestScore {
-                bestScore = logits[id]
-                bestId = id
+        var results = [Int?](repeating: nil, count: batch)
+        for b in 0 ..< batch {
+            let base = b * vocabSize
+            var bestId: Int? = nil
+            var bestScore = -Float.infinity
+            for id in candidateIds {
+                let score = allLogits[base + id]
+                if score > bestScore {
+                    bestScore = score
+                    bestId = id
+                }
+            }
+            results[b] = bestId
+        }
+        return results
+    }
+
+    // MARK: - Batched Multi-Window Execution
+
+    private struct BatchSlotState {
+        let origSlot: Int
+        let input: WhisperBatchInput
+        let promptIds: [Int]
+        let temperatures: [Float]
+        let suppressIds: [Int]
+        let beginSuppressIds: [Int]
+        let maxWindowTimestampIndex: Int
+        let maxTokens: Int
+        var resolvedLanguageId: Int?
+        var measuredNoSpeechProb: Float?
+        var bestAttempt: WindowDecodeAttempt?
+        var chosenAttempt: WindowDecodeAttempt?
+        var suppressedSilent: Bool = false
+        var finalized: Bool = false
+    }
+
+    private struct ActiveDecodeSlot {
+        let origSlot: Int
+        let requestId: UUID
+        let promptIds: [Int]
+        let padLength: Int
+        let temperature: Float
+        let maxTokens: Int
+        let withTimestamps: Bool
+        let suppressIds: [Int]
+        let beginSuppressIds: [Int]
+        let maxInitialTimestampIndex: Int?
+        let maxWindowTimestampIndex: Int
+        let hotwordProcessor: WhisperHotwordLogitProcessor?
+        let logprobThreshold: Float?
+        let compressionRatioThreshold: Float?
+        let captureNoSpeechProb: Bool
+        var generated: [Int] = []
+        var generatedLogprobs: [Float] = []
+        var segmentTextTokens: [Int] = []
+        var windowTextTokens: [Int] = []
+        var sumLogprob: Double = 0
+        var logprobCount: Int = 0
+        var hitRepetitionLoop: Bool = false
+        var finishedWithEot: Bool = false
+        var nextToken: Int = 0
+    }
+
+    /// Transcribe a batch of `<= 30 s` window inputs with per-sample mel floors,
+    /// left-padded heterogeneous prompt alignment, active-slot compaction, and
+    /// immediate per-slot completion delivery.
+    func transcribeBatch(
+        _ items: [WhisperBatchInput],
+        isCancelled: (UUID) -> Bool,
+        onLanguageDetected: (UUID, Int) -> Void,
+        onWindowComplete: (Int, WhisperWindowOutcome) -> Void
+    ) {
+        guard !items.isEmpty else { return }
+
+        let audios = items.map { MLXArray($0.samples) }
+        let features = WhisperAudio.encoderFeaturesBatch(
+            audios: audios,
+            melFilters: melFilters,
+            window: hannWindow
+        )
+        let encoderHidden = model.encoder(features)
+        eval(encoderHidden)
+
+        var resolvedLangIds = items.map(\.resolvedLanguageId)
+        if tokenizer.isMultilingual && !tokenizer.languageToId.isEmpty {
+            let needDetect = items.indices.filter {
+                resolvedLangIds[$0] == nil && !isCancelled(items[$0].requestId)
+            }
+            if !needDetect.isEmpty {
+                let detectIdx = MLXArray(needDetect.map(Int32.init))
+                let detectedIds = detectLanguageBatch(encoderHidden: encoderHidden[detectIdx])
+                var requestLangFromBatch: [UUID: Int] = [:]
+                // Prefer window 0 when multiple windows of the same request share a batch.
+                for (localIdx, origIdx) in needDetect.enumerated() {
+                    guard let langId = detectedIds[localIdx] else { continue }
+                    let item = items[origIdx]
+                    resolvedLangIds[origIdx] = langId
+                    if item.windowIndex == 0 || requestLangFromBatch[item.requestId] == nil {
+                        requestLangFromBatch[item.requestId] = langId
+                    }
+                }
+                for origIdx in needDetect {
+                    let reqId = items[origIdx].requestId
+                    if let shared = requestLangFromBatch[reqId] {
+                        resolvedLangIds[origIdx] = shared
+                    }
+                }
+                for (reqId, langId) in requestLangFromBatch {
+                    onLanguageDetected(reqId, langId)
+                }
             }
         }
-        return bestId
+
+        let suppressIds = generationConfig?.suppressTokens ?? tokenizer.defaultSuppressTokens
+        let beginSuppressIds =
+            generationConfig?.beginSuppressTokens ?? tokenizer.defaultBeginSuppressTokens
+        let maxPromptPrefix = config.maxTargetPositions / 2 - 1
+
+        var slotStates: [BatchSlotState] = []
+        slotStates.reserveCapacity(items.count)
+        for (idx, item) in items.enumerated() {
+            let langId = resolvedLangIds[idx]
+            let promptIds = tokenizer.buildPromptTokens(
+                resolvedLanguageId: langId,
+                task: item.options.task,
+                withTimestamps: item.withTimestamps,
+                initialPromptTokens: item.initialPromptTokens,
+                maxPromptPrefix: maxPromptPrefix
+            )
+            let maxWindowTimestampIndex = min(
+                1500,
+                Int(ceil(item.windowSeconds / WhisperAudioConfig.timePrecision))
+            )
+            let runawayCap = WhisperDecoding.runawayTokenBudget(windowSeconds: item.windowSeconds)
+            let maxTokens = max(
+                1,
+                min(
+                    min(
+                        item.withTimestamps
+                            ? min(item.options.maxTokensPerWindow, config.maxTargetPositions / 2)
+                            : item.options.maxTokensPerWindow,
+                        runawayCap
+                    ),
+                    config.maxTargetPositions - promptIds.count - 1
+                )
+            )
+            let temperatures: [Float]
+            if item.options.temperature > 0 {
+                temperatures = [item.options.temperature]
+            } else if !item.options.temperatureSchedule.isEmpty {
+                temperatures = item.options.temperatureSchedule
+            } else {
+                temperatures = [0.0]
+            }
+            slotStates.append(
+                BatchSlotState(
+                    origSlot: idx,
+                    input: item,
+                    promptIds: promptIds,
+                    temperatures: temperatures,
+                    suppressIds: suppressIds,
+                    beginSuppressIds: beginSuppressIds,
+                    maxWindowTimestampIndex: maxWindowTimestampIndex,
+                    maxTokens: maxTokens,
+                    resolvedLanguageId: langId
+                )
+            )
+        }
+
+        var pendingRetryIndices = slotStates.indices.filter { idx in
+            if isCancelled(slotStates[idx].input.requestId) {
+                let item = slotStates[idx].input
+                slotStates[idx].finalized = true
+                onWindowComplete(
+                    idx,
+                    .cancelled(
+                        index: item.windowIndex,
+                        startSeconds: item.windowStartSeconds,
+                        durationSeconds: item.windowSeconds
+                    )
+                )
+                return false
+            }
+            return true
+        }
+
+        var attemptRound = 0
+        var deferredAlignIndices: [Int] = []
+
+        while !pendingRetryIndices.isEmpty {
+            let roundIndices = pendingRetryIndices
+            pendingRetryIndices = []
+
+            let activeSlots = roundIndices.map { origIdx -> ActiveDecodeSlot in
+                let st = slotStates[origIdx]
+                let temp = st.temperatures[min(attemptRound, st.temperatures.count - 1)]
+                return ActiveDecodeSlot(
+                    origSlot: origIdx,
+                    requestId: st.input.requestId,
+                    promptIds: st.promptIds,
+                    padLength: 0,
+                    temperature: temp,
+                    maxTokens: st.maxTokens,
+                    withTimestamps: st.input.withTimestamps,
+                    suppressIds: st.suppressIds,
+                    beginSuppressIds: st.beginSuppressIds,
+                    maxInitialTimestampIndex: st.input.options.maxInitialTimestampIndex,
+                    maxWindowTimestampIndex: st.maxWindowTimestampIndex,
+                    hotwordProcessor: st.input.hotwordProcessor,
+                    logprobThreshold: st.input.options.logprobThreshold,
+                    compressionRatioThreshold: st.input.options.compressionRatioThreshold,
+                    captureNoSpeechProb: attemptRound == 0
+                        && st.input.options.noSpeechThreshold != nil
+                )
+            }
+
+            let encSlice: MLXArray
+            if roundIndices.count == items.count && roundIndices.enumerated().allSatisfy({ $0 == $1 })
+            {
+                encSlice = encoderHidden
+            } else {
+                let idxArr = MLXArray(roundIndices.map(Int32.init))
+                encSlice = encoderHidden[idxArr]
+            }
+
+            let roundResult = decodeBatchAttempt(
+                slots: activeSlots,
+                encoderHidden: encSlice,
+                isCancelled: isCancelled
+            )
+
+            for origIdx in roundIndices {
+                if roundResult.cancelledSlots.contains(origIdx) || isCancelled(slotStates[origIdx].input.requestId) {
+                    let item = slotStates[origIdx].input
+                    slotStates[origIdx].finalized = true
+                    onWindowComplete(
+                        origIdx,
+                        .cancelled(
+                            index: item.windowIndex,
+                            startSeconds: item.windowStartSeconds,
+                            durationSeconds: item.windowSeconds
+                        )
+                    )
+                    continue
+                }
+                if let noSpeech = roundResult.noSpeechProbs[origIdx] {
+                    slotStates[origIdx].measuredNoSpeechProb = noSpeech
+                }
+                guard let attempt = roundResult.attempts[origIdx] else { continue }
+                let options = slotStates[origIdx].input.options
+
+                if !attempt.hitRepetitionLoop,
+                    !attempt.highCompression,
+                    WhisperDecoding.shouldSuppressSilentWindow(
+                        noSpeechProb: slotStates[origIdx].measuredNoSpeechProb,
+                        noSpeechThreshold: options.noSpeechThreshold,
+                        avgLogprob: attempt.avgLogprob,
+                        logprobThreshold: options.logprobThreshold,
+                        hasTextTokens: attempt.hasTextTokens,
+                        degraded: false
+                    )
+                {
+                    slotStates[origIdx].suppressedSilent = true
+                    slotStates[origIdx].chosenAttempt = attempt
+                    let outcome = buildWindowOutcome(
+                        state: slotStates[origIdx],
+                        encoderHidden: nil
+                    )
+                    slotStates[origIdx].finalized = true
+                    onWindowComplete(origIdx, outcome)
+                    continue
+                }
+
+                if !attempt.needsRetry {
+                    slotStates[origIdx].chosenAttempt = attempt
+                } else {
+                    if let currentBest = slotStates[origIdx].bestAttempt {
+                        if attempt.isBetter(than: currentBest) {
+                            slotStates[origIdx].bestAttempt = attempt
+                        }
+                    } else {
+                        slotStates[origIdx].bestAttempt = attempt
+                    }
+
+                    if attemptRound + 1 < slotStates[origIdx].temperatures.count {
+                        pendingRetryIndices.append(origIdx)
+                        continue
+                    }
+                    slotStates[origIdx].chosenAttempt = slotStates[origIdx].bestAttempt
+                }
+
+                let needsAlignment =
+                    options.alignWords && !alignmentHeads.isEmpty
+                    && !(slotStates[origIdx].chosenAttempt?.tokens.isEmpty ?? true)
+                if needsAlignment {
+                    deferredAlignIndices.append(origIdx)
+                } else {
+                    let outcome = buildWindowOutcome(
+                        state: slotStates[origIdx],
+                        encoderHidden: nil
+                    )
+                    slotStates[origIdx].finalized = true
+                    onWindowComplete(origIdx, outcome)
+                }
+            }
+            attemptRound += 1
+        }
+
+        for origIdx in deferredAlignIndices where !slotStates[origIdx].finalized {
+            if isCancelled(slotStates[origIdx].input.requestId) {
+                let item = slotStates[origIdx].input
+                slotStates[origIdx].finalized = true
+                onWindowComplete(
+                    origIdx,
+                    .cancelled(
+                        index: item.windowIndex,
+                        startSeconds: item.windowStartSeconds,
+                        durationSeconds: item.windowSeconds
+                    )
+                )
+                continue
+            }
+            let singleEnc = encoderHidden[origIdx ..< (origIdx + 1)]
+            let outcome = buildWindowOutcome(
+                state: slotStates[origIdx],
+                encoderHidden: singleEnc
+            )
+            slotStates[origIdx].finalized = true
+            onWindowComplete(origIdx, outcome)
+        }
+    }
+
+    private struct BatchDecodeRoundResult {
+        var attempts: [Int: WindowDecodeAttempt] = [:]
+        var noSpeechProbs: [Int: Float] = [:]
+        var cancelledSlots: Set<Int> = []
+    }
+
+    private func decodeBatchAttempt(
+        slots rawSlots: [ActiveDecodeSlot],
+        encoderHidden: MLXArray,
+        isCancelled: (UUID) -> Bool
+    ) -> BatchDecodeRoundResult {
+        var result = BatchDecodeRoundResult()
+        guard !rawSlots.isEmpty else { return result }
+
+        let maxPromptLen = rawSlots.map { $0.promptIds.count }.max() ?? 1
+        var active: [ActiveDecodeSlot] = rawSlots.map { slot in
+            ActiveDecodeSlot(
+                origSlot: slot.origSlot,
+                requestId: slot.requestId,
+                promptIds: slot.promptIds,
+                padLength: maxPromptLen - slot.promptIds.count,
+                temperature: slot.temperature,
+                maxTokens: slot.maxTokens,
+                withTimestamps: slot.withTimestamps,
+                suppressIds: slot.suppressIds,
+                beginSuppressIds: slot.beginSuppressIds,
+                maxInitialTimestampIndex: slot.maxInitialTimestampIndex,
+                maxWindowTimestampIndex: slot.maxWindowTimestampIndex,
+                hotwordProcessor: slot.hotwordProcessor,
+                logprobThreshold: slot.logprobThreshold,
+                compressionRatioThreshold: slot.compressionRatioThreshold,
+                captureNoSpeechProb: slot.captureNoSpeechProb
+            )
+        }
+        let maxSteps = active.map(\.maxTokens).max() ?? 1
+        let maxCacheLen = max(config.maxTargetPositions, maxPromptLen + maxSteps + 1)
+        let batchCount = active.count
+        let padToken = Int32(tokenizer.endOfTextId)
+
+        var paddedPromptFlat = [Int32](repeating: padToken, count: batchCount * maxPromptLen)
+        var posFlat = [Int32](repeating: 0, count: batchCount * maxPromptLen)
+        for b in 0 ..< batchCount {
+            let pad = active[b].padLength
+            let prompt = active[b].promptIds
+            let base = b * maxPromptLen
+            for j in 0 ..< prompt.count {
+                paddedPromptFlat[base + pad + j] = Int32(prompt[j])
+                posFlat[base + pad + j] = Int32(j)
+            }
+        }
+        let promptArray = MLXArray(paddedPromptFlat).reshaped([batchCount, maxPromptLen])
+        let posArray = MLXArray(posFlat).reshaped([batchCount, maxPromptLen])
+
+        var hasPadding = active.contains { $0.padLength > 0 }
+        let prefillMask: MLXFast.ScaledDotProductAttentionMaskMode
+        if hasPadding {
+            prefillMask = .array(
+                WhisperDecoder.leftPaddedPrefillMask(
+                    padLengths: active.map(\.padLength),
+                    maxLen: maxPromptLen,
+                    dtype: encoderHidden.dtype
+                )
+            )
+        } else if maxPromptLen > 1 {
+            prefillMask = .array(
+                model.decoder.causalMask(
+                    Tnew: maxPromptLen,
+                    Ttotal: maxPromptLen,
+                    dtype: encoderHidden.dtype
+                )
+            )
+        } else {
+            prefillMask = .none
+        }
+
+        var caches = (0 ..< config.decoderLayers).map { _ in WhisperLayerCache() }
+        var stepEncoderHidden = encoderHidden
+        let hidden = model.decoder(
+            tokens: promptArray,
+            positions: posArray,
+            encoderHidden: stepEncoderHidden,
+            selfMask: prefillMask,
+            maxCacheLength: maxCacheLen,
+            caches: &caches
+        )
+        var logitsArray = model.decoder.projectToVocab(hidden[0..., maxPromptLen - 1, 0...])
+            .asType(.float32)
+
+        var sotAtLastSlots: [(localIdx: Int, origSlot: Int)] = []
+        if let noSpeechId = tokenizer.noSpeechId {
+            var sotNonLast: [(origSlot: Int, row: MLXArray)] = []
+            for b in 0 ..< batchCount where active[b].captureNoSpeechProb {
+                guard let sotLocal = active[b].promptIds.lastIndex(of: tokenizer.startOfTranscriptId)
+                else { continue }
+                let sotCol = active[b].padLength + sotLocal
+                if sotCol == maxPromptLen - 1 {
+                    sotAtLastSlots.append((b, active[b].origSlot))
+                } else {
+                    sotNonLast.append((active[b].origSlot, hidden[b, sotCol, 0...]))
+                }
+            }
+            if !sotNonLast.isEmpty {
+                let sotLogitsBatch = model.decoder.projectToVocab(
+                    MLX.stacked(sotNonLast.map(\.row), axis: 0)
+                ).asType(.float32)
+                eval(sotLogitsBatch, logitsArray)
+                let sotVocab = sotLogitsBatch.shape[1]
+                let sotFlat = sotLogitsBatch.asArray(Float.self)
+                var rowBuf = [Float](repeating: 0, count: sotVocab)
+                for (k, entry) in sotNonLast.enumerated() {
+                    sotFlat.withUnsafeBufferPointer { src in
+                        rowBuf.withUnsafeMutableBufferPointer { dst in
+                            dst.baseAddress!.update(
+                                from: src.baseAddress!.advanced(by: k * sotVocab),
+                                count: sotVocab
+                            )
+                        }
+                    }
+                    result.noSpeechProbs[entry.origSlot] = WhisperDecoding.tokenProbability(
+                        logits: rowBuf, tokenId: noSpeechId
+                    )
+                }
+            }
+        }
+
+        let timestampBegin = tokenizer.timestampBeginId
+        let eotId = tokenizer.endOfTextId
+        var decodePadMask: MLXArray? = nil
+        var stepLogits: [Float] = []
+
+        for step in 0 ..< maxSteps {
+            if active.isEmpty { break }
+
+            let vocabSize = logitsArray.shape[1]
+            if stepLogits.count != vocabSize {
+                stepLogits = [Float](repeating: 0, count: vocabSize)
+            }
+            let allLogits = logitsArray.asArray(Float.self)
+
+            if step == 0, let noSpeechId = tokenizer.noSpeechId, !sotAtLastSlots.isEmpty {
+                for entry in sotAtLastSlots {
+                    let base = entry.localIdx * vocabSize
+                    allLogits.withUnsafeBufferPointer { src in
+                        stepLogits.withUnsafeMutableBufferPointer { dst in
+                            dst.baseAddress!.update(
+                                from: src.baseAddress!.advanced(by: base),
+                                count: vocabSize
+                            )
+                        }
+                    }
+                    result.noSpeechProbs[entry.origSlot] = WhisperDecoding.tokenProbability(
+                        logits: stepLogits, tokenId: noSpeechId
+                    )
+                }
+            }
+
+            var keepIndices: [Int] = []
+            keepIndices.reserveCapacity(active.count)
+
+            for i in 0 ..< active.count {
+                if isCancelled(active[i].requestId) {
+                    result.cancelledSlots.insert(active[i].origSlot)
+                    continue
+                }
+
+                let base = i * vocabSize
+                allLogits.withUnsafeBufferPointer { src in
+                    stepLogits.withUnsafeMutableBufferPointer { dst in
+                        dst.baseAddress!.update(
+                            from: src.baseAddress!.advanced(by: base),
+                            count: vocabSize
+                        )
+                    }
+                }
+
+                if step == 0 && !active[i].beginSuppressIds.isEmpty {
+                    WhisperDecoding.suppress(&stepLogits, ids: active[i].beginSuppressIds)
+                }
+                if !active[i].suppressIds.isEmpty {
+                    WhisperDecoding.suppress(&stepLogits, ids: active[i].suppressIds)
+                }
+
+                if active[i].withTimestamps {
+                    WhisperDecoding.applyTimestampRules(
+                        &stepLogits,
+                        generated: active[i].generated,
+                        timestampBegin: timestampBegin,
+                        endOfText: eotId,
+                        noTimestamps: tokenizer.noTimestampsId,
+                        maxInitialTimestampIndex: active[i].maxInitialTimestampIndex,
+                        maxWindowTimestampIndex: active[i].maxWindowTimestampIndex
+                    )
+                } else {
+                    WhisperDecoding.suppress(&stepLogits, range: timestampBegin ..< vocabSize)
+                }
+
+                let unbiasedLogits: [Float]? =
+                    (active[i].hotwordProcessor != nil) ? stepLogits : nil
+                if let hotwordProcessor = active[i].hotwordProcessor {
+                    hotwordProcessor.apply(generated: active[i].generated, logits: &stepLogits)
+                }
+
+                let nextToken = WhisperDecoding.sampleToken(
+                    logits: stepLogits,
+                    temperature: active[i].temperature
+                )
+                if nextToken == eotId {
+                    active[i].finishedWithEot = true
+                    result.attempts[active[i].origSlot] = buildAttempt(
+                        from: active[i],
+                        logprobThreshold: active[i].logprobThreshold,
+                        compressionRatioThreshold: active[i].compressionRatioThreshold
+                    )
+                    continue
+                }
+
+                let logprob = WhisperDecoding.tokenLogProbability(
+                    logits: unbiasedLogits ?? stepLogits,
+                    tokenId: nextToken
+                )
+                if nextToken < timestampBegin && !tokenizer.specialTokenIds.contains(nextToken),
+                    logprob.isFinite
+                {
+                    active[i].sumLogprob += Double(logprob)
+                    active[i].logprobCount += 1
+                }
+                active[i].generatedLogprobs.append(logprob)
+                active[i].generated.append(nextToken)
+
+                if nextToken < timestampBegin && !tokenizer.specialTokenIds.contains(nextToken) {
+                    active[i].segmentTextTokens.append(nextToken)
+                    active[i].windowTextTokens.append(nextToken)
+                    let trimCount =
+                        WhisperDecoding.detectRepetitionLoop(
+                            textTokens: active[i].segmentTextTokens
+                        )
+                        ?? WhisperDecoding.detectCrossSegmentRepetition(
+                            textTokens: active[i].windowTextTokens
+                        )
+                    if let trimCount {
+                        var gen = active[i].generated
+                        var lps = active[i].generatedLogprobs
+                        WhisperDecoding.trimTrailingTextTokens(
+                            generated: &gen,
+                            logprobs: &lps,
+                            textTokenCount: trimCount,
+                            timestampBegin: timestampBegin,
+                            specialTokenIds: tokenizer.specialTokenIds
+                        )
+                        active[i].generated = gen
+                        active[i].generatedLogprobs = lps
+                        active[i].hitRepetitionLoop = true
+                        result.attempts[active[i].origSlot] = buildAttempt(
+                            from: active[i],
+                            logprobThreshold: active[i].logprobThreshold,
+                            compressionRatioThreshold: active[i].compressionRatioThreshold
+                        )
+                        continue
+                    }
+                } else {
+                    active[i].segmentTextTokens.removeAll(keepingCapacity: true)
+                }
+
+                if step + 1 >= active[i].maxTokens {
+                    result.attempts[active[i].origSlot] = buildAttempt(
+                        from: active[i],
+                        logprobThreshold: active[i].logprobThreshold,
+                        compressionRatioThreshold: active[i].compressionRatioThreshold
+                    )
+                    continue
+                }
+
+                active[i].nextToken = nextToken
+                keepIndices.append(i)
+            }
+
+            if keepIndices.isEmpty { break }
+
+            if keepIndices.count < active.count {
+                let keep = MLXArray(keepIndices.map(Int32.init))
+                active = keepIndices.map { active[$0] }
+                stepEncoderHidden = stepEncoderHidden[keep]
+                for layerIdx in caches.indices {
+                    if let sk = caches[layerIdx].selfKeys { caches[layerIdx].selfKeys = sk[keep] }
+                    if let sv = caches[layerIdx].selfValues {
+                        caches[layerIdx].selfValues = sv[keep]
+                    }
+                    if let ck = caches[layerIdx].crossKeys {
+                        caches[layerIdx].crossKeys = ck[keep]
+                    }
+                    if let cv = caches[layerIdx].crossValues {
+                        caches[layerIdx].crossValues = cv[keep]
+                    }
+                }
+                if let mask = decodePadMask {
+                    decodePadMask = mask[keep]
+                }
+                hasPadding = active.contains { $0.padLength > 0 }
+                if !hasPadding {
+                    decodePadMask = nil
+                }
+            }
+
+            let nextCount = active.count
+            let nextTokens = MLXArray(active.map { Int32($0.nextToken) }).reshaped([nextCount, 1])
+            let nextPositions = MLXArray(active.map { Int32($0.promptIds.count + step) })
+                .reshaped([nextCount, 1])
+            let totalLen = maxPromptLen + step + 1
+            let stepMask: MLXFast.ScaledDotProductAttentionMaskMode
+            if hasPadding {
+                if decodePadMask == nil {
+                    decodePadMask = WhisperDecoder.leftPaddedDecodeMask(
+                        padLengths: active.map(\.padLength),
+                        maxTotalLen: maxCacheLen,
+                        dtype: stepEncoderHidden.dtype
+                    )
+                }
+                stepMask = .array(decodePadMask![0..., 0..., 0..., 0 ..< totalLen])
+            } else {
+                stepMask = .none
+            }
+            let nextHidden = model.decoder(
+                tokens: nextTokens,
+                positions: nextPositions,
+                encoderHidden: stepEncoderHidden,
+                selfMask: stepMask,
+                maxCacheLength: maxCacheLen,
+                caches: &caches
+            )
+            logitsArray = model.decoder.projectToVocab(nextHidden[0..., -1, 0...])
+                .asType(.float32)
+        }
+
+        return result
+    }
+
+    private func buildAttempt(
+        from slot: ActiveDecodeSlot,
+        logprobThreshold: Float?,
+        compressionRatioThreshold: Float?
+    ) -> WindowDecodeAttempt {
+        let timestampBegin = tokenizer.timestampBeginId
+        let avgLogprob: Float =
+            slot.logprobCount > 0 ? Float(slot.sumLogprob / Double(slot.logprobCount)) : 0.0
+        let hasRawTextTokens = slot.generated.contains {
+            $0 < timestampBegin && !tokenizer.specialTokenIds.contains($0)
+        }
+        let decodedText =
+            hasRawTextTokens
+            ? tokenizer.decode(tokens: slot.generated).trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        let hasLexicalText = decodedText.unicodeScalars.contains {
+            CharacterSet.alphanumerics.contains($0)
+        }
+        let hasTextTokens = hasRawTextTokens && hasLexicalText
+        let compressionRatio = WhisperDecoding.compressionRatio(text: decodedText)
+        let highCompression = compressionRatioThreshold.map { compressionRatio > $0 } ?? false
+        let lowLogprob = logprobThreshold.map { avgLogprob < $0 } ?? false
+
+        return WindowDecodeAttempt(
+            tokens: slot.generated,
+            tokenLogprobs: slot.generatedLogprobs,
+            temperature: slot.temperature,
+            avgLogprob: avgLogprob,
+            compressionRatio: compressionRatio,
+            hasTextTokens: hasTextTokens,
+            hitRepetitionLoop: slot.hitRepetitionLoop,
+            highCompression: highCompression,
+            lowLogprob: lowLogprob,
+            finishedWithEot: slot.finishedWithEot
+        )
+    }
+
+    private func buildWindowOutcome(
+        state: BatchSlotState,
+        encoderHidden: MLXArray?
+    ) -> WhisperWindowOutcome {
+        let item = state.input
+        let options = item.options
+        let detected = state.resolvedLanguageId.flatMap { tokenizer.idToLanguage[$0] }
+            ?? options.language
+
+        if state.suppressedSilent {
+            return WhisperWindowOutcome(
+                windowIndex: item.windowIndex,
+                windowStartSeconds: item.windowStartSeconds,
+                windowSeconds: item.windowSeconds,
+                retainedTokens: [],
+                segments: [],
+                promptTokens: state.promptIds.count,
+                generationTokens: 0,
+                detectedLanguage: detected,
+                resolvedLanguageId: state.resolvedLanguageId,
+                alignment: nil,
+                windowMetrics: nil,
+                discardedCount: 0,
+                tokenDelta: nil,
+                cancelled: false
+            )
+        }
+
+        guard let chosen = state.chosenAttempt else {
+            return WhisperWindowOutcome(
+                windowIndex: item.windowIndex,
+                windowStartSeconds: item.windowStartSeconds,
+                windowSeconds: item.windowSeconds,
+                retainedTokens: [],
+                segments: [],
+                promptTokens: state.promptIds.count,
+                generationTokens: 0,
+                detectedLanguage: detected,
+                resolvedLanguageId: state.resolvedLanguageId,
+                alignment: nil,
+                windowMetrics: nil,
+                discardedCount: 0,
+                tokenDelta: nil,
+                cancelled: false
+            )
+        }
+
+        if WhisperDecoding.shouldSuppressSilentWindow(
+            noSpeechProb: state.measuredNoSpeechProb,
+            noSpeechThreshold: options.noSpeechThreshold,
+            avgLogprob: chosen.avgLogprob,
+            logprobThreshold: options.logprobThreshold,
+            hasTextTokens: chosen.hasTextTokens,
+            degraded: chosen.needsRetry
+        ) {
+            return WhisperWindowOutcome(
+                windowIndex: item.windowIndex,
+                windowStartSeconds: item.windowStartSeconds,
+                windowSeconds: item.windowSeconds,
+                retainedTokens: [],
+                segments: [],
+                promptTokens: state.promptIds.count,
+                generationTokens: 0,
+                detectedLanguage: detected,
+                resolvedLanguageId: state.resolvedLanguageId,
+                alignment: nil,
+                windowMetrics: nil,
+                discardedCount: chosen.hasTextTokens ? 1 : 0,
+                tokenDelta: nil,
+                cancelled: false
+            )
+        }
+
+        if chosen.highCompression {
+            return WhisperWindowOutcome(
+                windowIndex: item.windowIndex,
+                windowStartSeconds: item.windowStartSeconds,
+                windowSeconds: item.windowSeconds,
+                retainedTokens: [],
+                segments: [],
+                promptTokens: state.promptIds.count,
+                generationTokens: 0,
+                detectedLanguage: detected,
+                resolvedLanguageId: state.resolvedLanguageId,
+                alignment: nil,
+                windowMetrics: nil,
+                discardedCount: chosen.hasTextTokens ? 1 : 0,
+                tokenDelta: nil,
+                cancelled: false
+            )
+        }
+
+        let offset = item.windowStartSeconds
+        let windowSeconds = item.windowSeconds
+        let maxAbsEnd = offset + windowSeconds
+        let eot = tokenizer.endOfTextId
+        let timestampBegin = tokenizer.timestampBeginId
+        let hop = WhisperAudioConfig.hopLength
+        let hasParallelLogprobs = chosen.tokenLogprobs.count == chosen.tokens.count
+        let windowNoSpeech = state.measuredNoSpeechProb.map(Double.init)
+
+        var discardedCount = 0
+        var discardedInWindow = false
+        var windowRetainedTokens: [Int] = []
+        var windowRetainedLogprobs: [Float] = []
+        var windowFilteredTokens: [Int] = []
+        var pendingSegments: [PendingSegment] = []
+
+        if !chosen.tokens.isEmpty {
+            if item.withTimestamps {
+                let segmentFrames = max(1, (item.samples.count + hop - 1) / hop)
+                // Contiguous energy-valley windows never overlap, so always retain trailing text.
+                let split = WhisperDecoding.splitWindow(
+                    tokens: chosen.tokens,
+                    timestampBegin: timestampBegin,
+                    segmentFrames: segmentFrames,
+                    includeUnfinishedTrailing: true
+                )
+                for seg in split.segments {
+                    let text = tokenizer.decode(tokens: seg.tokens)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    let absStart = min(maxAbsEnd, max(offset, offset + seg.start))
+                    let absEnd = min(maxAbsEnd, max(absStart, offset + seg.end))
+                    let segLogprobs =
+                        hasParallelLogprobs ? Array(chosen.tokenLogprobs[seg.tokenRange]) : []
+                    let segAvgLogprob = segmentMeanLogprob(
+                        tokens: seg.tokens,
+                        logprobs: segLogprobs,
+                        fallback: chosen.avgLogprob
+                    )
+                    let segCompressionRatio = Double(WhisperDecoding.compressionRatio(text: text))
+                    if WhisperDecoding.shouldDiscardSegment(
+                        noSpeechProb: windowNoSpeech,
+                        avgLogprob: segAvgLogprob,
+                        compressionRatio: segCompressionRatio,
+                        noSpeechThreshold: options.noSpeechThreshold,
+                        logprobThreshold: options.logprobThreshold,
+                        compressionRatioThreshold: options.compressionRatioThreshold
+                    ) {
+                        discardedCount += 1
+                        discardedInWindow = true
+                        continue
+                    }
+
+                    let segFiltered = seg.tokens.filter { $0 >= 0 && $0 < eot }
+                    let filteredRange: Range<Int>?
+                    if !segFiltered.isEmpty {
+                        let startIdx = windowFilteredTokens.count
+                        windowFilteredTokens.append(contentsOf: segFiltered)
+                        filteredRange = startIdx ..< windowFilteredTokens.count
+                    } else {
+                        filteredRange = nil
+                    }
+                    windowRetainedTokens.append(contentsOf: seg.tokens)
+                    if hasParallelLogprobs {
+                        windowRetainedLogprobs.append(contentsOf: segLogprobs)
+                    }
+                    pendingSegments.append(
+                        PendingSegment(
+                            start: absStart,
+                            end: absEnd,
+                            text: text,
+                            rawTokens: seg.tokens,
+                            noSpeechProb: windowNoSpeech,
+                            avgLogprob: segAvgLogprob,
+                            compressionRatio: segCompressionRatio,
+                            temperature: Double(chosen.temperature),
+                            filteredTokenRange: filteredRange,
+                            discardedInWindow: false
+                        )
+                    )
+                }
+            } else {
+                let text = tokenizer.decode(tokens: chosen.tokens)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    let segAvgLogprob = segmentMeanLogprob(
+                        tokens: chosen.tokens,
+                        logprobs: chosen.tokenLogprobs,
+                        fallback: chosen.avgLogprob
+                    )
+                    let segCompressionRatio = Double(WhisperDecoding.compressionRatio(text: text))
+                    if WhisperDecoding.shouldDiscardSegment(
+                        noSpeechProb: windowNoSpeech,
+                        avgLogprob: segAvgLogprob,
+                        compressionRatio: segCompressionRatio,
+                        noSpeechThreshold: options.noSpeechThreshold,
+                        logprobThreshold: options.logprobThreshold,
+                        compressionRatioThreshold: options.compressionRatioThreshold
+                    ) {
+                        discardedCount += 1
+                        discardedInWindow = true
+                    } else {
+                        let segFiltered = chosen.tokens.filter { $0 >= 0 && $0 < eot }
+                        let filteredRange: Range<Int>?
+                        if !segFiltered.isEmpty {
+                            windowFilteredTokens.append(contentsOf: segFiltered)
+                            filteredRange = 0 ..< windowFilteredTokens.count
+                        } else {
+                            filteredRange = nil
+                        }
+                        windowRetainedTokens.append(contentsOf: chosen.tokens)
+                        if hasParallelLogprobs {
+                            windowRetainedLogprobs.append(contentsOf: chosen.tokenLogprobs)
+                        }
+                        pendingSegments.append(
+                            PendingSegment(
+                                start: offset,
+                                end: maxAbsEnd,
+                                text: text,
+                                rawTokens: chosen.tokens,
+                                noSpeechProb: windowNoSpeech,
+                                avgLogprob: segAvgLogprob,
+                                compressionRatio: segCompressionRatio,
+                                temperature: Double(chosen.temperature),
+                                filteredTokenRange: filteredRange,
+                                discardedInWindow: false
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        let canComputeAlignment = options.alignWords && !alignmentHeads.isEmpty
+        var alignmentData: WhisperAlignmentData? = nil
+        var alignedWords: [WhisperAlignment.AlignedWord]? = nil
+        if canComputeAlignment, !windowRetainedTokens.isEmpty, let encoderHidden {
+            alignmentData = computeWindowAlignment(
+                generated: windowRetainedTokens,
+                generatedLogprobs: windowRetainedLogprobs,
+                resolvedLanguageId: state.resolvedLanguageId,
+                task: options.task,
+                encoderHidden: encoderHidden,
+                sampleCount: item.samples.count
+            )
+            if let alignmentData {
+                alignedWords = WhisperAlignment.alignWordsWithTokenSpans(
+                    alignment: alignmentData,
+                    tokenizer: tokenizer,
+                    windowOffsetSeconds: offset,
+                    windowDurationSeconds: windowSeconds
+                )
+            }
+        }
+
+        let finalizedSegments = pendingSegments.map { pending in
+            finalizeSegment(
+                pending: pending,
+                alignWordsRequested: options.alignWords,
+                windowAlignedWords: alignedWords,
+                discardedInWindow: discardedInWindow
+            )
+        }
+        let metrics: WhisperDecoding.WindowMetrics? =
+            windowRetainedTokens.isEmpty
+            ? nil
+            : WhisperDecoding.WindowMetrics(
+                noSpeechProb: state.measuredNoSpeechProb,
+                avgLogprob: chosen.avgLogprob,
+                compressionRatio: chosen.compressionRatio,
+                tokenCount: chosen.tokens.count
+            )
+        let tokenDelta: String?
+        if !chosen.tokens.isEmpty {
+            let decoded = tokenizer.decode(tokens: chosen.tokens)
+            tokenDelta = decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil : decoded
+        } else {
+            tokenDelta = nil
+        }
+
+        return WhisperWindowOutcome(
+            windowIndex: item.windowIndex,
+            windowStartSeconds: offset,
+            windowSeconds: windowSeconds,
+            retainedTokens: windowRetainedTokens,
+            segments: finalizedSegments,
+            promptTokens: state.promptIds.count,
+            generationTokens: chosen.tokens.count,
+            detectedLanguage: detected,
+            resolvedLanguageId: state.resolvedLanguageId,
+            alignment: item.windowCount == 1 ? alignmentData : nil,
+            windowMetrics: metrics,
+            discardedCount: discardedCount,
+            tokenDelta: tokenDelta,
+            cancelled: false
+        )
     }
 }
 
@@ -1534,60 +2532,161 @@ private struct WhisperQuantizationConfig: Decodable {
     }
 }
 
-// MARK: - Public Swift 6 Actor Facade
+// MARK: - Model-Backed Batch Executor
 
-/// Thread-safe, `Sendable` actor owning a loaded MLX Whisper model.
-/// Call `releaseMetalCache()` or `unload()` to reclaim GPU memory cleanly.
-public actor WhisperEngine {
-    public nonisolated let weightsDirectory: URL
-    public nonisolated let config: WhisperConfig
-    public nonisolated let modelMetadata: WhisperModelMetadata
+private final class WhisperModelBatchExecutor: WhisperBatchExecuting, @unchecked Sendable {
+    let weightsDirectory: URL
+    let weightsFile: String?
+    let config: WhisperConfig
+    let tokenizer: WhisperTokenizer
+    let hasAlignmentHeads: Bool
     private var loadedModel: WhisperModel?
 
-    public init(weightsDirectory: URL, weightsFile: String? = nil) throws {
+    init(weightsDirectory: URL, weightsFile: String?, model: WhisperModel) {
         self.weightsDirectory = weightsDirectory
-        let model = try WhisperModel.load(from: weightsDirectory, weightsFile: weightsFile)
+        self.weightsFile = weightsFile
         self.config = model.config
-        self.modelMetadata = model.modelMetadata
+        self.tokenizer = model.tokenizer
+        self.hasAlignmentHeads = !model.alignmentHeads.isEmpty
         self.loadedModel = model
     }
 
-    /// Transcribe an audio/video file (WAV, MP3, M4A, MOV, MP4) using `AVAssetReader`.
-    public func transcribe(
-        audioURL: URL,
-        options: WhisperTranscriptionOptions = .init()
-    ) async throws -> WhisperTranscriptionResult {
-        let pcm = try await WhisperAudio.loadPCM16kMono(from: audioURL)
-        return try transcribe(pcm16kMono: pcm, options: options)
-    }
-
-    /// Transcribe 16 kHz mono Float32 PCM samples directly.
-    public func transcribe(
-        pcm16kMono samples: [Float],
-        options: WhisperTranscriptionOptions = .init()
-    ) throws -> WhisperTranscriptionResult {
+    func executeBatch(
+        _ items: [WhisperBatchInput],
+        isCancelled: (UUID) -> Bool,
+        onLanguageDetected: (UUID, Int) -> Void,
+        onWindowComplete: (Int, WhisperWindowOutcome) -> Void
+    ) throws {
         let model = try ensureLoaded()
-        return model.transcribe(pcm16kMono: samples, options: options)
+        model.transcribeBatch(
+            items,
+            isCancelled: isCancelled,
+            onLanguageDetected: onLanguageDetected,
+            onWindowComplete: onWindowComplete
+        )
     }
 
-    /// Detect language on up to the first 30 s of 16 kHz mono Float32 PCM samples.
-    public func detectLanguage(pcm16kMono samples: [Float]) throws -> String {
+    func detectLanguage(pcm16kMono samples: [Float]) throws -> String {
         let model = try ensureLoaded()
         return try model.detectLanguage(pcm16kMono: samples).language
     }
 
+    func assembleTokens(_ tokens: [Int]) -> String {
+        tokenizer.decode(tokens: tokens)
+    }
+
+    func currentPeakMemoryBytes() -> Int {
+        Memory.peakMemory
+    }
+
+    func currentCacheMemoryBytes() -> Int {
+        Memory.cacheMemory
+    }
+
+    func releaseMetalCache() {
+        Memory.clearCache()
+    }
+
+    func unload() {
+        loadedModel = nil
+        Memory.clearCache()
+    }
+
+    private func ensureLoaded() throws -> WhisperModel {
+        if let loadedModel { return loadedModel }
+        let reloaded = try WhisperModel.load(from: weightsDirectory, weightsFile: weightsFile)
+        loadedModel = reloaded
+        return reloaded
+    }
+}
+
+// MARK: - Public Swift 6 Actor Facade
+
+/// Thread-safe, `Sendable` actor owning a loaded MLX Whisper model.
+/// Concurrent `transcribe` calls are coalesced and scheduled shortest-job-first
+/// on a single serial GPU worker queue.
+public actor WhisperEngine {
+    public nonisolated let weightsDirectory: URL
+    public nonisolated let config: WhisperConfig
+    public nonisolated let modelMetadata: WhisperModelMetadata
+    private nonisolated let scheduler: WhisperBatchScheduler
+
+    public init(weightsDirectory: URL, weightsFile: String? = nil) throws {
+        self.init(
+            weightsDirectory: weightsDirectory,
+            weightsFile: weightsFile,
+            batchConfig: .fromEnvironment(),
+            loadedModel: try WhisperModel.load(from: weightsDirectory, weightsFile: weightsFile)
+        )
+    }
+
+    public init(
+        weightsDirectory: URL,
+        weightsFile: String? = nil,
+        batchConfig: WhisperBatchConfig
+    ) throws {
+        self.init(
+            weightsDirectory: weightsDirectory,
+            weightsFile: weightsFile,
+            batchConfig: batchConfig,
+            loadedModel: try WhisperModel.load(from: weightsDirectory, weightsFile: weightsFile)
+        )
+    }
+
+    private init(
+        weightsDirectory: URL,
+        weightsFile: String?,
+        batchConfig: WhisperBatchConfig,
+        loadedModel model: WhisperModel
+    ) {
+        self.weightsDirectory = weightsDirectory
+        self.config = model.config
+        self.modelMetadata = model.modelMetadata
+        let executor = WhisperModelBatchExecutor(
+            weightsDirectory: weightsDirectory,
+            weightsFile: weightsFile,
+            model: model
+        )
+        self.scheduler = WhisperBatchScheduler(executor: executor, config: batchConfig)
+    }
+
+    /// Transcribe an audio/video file (WAV, MP3, M4A, MOV, MP4) using `AVAssetReader`.
+    public nonisolated func transcribe(
+        audioURL: URL,
+        options: WhisperTranscriptionOptions = .init()
+    ) async throws -> WhisperTranscriptionResult {
+        let pcm = try await WhisperAudio.loadPCM16kMono(from: audioURL)
+        return try await transcribe(pcm16kMono: pcm, options: options)
+    }
+
+    /// Transcribe 16 kHz mono Float32 PCM samples directly (concurrent & batched).
+    public nonisolated func transcribe(
+        pcm16kMono samples: [Float],
+        options: WhisperTranscriptionOptions = .init()
+    ) async throws -> WhisperTranscriptionResult {
+        try await scheduler.transcribe(pcm16kMono: samples, options: options)
+    }
+
+    /// Detect language on up to the first 30 s of 16 kHz mono Float32 PCM samples.
+    public nonisolated func detectLanguage(pcm16kMono samples: [Float]) async throws -> String {
+        try await scheduler.detectLanguage(pcm16kMono: samples)
+    }
+
     /// Stream segment/token updates and the final `WhisperTranscriptionResult`.
-    public func transcribeStream(
+    public nonisolated func transcribeStream(
         pcm16kMono samples: [Float],
         options: WhisperTranscriptionOptions = .init()
     ) -> AsyncThrowingStream<WhisperStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let model = try self.ensureLoaded()
-                    _ = model.transcribe(pcm16kMono: samples, options: options) { event in
-                        continuation.yield(event)
-                    }
+                    _ = try await self.scheduler.transcribe(
+                        pcm16kMono: samples,
+                        options: options,
+                        onEvent: { event in
+                            continuation.yield(event)
+                        }
+                    )
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -1600,20 +2699,12 @@ public actor WhisperEngine {
     }
 
     /// Drop cached MLX Metal buffers without unloading model weights.
-    public func releaseMetalCache() {
-        Memory.clearCache()
+    public nonisolated func releaseMetalCache() async {
+        await scheduler.releaseMetalCache()
     }
 
     /// Unload model weights and release MLX Metal buffer cache.
-    public func unload() {
-        loadedModel = nil
-        Memory.clearCache()
-    }
-
-    private func ensureLoaded() throws -> WhisperModel {
-        if let loadedModel { return loadedModel }
-        let reloaded = try WhisperModel.load(from: weightsDirectory)
-        loadedModel = reloaded
-        return reloaded
+    public nonisolated func unload() async {
+        await scheduler.unload()
     }
 }
