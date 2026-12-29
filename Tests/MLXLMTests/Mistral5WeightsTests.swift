@@ -39,6 +39,24 @@ struct Mistral5WeightsTests {
         #expect(Set(again.keys) == Set(expected.keys))
     }
 
+    @Test(.enabled(if: available), arguments: ["f32_dense", "f32_sparse"])
+    func publishedWeightsGiveReferenceLogits(name: String) throws {
+        let directory = Self.fixtures.appendingPathComponent(name)
+        let model = Mistral5TextModel(
+            try .fromConsolidated(
+                paramsData: Data(contentsOf: directory.appendingPathComponent("params.json"))))
+        try model.packExperts()
+        let weights = try model.sanitize(
+            weights: loadArrays(url: directory.appendingPathComponent("consolidated.safetensors")))
+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+
+        let expected = try loadArrays(
+            url: directory.appendingPathComponent("expected.safetensors"))
+        let ids = try #require(expected["n45.ids"])[0..., ..<45]
+        let logits = try #require(expected["n45.logits"])
+        #expect(allClose(model(ids, cache: nil), logits, rtol: 0, atol: 2e-5).item(Bool.self))
+    }
+
     @Test(.enabled(if: available))
     func missingExpertIsNamed() throws {
         let directory = Self.fixtures.appendingPathComponent("f32_dense")

@@ -120,4 +120,29 @@ extension Mistral5TextModel {
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         try Mistral5Weights.sanitize(weights, configuration: configuration)
     }
+
+    /// Replaces the routed experts with empty MXFP4 banks that a strict weight update fills.
+    func packExperts() throws {
+        for layer in model.layers {
+            guard let moe = layer.ffn as? Mistral5ShortcutMoE else { continue }
+            let experts = moe.experts
+            experts.update(
+                modules: ModuleChildren.unflattened([
+                    (
+                        "fc1",
+                        try QuantizedSwitchLinear(
+                            mxfp4InputDims: experts.expertLatentDim,
+                            outputDims: experts.expertHiddenDim,
+                            numExperts: experts.numExperts)
+                    ),
+                    (
+                        "fc2",
+                        try QuantizedSwitchLinear(
+                            mxfp4InputDims: experts.expertHiddenDim / experts.parts,
+                            outputDims: experts.expertLatentDim,
+                            numExperts: experts.parts * experts.numExperts)
+                    ),
+                ]))
+        }
+    }
 }
