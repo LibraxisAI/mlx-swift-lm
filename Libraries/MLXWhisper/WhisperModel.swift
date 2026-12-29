@@ -1595,11 +1595,14 @@ final class WhisperModel: Module {
         guard !items.isEmpty else { return }
 
         var finalizedSlots = [Bool](repeating: false, count: items.count)
-        func emitCancelled(_ origIdx: Int) {
+        func emitOutcome(_ origIdx: Int, _ outcome: WhisperWindowOutcome) {
             guard !finalizedSlots[origIdx] else { return }
             finalizedSlots[origIdx] = true
+            onWindowComplete(origIdx, outcome)
+        }
+        func emitCancelled(_ origIdx: Int) {
             let item = items[origIdx]
-            onWindowComplete(
+            emitOutcome(
                 origIdx,
                 .cancelled(
                     index: item.windowIndex,
@@ -1864,7 +1867,7 @@ final class WhisperModel: Module {
                 yieldControl: yieldControl
             )
 
-            for origIdx in roundIndices {
+            for origIdx in roundIndices where !slotStates[origIdx].finalized {
                 if roundResult.cancelledSlots.contains(origIdx)
                     || isCancelled(slotStates[origIdx].input.requestId)
                 {
@@ -1895,9 +1898,8 @@ final class WhisperModel: Module {
                         state: slotStates[origIdx],
                         encoderHidden: nil
                     )
-                    finalizedSlots[origIdx] = true
                     slotStates[origIdx].finalized = true
-                    onWindowComplete(origIdx, outcome)
+                    emitOutcome(origIdx, outcome)
                     continue
                 }
 
@@ -1929,9 +1931,8 @@ final class WhisperModel: Module {
                         state: slotStates[origIdx],
                         encoderHidden: nil
                     )
-                    finalizedSlots[origIdx] = true
                     slotStates[origIdx].finalized = true
-                    onWindowComplete(origIdx, outcome)
+                    emitOutcome(origIdx, outcome)
                 }
             }
             attemptRound += 1
@@ -1958,6 +1959,12 @@ final class WhisperModel: Module {
         {
             eval(encoderHidden)
             yieldControl.yieldNow()
+            for idx in deferredAlignIndices where !slotStates[idx].finalized {
+                if isCancelled(slotStates[idx].input.requestId) {
+                    emitCancelled(idx)
+                    slotStates[idx].finalized = true
+                }
+            }
         }
 
         var alignIter = 0
@@ -1980,14 +1987,19 @@ final class WhisperModel: Module {
                 state: slotStates[origIdx],
                 encoderHidden: singleEnc
             )
-            finalizedSlots[origIdx] = true
             slotStates[origIdx].finalized = true
-            onWindowComplete(origIdx, outcome)
+            emitOutcome(origIdx, outcome)
 
             if alignIter < deferredAlignIndices.count, let yieldControl, yieldControl.shouldYield()
             {
                 eval(encoderHidden)
                 yieldControl.yieldNow()
+                for idx in deferredAlignIndices[alignIter...] where !slotStates[idx].finalized {
+                    if isCancelled(slotStates[idx].input.requestId) {
+                        emitCancelled(idx)
+                        slotStates[idx].finalized = true
+                    }
+                }
             }
         }
     }
@@ -2124,6 +2136,7 @@ final class WhisperModel: Module {
         var stepLogits: [Float] = []
 
         func compactActiveSlots(keepIndices: [Int]) {
+            guard keepIndices.count < active.count else { return }
             let keep = MLXArray(keepIndices.map(Int32.init))
             active = keepIndices.map { active[$0] }
             stepEncoderHidden = stepEncoderHidden[keep]
@@ -2310,7 +2323,7 @@ final class WhisperModel: Module {
                     toEval.append(mask)
                 }
                 // Deep decoders recompute cross-KV on resume to shed ~938 MiB while paused.
-                let clearCrossKV = config.decoderLayers >= 16
+                let clearCrossKV = config.decoderLayers >= yieldControl.releaseCrossKVMinLayers
                 for layerIdx in caches.indices {
                     if let sk = caches[layerIdx].selfKeys {
                         toEval.append(sk)
