@@ -1589,26 +1589,140 @@ final class WhisperModel: Module {
         _ items: [WhisperBatchInput],
         isCancelled: (UUID) -> Bool,
         onLanguageDetected: (UUID, Int) -> Void,
-        onWindowComplete: (Int, WhisperWindowOutcome) -> Void
+        onWindowComplete: (Int, WhisperWindowOutcome) -> Void,
+        yieldControl: WhisperBatchYieldControl? = nil
     ) {
         guard !items.isEmpty else { return }
 
-        let audios = items.map { MLXArray($0.samples) }
-        let features = WhisperAudio.encoderFeaturesBatch(
-            audios: audios,
-            melFilters: melFilters,
-            window: hannWindow
-        )
-        let encoderHidden = model.encoder(features)
-        eval(encoderHidden)
+        var finalizedSlots = [Bool](repeating: false, count: items.count)
+        func emitCancelled(_ origIdx: Int) {
+            guard !finalizedSlots[origIdx] else { return }
+            finalizedSlots[origIdx] = true
+            let item = items[origIdx]
+            onWindowComplete(
+                origIdx,
+                .cancelled(
+                    index: item.windowIndex,
+                    startSeconds: item.windowStartSeconds,
+                    durationSeconds: item.windowSeconds
+                )
+            )
+        }
+
+        let encoderHidden: MLXArray
+        let encRowByOrigSlot: [Int?]
+        if let yieldControl {
+            let microBatchSize = max(1, min(yieldControl.encoderMicroBatchSize, items.count))
+            var encodedParts: [(origSlots: [Int], hidden: MLXArray)] = []
+            var cursor = 0
+            while cursor < items.count {
+                let end = min(items.count, cursor + microBatchSize)
+                var chunkIndices: [Int] = []
+                chunkIndices.reserveCapacity(end - cursor)
+                for origIdx in cursor ..< end {
+                    if isCancelled(items[origIdx].requestId) {
+                        emitCancelled(origIdx)
+                    } else {
+                        chunkIndices.append(origIdx)
+                    }
+                }
+                if !chunkIndices.isEmpty {
+                    let chunkAudios = chunkIndices.map { MLXArray(items[$0].samples) }
+                    let chunkFeatures = WhisperAudio.encoderFeaturesBatch(
+                        audios: chunkAudios,
+                        melFilters: melFilters,
+                        window: hannWindow
+                    )
+                    let chunkHidden = model.encoder(chunkFeatures)
+                    eval(chunkHidden)
+                    encodedParts.append((origSlots: chunkIndices, hidden: chunkHidden))
+                }
+                cursor = end
+
+                if !chunkIndices.isEmpty, yieldControl.shouldYield() {
+                    let hasUnfinalized = finalizedSlots.contains(false)
+                    if hasUnfinalized {
+                        yieldControl.yieldNow()
+                        var survivingWork = false
+                        for origIdx in items.indices where !finalizedSlots[origIdx] {
+                            if isCancelled(items[origIdx].requestId) {
+                                emitCancelled(origIdx)
+                            } else {
+                                survivingWork = true
+                            }
+                        }
+                        if !survivingWork {
+                            return
+                        }
+                    }
+                }
+            }
+
+            var keptParts: [MLXArray] = []
+            var resolvedRows = [Int?](repeating: nil, count: items.count)
+            var nextRow = 0
+            var didSlicePart = false
+            for part in encodedParts {
+                let keepLocal = part.origSlots.indices.filter {
+                    !finalizedSlots[part.origSlots[$0]]
+                }
+                guard !keepLocal.isEmpty else { continue }
+                let partHidden: MLXArray
+                if keepLocal.count == part.origSlots.count {
+                    partHidden = part.hidden
+                } else {
+                    let keepIdx = MLXArray(keepLocal.map(Int32.init))
+                    partHidden = part.hidden[keepIdx]
+                    didSlicePart = true
+                }
+                keptParts.append(partHidden)
+                for localIdx in keepLocal {
+                    resolvedRows[part.origSlots[localIdx]] = nextRow
+                    nextRow += 1
+                }
+            }
+
+            guard !keptParts.isEmpty else {
+                for origIdx in items.indices where !finalizedSlots[origIdx] {
+                    emitCancelled(origIdx)
+                }
+                return
+            }
+
+            if keptParts.count == 1 {
+                encoderHidden = keptParts[0]
+                if didSlicePart {
+                    eval(encoderHidden)
+                }
+            } else {
+                encoderHidden = MLX.concatenated(keptParts, axis: 0)
+                eval(encoderHidden)
+            }
+            encRowByOrigSlot = resolvedRows
+        } else {
+            let audios = items.map { MLXArray($0.samples) }
+            let features = WhisperAudio.encoderFeaturesBatch(
+                audios: audios,
+                melFilters: melFilters,
+                window: hannWindow
+            )
+            let fullHidden = model.encoder(features)
+            eval(fullHidden)
+            encoderHidden = fullHidden
+            encRowByOrigSlot = (0 ..< items.count).map { Optional($0) }
+        }
 
         var resolvedLangIds = items.map(\.resolvedLanguageId)
         if tokenizer.isMultilingual && !tokenizer.languageToId.isEmpty {
             let needDetect = items.indices.filter {
-                resolvedLangIds[$0] == nil && !isCancelled(items[$0].requestId)
+                !finalizedSlots[$0]
+                    && encRowByOrigSlot[$0] != nil
+                    && resolvedLangIds[$0] == nil
+                    && !isCancelled(items[$0].requestId)
             }
             if !needDetect.isEmpty {
-                let detectIdx = MLXArray(needDetect.map(Int32.init))
+                let detectRows = needDetect.compactMap { encRowByOrigSlot[$0] }
+                let detectIdx = MLXArray(detectRows.map(Int32.init))
                 let detectedIds = detectLanguageBatch(encoderHidden: encoderHidden[detectIdx])
                 var requestLangFromBatch: [UUID: Int] = [:]
                 // Prefer window 0 when multiple windows of the same request share a batch.
@@ -1673,33 +1787,28 @@ final class WhisperModel: Module {
             } else {
                 temperatures = [0.0]
             }
-            slotStates.append(
-                BatchSlotState(
-                    origSlot: idx,
-                    input: item,
-                    promptIds: promptIds,
-                    temperatures: temperatures,
-                    suppressIds: suppressIds,
-                    beginSuppressIds: beginSuppressIds,
-                    maxWindowTimestampIndex: maxWindowTimestampIndex,
-                    maxTokens: maxTokens,
-                    resolvedLanguageId: langId
-                )
+            var state = BatchSlotState(
+                origSlot: idx,
+                input: item,
+                promptIds: promptIds,
+                temperatures: temperatures,
+                suppressIds: suppressIds,
+                beginSuppressIds: beginSuppressIds,
+                maxWindowTimestampIndex: maxWindowTimestampIndex,
+                maxTokens: maxTokens,
+                resolvedLanguageId: langId
             )
+            state.finalized = finalizedSlots[idx]
+            slotStates.append(state)
         }
 
         var pendingRetryIndices = slotStates.indices.filter { idx in
+            if slotStates[idx].finalized || encRowByOrigSlot[idx] == nil {
+                return false
+            }
             if isCancelled(slotStates[idx].input.requestId) {
-                let item = slotStates[idx].input
+                emitCancelled(idx)
                 slotStates[idx].finalized = true
-                onWindowComplete(
-                    idx,
-                    .cancelled(
-                        index: item.windowIndex,
-                        startSeconds: item.windowStartSeconds,
-                        durationSeconds: item.windowSeconds
-                    )
-                )
                 return false
             }
             return true
@@ -1707,8 +1816,10 @@ final class WhisperModel: Module {
 
         var attemptRound = 0
         var deferredAlignIndices: [Int] = []
+        var yieldedAfterRetries = false
 
         while !pendingRetryIndices.isEmpty {
+            yieldedAfterRetries = false
             let roundIndices = pendingRetryIndices
             pendingRetryIndices = []
 
@@ -1735,33 +1846,30 @@ final class WhisperModel: Module {
                 )
             }
 
+            let roundRows = roundIndices.compactMap { encRowByOrigSlot[$0] }
             let encSlice: MLXArray
-            if roundIndices.count == items.count && roundIndices.enumerated().allSatisfy({ $0 == $1 })
+            if roundRows.count == encoderHidden.shape[0]
+                && roundRows.enumerated().allSatisfy({ $0 == $1 })
             {
                 encSlice = encoderHidden
             } else {
-                let idxArr = MLXArray(roundIndices.map(Int32.init))
+                let idxArr = MLXArray(roundRows.map(Int32.init))
                 encSlice = encoderHidden[idxArr]
             }
 
             let roundResult = decodeBatchAttempt(
                 slots: activeSlots,
                 encoderHidden: encSlice,
-                isCancelled: isCancelled
+                isCancelled: isCancelled,
+                yieldControl: yieldControl
             )
 
             for origIdx in roundIndices {
-                if roundResult.cancelledSlots.contains(origIdx) || isCancelled(slotStates[origIdx].input.requestId) {
-                    let item = slotStates[origIdx].input
+                if roundResult.cancelledSlots.contains(origIdx)
+                    || isCancelled(slotStates[origIdx].input.requestId)
+                {
+                    emitCancelled(origIdx)
                     slotStates[origIdx].finalized = true
-                    onWindowComplete(
-                        origIdx,
-                        .cancelled(
-                            index: item.windowIndex,
-                            startSeconds: item.windowStartSeconds,
-                            durationSeconds: item.windowSeconds
-                        )
-                    )
                     continue
                 }
                 if let noSpeech = roundResult.noSpeechProbs[origIdx] {
@@ -1787,6 +1895,7 @@ final class WhisperModel: Module {
                         state: slotStates[origIdx],
                         encoderHidden: nil
                     )
+                    finalizedSlots[origIdx] = true
                     slotStates[origIdx].finalized = true
                     onWindowComplete(origIdx, outcome)
                     continue
@@ -1820,34 +1929,66 @@ final class WhisperModel: Module {
                         state: slotStates[origIdx],
                         encoderHidden: nil
                     )
+                    finalizedSlots[origIdx] = true
                     slotStates[origIdx].finalized = true
                     onWindowComplete(origIdx, outcome)
                 }
             }
             attemptRound += 1
+
+            if !pendingRetryIndices.isEmpty, let yieldControl, yieldControl.shouldYield() {
+                eval(encoderHidden)
+                yieldControl.yieldNow()
+                yieldedAfterRetries = true
+                pendingRetryIndices = pendingRetryIndices.filter { origIdx in
+                    if isCancelled(slotStates[origIdx].input.requestId) {
+                        emitCancelled(origIdx)
+                        slotStates[origIdx].finalized = true
+                        return false
+                    }
+                    return true
+                }
+            }
         }
 
-        for origIdx in deferredAlignIndices where !slotStates[origIdx].finalized {
+        if !yieldedAfterRetries,
+            !deferredAlignIndices.isEmpty,
+            let yieldControl,
+            yieldControl.shouldYield()
+        {
+            eval(encoderHidden)
+            yieldControl.yieldNow()
+        }
+
+        var alignIter = 0
+        while alignIter < deferredAlignIndices.count {
+            let origIdx = deferredAlignIndices[alignIter]
+            alignIter += 1
+            guard !slotStates[origIdx].finalized else { continue }
             if isCancelled(slotStates[origIdx].input.requestId) {
-                let item = slotStates[origIdx].input
+                emitCancelled(origIdx)
                 slotStates[origIdx].finalized = true
-                onWindowComplete(
-                    origIdx,
-                    .cancelled(
-                        index: item.windowIndex,
-                        startSeconds: item.windowStartSeconds,
-                        durationSeconds: item.windowSeconds
-                    )
-                )
                 continue
             }
-            let singleEnc = encoderHidden[origIdx ..< (origIdx + 1)]
+            guard let encRow = encRowByOrigSlot[origIdx] else {
+                emitCancelled(origIdx)
+                slotStates[origIdx].finalized = true
+                continue
+            }
+            let singleEnc = encoderHidden[encRow ..< (encRow + 1)]
             let outcome = buildWindowOutcome(
                 state: slotStates[origIdx],
                 encoderHidden: singleEnc
             )
+            finalizedSlots[origIdx] = true
             slotStates[origIdx].finalized = true
             onWindowComplete(origIdx, outcome)
+
+            if alignIter < deferredAlignIndices.count, let yieldControl, yieldControl.shouldYield()
+            {
+                eval(encoderHidden)
+                yieldControl.yieldNow()
+            }
         }
     }
 
@@ -1860,7 +2001,8 @@ final class WhisperModel: Module {
     private func decodeBatchAttempt(
         slots rawSlots: [ActiveDecodeSlot],
         encoderHidden: MLXArray,
-        isCancelled: (UUID) -> Bool
+        isCancelled: (UUID) -> Bool,
+        yieldControl: WhisperBatchYieldControl? = nil
     ) -> BatchDecodeRoundResult {
         var result = BatchDecodeRoundResult()
         guard !rawSlots.isEmpty else { return result }
@@ -1980,6 +2122,31 @@ final class WhisperModel: Module {
         let eotId = tokenizer.endOfTextId
         var decodePadMask: MLXArray? = nil
         var stepLogits: [Float] = []
+
+        func compactActiveSlots(keepIndices: [Int]) {
+            let keep = MLXArray(keepIndices.map(Int32.init))
+            active = keepIndices.map { active[$0] }
+            stepEncoderHidden = stepEncoderHidden[keep]
+            for layerIdx in caches.indices {
+                if let sk = caches[layerIdx].selfKeys { caches[layerIdx].selfKeys = sk[keep] }
+                if let sv = caches[layerIdx].selfValues {
+                    caches[layerIdx].selfValues = sv[keep]
+                }
+                if let ck = caches[layerIdx].crossKeys {
+                    caches[layerIdx].crossKeys = ck[keep]
+                }
+                if let cv = caches[layerIdx].crossValues {
+                    caches[layerIdx].crossValues = cv[keep]
+                }
+            }
+            if let mask = decodePadMask {
+                decodePadMask = mask[keep]
+            }
+            hasPadding = active.contains { $0.padLength > 0 }
+            if !hasPadding {
+                decodePadMask = nil
+            }
+        }
 
         for step in 0 ..< maxSteps {
             if active.isEmpty { break }
@@ -2130,27 +2297,57 @@ final class WhisperModel: Module {
             if keepIndices.isEmpty { break }
 
             if keepIndices.count < active.count {
-                let keep = MLXArray(keepIndices.map(Int32.init))
-                active = keepIndices.map { active[$0] }
-                stepEncoderHidden = stepEncoderHidden[keep]
-                for layerIdx in caches.indices {
-                    if let sk = caches[layerIdx].selfKeys { caches[layerIdx].selfKeys = sk[keep] }
-                    if let sv = caches[layerIdx].selfValues {
-                        caches[layerIdx].selfValues = sv[keep]
-                    }
-                    if let ck = caches[layerIdx].crossKeys {
-                        caches[layerIdx].crossKeys = ck[keep]
-                    }
-                    if let cv = caches[layerIdx].crossValues {
-                        caches[layerIdx].crossValues = cv[keep]
-                    }
-                }
+                compactActiveSlots(keepIndices: keepIndices)
+            }
+
+            if let yieldControl,
+                (step + 1) % max(1, yieldControl.yieldStride) == 0,
+                yieldControl.shouldYield()
+            {
+                // Materialize retained tensors so no lazy slice graph stalls the live batch.
+                var toEval: [MLXArray] = [stepEncoderHidden]
                 if let mask = decodePadMask {
-                    decodePadMask = mask[keep]
+                    toEval.append(mask)
                 }
-                hasPadding = active.contains { $0.padLength > 0 }
-                if !hasPadding {
-                    decodePadMask = nil
+                // Deep decoders recompute cross-KV on resume to shed ~938 MiB while paused.
+                let clearCrossKV = config.decoderLayers >= 16
+                for layerIdx in caches.indices {
+                    if let sk = caches[layerIdx].selfKeys {
+                        toEval.append(sk)
+                    }
+                    if let sv = caches[layerIdx].selfValues {
+                        toEval.append(sv)
+                    }
+                    if clearCrossKV {
+                        caches[layerIdx].crossKeys = nil
+                        caches[layerIdx].crossValues = nil
+                    } else {
+                        if let ck = caches[layerIdx].crossKeys {
+                            toEval.append(ck)
+                        }
+                        if let cv = caches[layerIdx].crossValues {
+                            toEval.append(cv)
+                        }
+                    }
+                }
+                eval(toEval)
+
+                yieldControl.yieldNow()
+
+                var postYieldKeep: [Int] = []
+                postYieldKeep.reserveCapacity(active.count)
+                for i in 0 ..< active.count {
+                    if isCancelled(active[i].requestId) {
+                        result.cancelledSlots.insert(active[i].origSlot)
+                    } else {
+                        postYieldKeep.append(i)
+                    }
+                }
+                if postYieldKeep.isEmpty {
+                    return result
+                }
+                if postYieldKeep.count < active.count {
+                    compactActiveSlots(keepIndices: postYieldKeep)
                 }
             }
 
@@ -2557,12 +2754,29 @@ private final class WhisperModelBatchExecutor: WhisperBatchExecuting, @unchecked
         onLanguageDetected: (UUID, Int) -> Void,
         onWindowComplete: (Int, WhisperWindowOutcome) -> Void
     ) throws {
+        try executeBatch(
+            items,
+            isCancelled: isCancelled,
+            onLanguageDetected: onLanguageDetected,
+            onWindowComplete: onWindowComplete,
+            yieldControl: nil
+        )
+    }
+
+    func executeBatch(
+        _ items: [WhisperBatchInput],
+        isCancelled: (UUID) -> Bool,
+        onLanguageDetected: (UUID, Int) -> Void,
+        onWindowComplete: (Int, WhisperWindowOutcome) -> Void,
+        yieldControl: WhisperBatchYieldControl?
+    ) throws {
         let model = try ensureLoaded()
         model.transcribeBatch(
             items,
             isCancelled: isCancelled,
             onLanguageDetected: onLanguageDetected,
-            onWindowComplete: onWindowComplete
+            onWindowComplete: onWindowComplete,
+            yieldControl: yieldControl
         )
     }
 
