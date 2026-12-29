@@ -236,6 +236,18 @@ public final class ModelContainer: Sendable {
         wiredMemoryTicket: WiredMemoryTicket? = nil,
         tools: [[String: any Sendable]]? = nil
     ) async throws -> (AsyncStream<Generation>, Task<Void, Never>) {
+        try await generateTask(
+            input: input, parameters: parameters, wiredMemoryTicket: wiredMemoryTicket,
+            tools: tools, decodeCheckpoint: nil)
+    }
+
+    package func generateTask(
+        input: consuming sending LMInput,
+        parameters: GenerateParameters,
+        wiredMemoryTicket: WiredMemoryTicket? = nil,
+        tools: [[String: any Sendable]]? = nil,
+        decodeCheckpoint: ModelDecodeCheckpoint?
+    ) async throws -> (AsyncStream<Generation>, Task<Void, Never>) {
         let needed = ModelComponent.needed(by: input)
         let input = SendableBox(input)
         let components = await context.read { context in
@@ -249,7 +261,8 @@ public final class ModelContainer: Sendable {
                 parameters: parameters,
                 context: context,
                 wiredMemoryTicket: wiredMemoryTicket,
-                tools: tools
+                tools: tools,
+                decodeCheckpoint: decodeCheckpoint
             )
         }
     }

@@ -1248,6 +1248,14 @@ public struct TokenIterator: TokenIteratorProtocol {
     public mutating func recordEmittedToken(_ token: Int) {
         processor?.didEmit(token: token)
     }
+
+    fileprivate func synchronizeForHandoff() {
+        // The lookahead token is submitted asynchronously. Some KV arrays
+        // are outside its dependency graph and also need to be evaluated.
+        eval([y.tokens] + cache.flatMap { $0.state })
+        Stream.gpu.synchronize()
+        Stream.cpu.synchronize()
+    }
 }
 
 extension TokenIterator: GenerationFinalizingTokenIterator {
@@ -2205,6 +2213,20 @@ public func generateTask(
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     tools: [[String: any Sendable]]? = nil
 ) throws -> (AsyncStream<Generation>, Task<Void, Never>) {
+    try generateTask(
+        input: input, cache: cache, state: state, parameters: parameters, context: context,
+        components: components, wiredMemoryTicket: wiredMemoryTicket, tools: tools,
+        decodeCheckpoint: nil)
+}
+
+func generateTask(
+    input: LMInput, cache: [KVCache]? = nil, state: LMOutput.State? = nil,
+    parameters: GenerateParameters, context: ModelContext,
+    components: GenerationComponents = .init(),
+    wiredMemoryTicket: WiredMemoryTicket? = nil,
+    tools: [[String: any Sendable]]? = nil,
+    decodeCheckpoint: ModelDecodeCheckpoint?
+) throws -> (AsyncStream<Generation>, Task<Void, Never>) {
     let iterator = try makeTokenIterator(
         input: input, model: context.model, cache: cache, state: state,
         parameters: parameters, components: components)
@@ -2215,7 +2237,8 @@ public func generateTask(
         iterator: iterator,
         wiredMemoryTicket: wiredMemoryTicket,
         tools: tools,
-        toolCallPolicy: parameters.toolCallPolicy)
+        toolCallPolicy: parameters.toolCallPolicy,
+        decodeCheckpoint: decodeCheckpoint)
 }
 
 /// Generates text and tool calls asynchronously using speculative decoding with a draft model.
@@ -2358,12 +2381,30 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
     tools: [[String: any Sendable]]? = nil,
     toolCallPolicy: ToolCallPolicy = .init()
 ) -> (AsyncStream<Generation>, Task<Void, Never>) {
+    generateTask(
+        promptTokenCount: promptTokenCount, modelConfiguration: modelConfiguration,
+        tokenizer: tokenizer, iterator: iterator, wiredMemoryTicket: wiredMemoryTicket,
+        tools: tools, toolCallPolicy: toolCallPolicy, decodeCheckpoint: nil)
+}
+
+private func generateTask(
+    promptTokenCount: Int,
+    modelConfiguration: ModelConfiguration,
+    tokenizer: Tokenizer,
+    iterator: consuming any TokenIteratorProtocol,
+    wiredMemoryTicket: WiredMemoryTicket?,
+    tools: [[String: any Sendable]]?,
+    toolCallPolicy: ToolCallPolicy,
+    decodeCheckpoint: ModelDecodeCheckpoint?
+) -> (AsyncStream<Generation>, Task<Void, Never>) {
     generateLoopTask(
         promptTokenCount: promptTokenCount,
         modelConfiguration: modelConfiguration,
         tokenizer: tokenizer,
         iterator: iterator,
         wiredMemoryTicket: wiredMemoryTicket,
+        decodeCheckpoint: decodeCheckpoint,
+        tokenCollector: IgnoringGeneratedTokens(),
         handler: TextToolTokenLoopHandler(
             tokenizer: tokenizer,
             stopStrings: modelConfiguration.effectiveStopStrings,
@@ -2772,6 +2813,24 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
         handler: handler)
 }
 
+/// Cooperative pause points for callers that share the model with CBv2.
+package struct ModelDecodeCheckpoint: Sendable {
+    let tokenStride: Int
+    let hasWaitingWork: @Sendable () -> Bool
+    let handoff: @Sendable () async -> Bool
+
+    /// Return true from `handoff` only after exclusive ownership is restored.
+    package init(
+        tokenStride: Int = 8,
+        hasWaitingWork: @escaping @Sendable () -> Bool,
+        handoff: @escaping @Sendable () async -> Bool
+    ) {
+        self.tokenStride = max(1, tokenStride)
+        self.hasWaitingWork = hasWaitingWork
+        self.handoff = handoff
+    }
+}
+
 private func generateLoopTask<
     Handler: TokenLoopHandler, Collector: GeneratedTokenCollector
 >(
@@ -2781,6 +2840,7 @@ private func generateLoopTask<
     iterator: consuming any TokenIteratorProtocol,
     wiredMemoryTicket: WiredMemoryTicket? = nil,
     includeStopToken: Bool = false,
+    decodeCheckpoint: ModelDecodeCheckpoint? = nil,
     tokenCollector: consuming Collector,
     handler: consuming Handler
 ) -> (AsyncStream<Handler.Output>, Task<Collector.Result, Never>) {
@@ -2794,7 +2854,8 @@ private func generateLoopTask<
     // onto a separate queue for each generation.
     let task = Task {
         let worker = GenerationWorker()
-        let performIteration = { @Sendable in
+        let performIteration: @Sendable (isolated GenerationWorker) async -> Collector.Result = {
+            _ in
             var iterator = iterator.consume()
             var handler = handler.consume()
             var tokenCollector = tokenCollector
@@ -2886,6 +2947,22 @@ private func generateLoopTask<
                     stopReason = .cancelled
                     break tokenLoop
                 }
+
+                if let decodeCheckpoint,
+                    tokenCount.isMultiple(of: decodeCheckpoint.tokenStride),
+                    iterator.tokenCount != iterator.maxTokens,
+                    !Task.isCancelled,
+                    decodeCheckpoint.hasWaitingWork(),
+                    let tokenIterator = iterator as? TokenIterator
+                {
+                    tokenIterator.synchronizeForHandoff()
+                    guard await decodeCheckpoint.handoff() else {
+                        // The caller lost model ownership after the drain.
+                        // Skip MLX finalization and propagate its stream error.
+                        continuation.finish()
+                        return tokenCollector.result()
+                    }
+                }
             }
 
             if stopReason == nil {
@@ -2942,8 +3019,13 @@ private func generateLoopTask<
             )
             _ = continuation.yield(handler.infoEvent(info))
 
-            // Synchronize with the stream to ensure tasks are completed
-            Stream.defaultStream.synchronize()
+            // Finish submitted work before the caller can release model access.
+            if decodeCheckpoint != nil {
+                Stream.gpu.synchronize()
+                Stream.cpu.synchronize()
+            } else {
+                Stream.defaultStream.synchronize()
+            }
 
             // Finalize the stream
             continuation.finish()

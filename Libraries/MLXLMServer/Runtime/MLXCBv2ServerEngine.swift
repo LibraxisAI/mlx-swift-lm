@@ -436,22 +436,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
         let hasMedia = request.messages.contains(where: { $0.content.hasMedia })
         if hasMedia && !supportsCausalVision {
-            // Hold EngineLoopV2 quiesced across the entire fallback lifetime
-            // (including generationTask drain + Stream.defaultStream.synchronize)
-            // so TokenIterator never shares live weights/compiled caches with CBv2.
-            let lease = try await engine.acquireExclusiveModelAccess()
-            var leaseTransferred = false
-            defer {
-                if !leaseTransferred {
-                    lease.release()
-                }
-            }
-            try Task.checkCancellation()
-            let stream = try await fallback.streamChatCompletion(
-                request: request,
-                onRelease: { lease.release() })
-            leaseTransferred = true
-            return stream
+            return try await fallback.streamChatCompletion(request: request, batchingEngine: engine)
         }
 
         try await fallback.validateToolParserOverride(for: request)

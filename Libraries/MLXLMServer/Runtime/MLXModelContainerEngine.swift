@@ -137,6 +137,56 @@ private final class AsyncSerialGate: @unchecked Sendable {
     }
 }
 
+/// The request keeps the container gate while its CBv2 lease is exchanged.
+private final class CBv2FallbackModelAccess: @unchecked Sendable {
+    private let engine: EngineV2
+    // The generation task exchanges the lease. Cleanup reads it after joining
+    // that task. The lock protects both the lease and the handoff error.
+    private let lock = NSLock()
+    private var lease: CBv2ExclusiveModelAccessLease?
+    private var handoffError: (any Error)?
+
+    init(engine: EngineV2, lease: CBv2ExclusiveModelAccessLease) {
+        self.engine = engine
+        self.lease = lease
+    }
+
+    var decodeCheckpoint: ModelDecodeCheckpoint {
+        ModelDecodeCheckpoint(
+            hasWaitingWork: { [engine] in engine.hasPendingCBv2Work },
+            handoff: { await self.handoff() })
+    }
+
+    var failure: (any Error)? { lock.withLock { handoffError } }
+
+    private func takeLease() -> CBv2ExclusiveModelAccessLease? {
+        lock.withLock {
+            let current = lease
+            lease = nil
+            return current
+        }
+    }
+
+    private func handoff() async -> Bool {
+        guard let current = takeLease() else {
+            lock.withLock { handoffError = CBv2ExclusiveModelAccessError.engineUnhealthy }
+            return false
+        }
+        do {
+            let next = try await engine.reacquireExclusiveModelAccess(releasing: current)
+            lock.withLock { lease = next }
+            return true
+        } catch {
+            lock.withLock { handoffError = error }
+            return false
+        }
+    }
+
+    func release() {
+        takeLease()?.release()
+    }
+}
+
 /// Container-backed serving for language and vision-language models.
 public struct MLXModelContainerEngine: MLXServerEngine {
     public static let defaultPromptCacheMaxBytes = 4 << 30
@@ -193,25 +243,38 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     public func streamChatCompletion(
         request: OpenAIChatCompletionRequest
     ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
-        try await streamChatCompletion(request: request, onRelease: nil)
+        try await streamChatCompletion(request: request, batchingEngine: nil)
     }
 
-    /// Runs container generation while invoking `onRelease` exactly once after
-    /// the request fails before streaming OR after its underlying
-    /// `generationTask` finishes (`Stream.defaultStream.synchronize()` done)
-    /// and `executionGate` is released.
     func streamChatCompletion(
         request: OpenAIChatCompletionRequest,
-        onRelease: (@Sendable () -> Void)?
+        batchingEngine: EngineV2?
     ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
-        var releaseTransferred = false
-        defer {
-            if !releaseTransferred {
-                onRelease?()
-            }
-        }
         try Self.validateSamplingControls(request)
         let userInput = try prepareUserInput(for: request)
+        var exclusiveAccess: CBv2FallbackModelAccess?
+        var gateAcquired = false
+        var gateTransferred = false
+        defer {
+            if !gateTransferred {
+                if let exclusiveAccess {
+                    Stream.gpu.synchronize()
+                    Stream.cpu.synchronize()
+                    exclusiveAccess.release()
+                }
+                if gateAcquired { executionGate.release() }
+            }
+        }
+        if let batchingEngine {
+            // A second fallback must wait here without a CBv2 lease, so
+            // it cannot block the active fallback's reacquisition.
+            try await executionGate.acquire()
+            gateAcquired = true
+            let lease = try await batchingEngine.acquireExclusiveModelAccess()
+            exclusiveAccess = CBv2FallbackModelAccess(engine: batchingEngine, lease: lease)
+            try Task.checkCancellation()
+        }
+        let access = exclusiveAccess
         do {
             try await model.perform { context in
                 try (context.model as? any GenericGenerationValidating)?.validateGenericGeneration()
@@ -250,22 +313,19 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         // Serialize model/GPU ownership across concurrent HTTP requests so
         // `compile()` / `Gemma4CompiledFeedforwardCache` never race across
         // threads and parallel VLM prefills never stack unified memory.
-        try await executionGate.acquire()
-        var gateTransferred = false
-        defer {
-            if !gateTransferred {
-                executionGate.release()
-            }
+        if !gateAcquired {
+            try await executionGate.acquire()
+            gateAcquired = true
         }
         try Task.checkCancellation()
 
         if let constraint = guidedConstraint {
+            // Guided generation owns a separate loop and retains the lease until it drains.
             let (guidedStream, generationTask) = MLXServerGuidedGeneration.serialStream(
                 model: model, input: input, parameters: parameters,
                 constraint: constraint)
             let gate = executionGate
             gateTransferred = true
-            releaseTransferred = true
             return AsyncThrowingStream { continuation in
                 let task = Task {
                     var failure: (any Error)? = nil
@@ -283,8 +343,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                     if carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
                         MLX.Memory.clearCache()
                     }
+                    access?.release()
                     gate.release()
-                    onRelease?()
                     continuation.finish(throwing: failure)
                 }
                 continuation.onTermination = { _ in
@@ -347,7 +407,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
             // JSON-looking non-tool output instead of surfacing them as tool
             // calls.
             let (rawStream, rawTask) = try await model.generateTask(
-                input: input, parameters: parameters, tools: tools)
+                input: input, parameters: parameters, tools: tools,
+                decodeCheckpoint: access?.decodeCheckpoint)
             stream = rawStream
             generationTask = rawTask
             cachedPromptTokenCount = 0
@@ -358,7 +419,6 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         let tok = tokenizer
         let parserFormat = request.reasoningParser ?? .none
         gateTransferred = true
-        releaseTransferred = true
         return AsyncThrowingStream { continuation in
             let task = Task {
                 var reasoning = emitter
@@ -445,17 +505,18 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         continue
                     }
                 }
-                // Wait for the underlying MLX worker + `Stream.defaultStream.synchronize()`
-                // to finish before releasing the gate so the next request never
-                // overlaps with a cancelling generation's final eval.
+                // Join the generation worker before giving up either gate.
                 generationTask.cancel()
                 await generationTask.value
-                if carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
+                let failure = access?.failure
+                if failure == nil,
+                    carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit
+                {
                     MLX.Memory.clearCache()
                 }
+                access?.release()
                 gate.release()
-                onRelease?()
-                continuation.finish()
+                continuation.finish(throwing: failure)
             }
             continuation.onTermination = { _ in
                 task.cancel()
