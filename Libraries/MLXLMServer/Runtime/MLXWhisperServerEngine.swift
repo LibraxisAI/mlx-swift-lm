@@ -86,7 +86,8 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
         let decodeMs = Self.milliseconds(totalClock.now - decodeStart)
 
         let alignWords = request.wantsDiarization || request.timestampGranularities.contains("word")
-        let hotwords = request.hotwords.map { WhisperHotword(term: $0, boost: 1.5) }
+        let hotwordBoost = Self.resolvedHotwordBoost()
+        let hotwords = request.hotwords.map { WhisperHotword(term: $0, boost: hotwordBoost) }
         let options = WhisperTranscriptionOptions(
             language: request.language,
             task: .transcribe,
@@ -227,6 +228,24 @@ public struct MLXWhisperContainerEngine: MLXWhisperServerEngine {
         let secondsMs = components.seconds * 1_000
         let attosecondsMs = components.attoseconds / 1_000_000_000_000_000
         return Int(max(0, secondsMs + attosecondsMs))
+    }
+
+    static let defaultHotwordBoost: Float = 1.5
+
+    /// Resolve `MLX_WHISPER_HOTWORD_BOOST` for server hotword requests, keeping `1.5` default.
+    static func resolvedHotwordBoost(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Float {
+        guard
+            let raw = environment["MLX_WHISPER_HOTWORD_BOOST"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            let parsed = Float(raw),
+            parsed.isFinite,
+            parsed > 0
+        else {
+            return defaultHotwordBoost
+        }
+        return parsed
     }
 
     /// Reported by `/props`. `decodeAudio(for:)` must never stage an upload on disk.

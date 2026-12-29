@@ -439,6 +439,23 @@ struct TranscriptionEndpointTests {
         #expect(after == before, "mlx-whisper temp files created: \(after.subtracting(before))")
     }
 
+    @Test("MLXWhisperContainerEngine resolves MLX_WHISPER_HOTWORD_BOOST safely")
+    func serverEngineResolvesHotwordBoostFromEnvironment() {
+        #expect(MLXWhisperContainerEngine.resolvedHotwordBoost(environment: [:]) == 1.5)
+        #expect(
+            MLXWhisperContainerEngine.resolvedHotwordBoost(
+                environment: ["MLX_WHISPER_HOTWORD_BOOST": " 2.75 "]
+            ) == 2.75
+        )
+        for invalid in ["", "   ", "0", "-1.5", "nan", "inf", "-inf", "abc"] {
+            #expect(
+                MLXWhisperContainerEngine.resolvedHotwordBoost(
+                    environment: ["MLX_WHISPER_HOTWORD_BOOST": invalid]
+                ) == 1.5
+            )
+        }
+    }
+
     @Test("GET /props reports transcription_audio_storage as memory")
     func propsReportsInMemoryAudioStorage() async throws {
         let whisper = StubWhisperEngine(modelID: "LibraxisAI/whisper-large-v3-mlx-q8")
