@@ -33,17 +33,31 @@ public enum CBv2ExclusiveModelAccessError: Error, LocalizedError, Equatable, Sen
 /// Idempotent lease that keeps `EngineLoopV2` quiesced between steps while an
 /// external caller (for example the container fallback engine) owns the shared
 /// model weights and compiled caches. Dropping the lease releases it safely.
+///
+/// A holder may cooperatively lend the model back to `EngineLoopV2` via
+/// `yieldToEngine()` without relinquishing its slot at the head of the waiter
+/// queue, keeping the same lease token across the pause.
 public final class CBv2ExclusiveModelAccessLease: @unchecked Sendable {
+    /// `lock` guards `shouldYield`, `onRelease`, `lend`, and `revocation`. It
+    /// is never held across an `await` or while calling into `EngineLoopV2`.
     private let lock = NSLock()
     private var shouldYield: (@Sendable () -> Bool)?
     private var onRelease: (@Sendable () -> Void)?
+    private var lend: (@Sendable () async throws -> Void)?
+    private var revocation: (any Error)?
 
     init(
         shouldYield: @escaping @Sendable () -> Bool = { false },
-        onRelease: @escaping @Sendable () -> Void
+        onRelease: @escaping @Sendable () -> Void,
+        lend: @escaping @Sendable () async throws -> Void = {}
     ) {
         self.shouldYield = shouldYield
         self.onRelease = onRelease
+        self.lend = lend
+    }
+
+    package var isHeld: Bool {
+        lock.withLock { onRelease != nil }
     }
 
     /// True while the lease is active and `EngineV2` has queued/active work
@@ -56,11 +70,42 @@ public final class CBv2ExclusiveModelAccessLease: @unchecked Sendable {
         return probe?() ?? false
     }
 
+    /// Lends the model to `EngineLoopV2` for a bounded burst of steps and
+    /// suspends until ownership returns under the same lease token.
+    ///
+    /// Call only between model operations, after all GPU/CPU work issued by
+    /// the caller has been evaluated and synchronized. Throwing means the
+    /// caller no longer owns the model and `release()` has already been called.
+    package func yieldToEngine() async throws {
+        let lendFn: (@Sendable () async throws -> Void)? = lock.withLock {
+            guard onRelease != nil else { return nil }
+            return lend
+        }
+        guard let lendFn else {
+            throw lock.withLock { revocation } ?? CancellationError()
+        }
+        do {
+            try await lendFn()
+        } catch {
+            lock.withLock {
+                if revocation == nil {
+                    revocation = error
+                }
+            }
+            release()
+            throw error
+        }
+        guard isHeld else {
+            throw lock.withLock { revocation } ?? CancellationError()
+        }
+    }
+
     public func release() {
         let callback: (@Sendable () -> Void)? = lock.withLock {
             let cb = onRelease
             onRelease = nil
             shouldYield = nil
+            lend = nil
             return cb
         }
         callback?()
@@ -2141,6 +2186,10 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// due to pending CBv2 work, shutdown, or unhealthy engine state.
     public var shouldYieldExclusiveModelAccess: Bool {
         loop.shouldYieldExclusiveAccess
+    }
+
+    package var exclusiveYieldCountForTesting: Int {
+        loop.exclusiveLendCountForTesting
     }
 
     /// Acquires exclusive access to the shared model weights and compiled

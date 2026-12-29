@@ -9,11 +9,16 @@ import MLXVLM
 /// ContinuousBatchingV2 serving for text and hybrid models with native cache geometry.
 public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     private static let defaultKVCacheBytes = 4 << 30
+    /// Tokens a non-causal vision fallback emits before lending the model back
+    /// to waiting CBv2 requests again. Lower reduces text TTFT; higher favors
+    /// vision throughput.
+    public static let defaultFallbackYieldTokenStride = 8
 
     private let fallback: MLXModelContainerEngine
     private let engine: EngineV2?
     private let prefixCacheEnabled: Bool
     private let supportsCausalVision: Bool
+    private let fallbackYieldTokenStride: Int
     private let outputLimitEnvironment: [String: String]
     private let requestIDs = RequestIDs()
     private let qwen4Witness: @Sendable () -> Qwen4WitnessWire
@@ -32,6 +37,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         prefixCacheEnabled: Bool = false,
         outputLimitEnvironment: [String: String] = [:],
         engineCapabilities: ServerEngineCapabilities? = nil,
+        fallbackYieldTokenStride: Int = MLXCBv2ServerEngine.defaultFallbackYieldTokenStride,
         qwen4Witness: @escaping @Sendable () -> Qwen4WitnessWire =
             MLXCBv2ServerEngine.defaultQwen4Witness
     ) {
@@ -39,6 +45,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         self.engine = engine
         self.supportsCausalVision = supportsCausalVision
         self.prefixCacheEnabled = prefixCacheEnabled
+        self.fallbackYieldTokenStride = max(1, fallbackYieldTokenStride)
         self.outputLimitEnvironment = outputLimitEnvironment
         self.engineCapabilities = engineCapabilities
         self.qwen4Witness = qwen4Witness
@@ -60,6 +67,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         self.fallback = fallback
         self.qwen4Witness = qwen4Witness
         self.prefixCacheEnabled = enablePrefixCache
+        self.fallbackYieldTokenStride = Self.defaultFallbackYieldTokenStride
         self.outputLimitEnvironment = environment.filter {
             $0.key == "MLX_SERVER_DEFAULT_MAX_OUTPUT_TOKENS"
         }
@@ -436,7 +444,10 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
         let hasMedia = request.messages.contains(where: { $0.content.hasMedia })
         if hasMedia && !supportsCausalVision {
-            return try await fallback.streamChatCompletion(request: request, batchingEngine: engine)
+            return try await fallback.streamChatCompletion(
+                request: request,
+                batchingEngine: engine,
+                fallbackYieldTokenStride: fallbackYieldTokenStride)
         }
 
         try await fallback.validateToolParserOverride(for: request)

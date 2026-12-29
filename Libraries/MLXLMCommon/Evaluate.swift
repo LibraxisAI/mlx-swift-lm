@@ -1250,9 +1250,16 @@ public struct TokenIterator: TokenIteratorProtocol {
     }
 
     fileprivate func synchronizeForHandoff() {
-        // The lookahead token is submitted asynchronously. Some KV arrays
-        // are outside its dependency graph and also need to be evaluated.
-        eval([y.tokens] + cache.flatMap { $0.state })
+        // The lookahead token is submitted asynchronously. Some KV arrays and
+        // deferred logprobs sit outside its dependency graph and must be
+        // evaluated before another owner touches shared model weights/caches.
+        var arrays: [MLXArray] = [y.tokens]
+        arrays += cache.flatMap { $0.state }
+        if let deferredLogProbabilities {
+            arrays += deferredLogProbabilities.arrays
+        }
+        eval(arrays)
+        Stream.defaultStream.synchronize()
         Stream.gpu.synchronize()
         Stream.cpu.synchronize()
     }
@@ -2864,6 +2871,10 @@ private func generateLoopTask<
             var promptTime: TimeInterval = 0
             var tokenCount = 0
             var stopReason: GenerateStopReason?
+            // Start at stride so a CBv2 request that waited behind fallback
+            // prefill runs before the first decode step, and mid-stream
+            // arrivals during solo vision yield on the very next token.
+            var tokensSinceYield = decodeCheckpoint?.tokenStride ?? 0
             let emit: (sending Handler.Output) -> Bool = {
                 if case .terminated = continuation.yield($0) { return false }
                 return true
@@ -2884,6 +2895,33 @@ private func generateLoopTask<
             // post-loop block below assigns `.cancelled`; Stream.defaultStream.synchronize() still
             // settles any in-flight evaluation at the end of the task body.
             tokenLoop: while !Task.isCancelled {
+                if let maxTokens = iterator.maxTokens, iterator.tokenCount >= maxTokens {
+                    break tokenLoop
+                }
+                // Only `TokenIterator` knows how to materialize all pending
+                // decode/cache/logprob state before lending the model away;
+                // other iterators (e.g. `PromptLookupTokenIterator`) keep it.
+                if let decodeCheckpoint,
+                    tokensSinceYield >= decodeCheckpoint.tokenStride,
+                    decodeCheckpoint.hasWaitingWork(),
+                    let tokenIterator = iterator as? TokenIterator
+                {
+                    tokenIterator.synchronizeForHandoff()
+                    guard await decodeCheckpoint.handoff() else {
+                        // The caller lost model ownership after the drain.
+                        // Skip MLX finalization and default-stream sync; the
+                        // caller propagates the stream error from `handoff()`.
+                        continuation.finish()
+                        return tokenCollector.result()
+                    }
+                    if Task.isCancelled {
+                        // Ownership is restored; exit normally so finalization
+                        // and stream sync run while holding the lease.
+                        stopReason = .cancelled
+                        break tokenLoop
+                    }
+                    tokensSinceYield = 0
+                }
                 guard let token = autoreleasepool(invoking: { iterator.next() }) else { break }
                 tokenCollector.record(token)
 
@@ -2930,6 +2968,9 @@ private func generateLoopTask<
                 }
 
                 tokenCount += 1
+                if let decodeCheckpoint, tokensSinceYield < decodeCheckpoint.tokenStride {
+                    tokensSinceYield += 1
+                }
                 if tracksReasoningTokenCount {
                     iterator.recordEmittedToken(token)
                 }
@@ -2946,22 +2987,6 @@ private func generateLoopTask<
                 case .cancelled:
                     stopReason = .cancelled
                     break tokenLoop
-                }
-
-                if let decodeCheckpoint,
-                    tokenCount.isMultiple(of: decodeCheckpoint.tokenStride),
-                    iterator.tokenCount != iterator.maxTokens,
-                    !Task.isCancelled,
-                    decodeCheckpoint.hasWaitingWork(),
-                    let tokenIterator = iterator as? TokenIterator
-                {
-                    tokenIterator.synchronizeForHandoff()
-                    guard await decodeCheckpoint.handoff() else {
-                        // The caller lost model ownership after the drain.
-                        // Skip MLX finalization and propagate its stream error.
-                        continuation.finish()
-                        return tokenCollector.result()
-                    }
                 }
             }
 
@@ -3021,6 +3046,7 @@ private func generateLoopTask<
 
             // Finish submitted work before the caller can release model access.
             if decodeCheckpoint != nil {
+                Stream.defaultStream.synchronize()
                 Stream.gpu.synchronize()
                 Stream.cpu.synchronize()
             } else {

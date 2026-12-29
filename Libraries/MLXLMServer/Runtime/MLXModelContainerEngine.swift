@@ -137,53 +137,75 @@ private final class AsyncSerialGate: @unchecked Sendable {
     }
 }
 
-/// The request keeps the container gate while its CBv2 lease is exchanged.
+/// Keeps the container gate held while the fallback cooperatively lends its
+/// `CBv2ExclusiveModelAccessLease` back to `EngineLoopV2` under the same token.
+/// Retaining `lease` across the pause guarantees a concurrent `release()`
+/// always cancels the live regrant waiter.
 private final class CBv2FallbackModelAccess: @unchecked Sendable {
-    private let engine: EngineV2
-    // The generation task exchanges the lease. Cleanup reads it after joining
-    // that task. The lock protects both the lease and the handoff error.
+    private let tokenStride: Int
+    // `lock` guards `lease` and `handoffError` and is never held across `await`
+    // or while invoking lease callbacks.
     private let lock = NSLock()
     private var lease: CBv2ExclusiveModelAccessLease?
     private var handoffError: (any Error)?
 
-    init(engine: EngineV2, lease: CBv2ExclusiveModelAccessLease) {
-        self.engine = engine
+    init(lease: CBv2ExclusiveModelAccessLease, tokenStride: Int) {
         self.lease = lease
+        self.tokenStride = max(1, tokenStride)
     }
 
     var decodeCheckpoint: ModelDecodeCheckpoint {
         ModelDecodeCheckpoint(
-            hasWaitingWork: { [engine] in engine.hasPendingCBv2Work },
-            handoff: { await self.handoff() })
+            tokenStride: tokenStride,
+            hasWaitingWork: { [self] in shouldYield() },
+            handoff: { [self] in await handoff() })
     }
 
-    var failure: (any Error)? { lock.withLock { handoffError } }
+    var holdsExclusiveAccess: Bool {
+        lock.withLock { lease?.isHeld ?? false }
+    }
 
-    private func takeLease() -> CBv2ExclusiveModelAccessLease? {
-        lock.withLock {
-            let current = lease
-            lease = nil
-            return current
-        }
+    var failure: (any Error)? {
+        lock.withLock { handoffError }
+    }
+
+    private func shouldYield() -> Bool {
+        let current = lock.withLock { lease }
+        return current?.shouldYieldToEngine ?? false
     }
 
     private func handoff() async -> Bool {
-        guard let current = takeLease() else {
-            lock.withLock { handoffError = CBv2ExclusiveModelAccessError.engineUnhealthy }
+        guard let current = lock.withLock({ lease }) else {
+            lock.withLock {
+                if handoffError == nil {
+                    handoffError = CBv2ExclusiveModelAccessError.engineUnhealthy
+                }
+            }
             return false
         }
         do {
-            let next = try await engine.reacquireExclusiveModelAccess(releasing: current)
-            lock.withLock { lease = next }
+            try await current.yieldToEngine()
             return true
         } catch {
-            lock.withLock { handoffError = error }
+            lock.withLock {
+                if handoffError == nil {
+                    handoffError = error
+                }
+                if lease === current {
+                    lease = nil
+                }
+            }
             return false
         }
     }
 
     func release() {
-        takeLease()?.release()
+        let current: CBv2ExclusiveModelAccessLease? = lock.withLock {
+            let taken = lease
+            lease = nil
+            return taken
+        }
+        current?.release()
     }
 }
 
@@ -248,7 +270,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
 
     func streamChatCompletion(
         request: OpenAIChatCompletionRequest,
-        batchingEngine: EngineV2?
+        batchingEngine: EngineV2?,
+        fallbackYieldTokenStride: Int = 8
     ) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
         try Self.validateSamplingControls(request)
         let userInput = try prepareUserInput(for: request)
@@ -258,8 +281,11 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         defer {
             if !gateTransferred {
                 if let exclusiveAccess {
-                    Stream.gpu.synchronize()
-                    Stream.cpu.synchronize()
+                    if exclusiveAccess.holdsExclusiveAccess {
+                        Stream.defaultStream.synchronize()
+                        Stream.gpu.synchronize()
+                        Stream.cpu.synchronize()
+                    }
                     exclusiveAccess.release()
                 }
                 if gateAcquired { executionGate.release() }
@@ -271,7 +297,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
             try await executionGate.acquire()
             gateAcquired = true
             let lease = try await batchingEngine.acquireExclusiveModelAccess()
-            exclusiveAccess = CBv2FallbackModelAccess(engine: batchingEngine, lease: lease)
+            exclusiveAccess = CBv2FallbackModelAccess(
+                lease: lease, tokenStride: fallbackYieldTokenStride)
             try Task.checkCancellation()
         }
         let access = exclusiveAccess
@@ -428,6 +455,9 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                     : nil
                 var accumulatedReasoning = ""
                 for await item in stream {
+                    if access?.failure != nil {
+                        break
+                    }
                     switch item {
                     case .chunk(let text):
                         if let segments = reasoning?.process(text) {
@@ -459,6 +489,9 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         }
                         continuation.yield(.toolCall(toolCall))
                     case .info(let info):
+                        // A lost model lease ends the stream with its error,
+                        // never as a truncated successful reply.
+                        if access?.failure != nil { continue }
                         if let segments = reasoning?.finalize() {
                             for segment in segments {
                                 if case .reasoning(let r) = segment { accumulatedReasoning += r }
@@ -509,7 +542,8 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                 generationTask.cancel()
                 await generationTask.value
                 let failure = access?.failure
-                if failure == nil,
+                let holdsAccess = access?.holdsExclusiveAccess ?? true
+                if failure == nil, holdsAccess,
                     carriesMedia || MLX.Memory.cacheMemory > MLX.Memory.cacheLimit
                 {
                     MLX.Memory.clearCache()
