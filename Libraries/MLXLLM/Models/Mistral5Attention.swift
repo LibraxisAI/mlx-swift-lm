@@ -6,7 +6,8 @@ import MLXNN
 /// Linear matching single-token GEMV accumulation for short verification blocks.
 public class Mistral5Linear: Linear {
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        if x.ndim != 3 || x.dim(1) > 8 || (x.dim(0) == 1 && x.dim(1) == 1) {
+        // One token per row is a plain GEMM that reads the weights once for all rows.
+        if x.ndim != 3 || x.dim(1) > 8 || x.dim(1) == 1 {
             return super.callAsFunction(x)
         }
         let b = x.dim(0)
@@ -237,45 +238,99 @@ public final class Mistral5SparseAttention: Module {
         let validKeys = resolveKeyValidity(
             cache: cache, paddingMask: paddingMask, batch: b, n: n, length: rawK.dim(2))
 
-        let y: MLXArray
-        if n > 1 && n <= 8 {
-            let offset = rawK.dim(2) - n
-            var parts: [MLXArray] = []
-            parts.reserveCapacity(n)
-            for i in 0 ..< n {
-                let end = offset + i + 1
-                let visible: MLXFast.ScaledDotProductAttentionMaskMode
-                if case .array(let maskArray) = mask {
-                    visible = .array(maskArray[.ellipsis, i ..< (i + 1), ..<end])
-                } else {
-                    visible = .none
-                }
-                parts.append(
-                    attend(
-                        x: x[0..., i ..< (i + 1)],
-                        q: q[0..., i ..< (i + 1)],
-                        k: rawK[0..., 0..., ..<end],
-                        v: packedV[0..., 0..., ..<end],
-                        indexK: indexK[0..., 0..., ..<end],
-                        mask: visible,
-                        validKeys: validKeys?[0..., ..<end]
-                    )
-                )
-            }
-            y = concatenated(parts, axis: 1)
-        } else {
-            y = attend(
-                x: x,
-                q: q,
-                k: rawK,
-                v: packedV,
-                indexK: indexK,
+        let y = attendBlock(
+            x: x,
+            q: q,
+            k: rawK,
+            v: packedV,
+            indexK: indexK,
+            mask: mask,
+            validKeys: validKeys
+        )
+        return wo(y.reshaped(b, n, -1))
+    }
+
+    /// Projects all rows together, then lets each row attend its own KV history.
+    func cbv2Forward(
+        _ x: MLXArray, attentionCache: any CBv2AttendingLayerCache
+    ) -> MLXArray {
+        guard let cache = attentionCache as? any CBv2Qwen4GatheredCache else {
+            preconditionFailure(
+                "Mistral 5 CBv2 attention needs a cache that can update KV without attending, "
+                    + "got \(type(of: attentionCache))")
+        }
+        let b = x.dim(0)
+        let n = x.dim(1)
+        let q = wq(x).reshaped(b, n, heads, dim)
+        var k = wk(x)
+        var v = wv(x)
+        if fp8 {
+            k = roundFP8(k, groupSize: 128)
+            v = roundFP8(v, groupSize: 128)
+        }
+        let packedK = concatenated([k, indexer.keys(x)], axis: -1)[0..., .newAxis, 0..., 0...]
+        // CBv2 rows require K and V to share one dtype.
+        let packedV = v[0..., .newAxis, 0..., 0...].asType(packedK.dtype)
+
+        let views = cache.updateKVAndAdvanceOffsets(keys: packedK, values: packedV)
+        precondition(views.count == b, "Mistral 5 CBv2 attention row count mismatch")
+
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode = n > 1 ? .causal : .none
+        let rows = views.enumerated().map { row, view -> MLXArray in
+            let kvParts = split(view.keys, indices: [dim], axis: -1)
+            return attendBlock(
+                x: b == 1 ? x : x[row ..< (row + 1)],
+                q: b == 1 ? q : q[row ..< (row + 1)],
+                k: kvParts[0],
+                v: view.values,
+                indexK: kvParts[1],
                 mask: mask,
-                validKeys: validKeys
+                validKeys: nil
             )
         }
-
+        let y = b == 1 ? rows[0] : concatenated(rows, axis: 0)
         return wo(y.reshaped(b, n, -1))
+    }
+
+    /// Runs blocks of 2 to 8 tokens one query at a time to match single-token decode.
+    private func attendBlock(
+        x: MLXArray,
+        q: MLXArray,
+        k: MLXArray,
+        v: MLXArray,
+        indexK: MLXArray,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        validKeys: MLXArray?
+    ) -> MLXArray {
+        let n = x.dim(1)
+        guard n > 1 && n <= 8 else {
+            return attend(
+                x: x, q: q, k: k, v: v, indexK: indexK, mask: mask, validKeys: validKeys)
+        }
+        let offset = k.dim(2) - n
+        var parts: [MLXArray] = []
+        parts.reserveCapacity(n)
+        for i in 0 ..< n {
+            let end = offset + i + 1
+            let visible: MLXFast.ScaledDotProductAttentionMaskMode
+            if case .array(let maskArray) = mask {
+                visible = .array(maskArray[.ellipsis, i ..< (i + 1), ..<end])
+            } else {
+                visible = .none
+            }
+            parts.append(
+                attend(
+                    x: x[0..., i ..< (i + 1)],
+                    q: q[0..., i ..< (i + 1)],
+                    k: k[0..., 0..., ..<end],
+                    v: v[0..., 0..., ..<end],
+                    indexK: indexK[0..., 0..., ..<end],
+                    mask: visible,
+                    validKeys: validKeys?[0..., ..<end]
+                )
+            )
+        }
+        return concatenated(parts, axis: 1)
     }
 
     private func attend(

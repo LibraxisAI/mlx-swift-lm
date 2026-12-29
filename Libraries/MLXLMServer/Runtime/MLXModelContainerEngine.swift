@@ -573,19 +573,23 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                         case .logits(let out):
                             activeState = out.state
                         case .tokens(let remaining):
-                            let totalRemaining = remaining.tokens.size
+                            // Models expect `[1, length]`; prepare may return a 1D remainder.
+                            let batch =
+                                remaining.tokens.ndim == 1
+                                ? remaining[.newAxis, 0...] : remaining
+                            let totalRemaining = batch.tokens.size
                             let chunked = try parameters.prefill.forEachChunk(
                                 total: totalRemaining, reserving: 1
                             ) { range in
                                 let out = context.model(
-                                    remaining[.newAxis, range], cache: cache, state: activeState)
+                                    batch[0..., range], cache: cache, state: activeState)
                                 activeState = out.state
                                 eval(cache)
                                 if MLX.Memory.cacheMemory > MLX.Memory.cacheLimit {
                                     MLX.Memory.clearCache()
                                 }
                             }
-                            let tail = chunked > 0 ? remaining[chunked...] : remaining
+                            let tail = chunked > 0 ? batch[0..., chunked...] : batch
                             let out = context.model(tail, cache: cache, state: activeState)
                             activeState = out.state
                         }
@@ -734,6 +738,20 @@ public struct MLXModelContainerEngine: MLXServerEngine {
     static func taggedReasoningConfig(
         for parser: ReasoningParserFormat?, configuration: ModelConfiguration
     ) -> ReasoningConfig? {
+        if parser == .mistral5 {
+            if let config = configuration.reasoningConfig,
+                config.startDelimiter == "[THINK]", config.endDelimiter == "[/THINK]"
+            {
+                return config
+            }
+            return ReasoningConfig(
+                startDelimiter: "[THINK]",
+                endDelimiter: "[/THINK]",
+                promptStrategy: .alwaysOn,
+                isSpecialToken: true,
+                implicitEndDelimiters: ["[TOOL_CALLS]"]
+            )
+        }
         guard parser == .qwen3 || parser == .deepseekR1 else { return nil }
         if let config = configuration.reasoningConfig {
             guard config.startDelimiter == "<think>", config.endDelimiter == "</think>" else {

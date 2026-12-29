@@ -8,6 +8,7 @@ public enum ReasoningParserFormat: String, Codable, Sendable, CaseIterable {
     case qwen3
     case harmony
     case gemma4
+    case mistral5
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -26,6 +27,8 @@ public enum ReasoningParserFormat: String, Codable, Sendable, CaseIterable {
             self = .harmony
         case "gemma4", "gemma_4", "gemma":
             self = .gemma4
+        case "mistral5", "mistral_5":
+            self = .mistral5
         default:
             throw DecodingError.dataCorruptedError(
                 in: container,
@@ -58,6 +61,10 @@ public struct ReasoningParser: Sendable {
             return .init(content: text, reasoningContent: nil)
         case .deepseekR1, .qwen3:
             return parseThinkTags(text)
+        case .mistral5:
+            return parseThinkTags(
+                text, opening: "[THINK]", closing: "[/THINK]",
+                implicitEndDelimiters: ["[TOOL_CALLS]"])
         case .harmony:
             return parseHarmony(text)
         case .gemma4:
@@ -65,14 +72,21 @@ public struct ReasoningParser: Sendable {
         }
     }
 
-    private func parseThinkTags(_ text: String) -> ParsedReasoning {
+    /// Implicit end delimiters close a block but stay in the content.
+    private func parseThinkTags(
+        _ text: String,
+        opening: String = "<think>",
+        closing: String = "</think>",
+        implicitEndDelimiters: [String] = []
+    ) -> ParsedReasoning {
         var remaining = text
         var reasoning: [String] = []
 
-        while let start = remaining.range(of: "<think>") {
+        while let start = remaining.range(of: opening) {
             guard
-                let end = remaining.range(
-                    of: "</think>", range: start.upperBound ..< remaining.endIndex)
+                let end = firstRange(
+                    ofAny: [closing] + implicitEndDelimiters, in: remaining,
+                    range: start.upperBound ..< remaining.endIndex)
             else {
                 // A length stop can leave a generated or prompt-seeded block
                 // open. Its remainder is reasoning, never answer content.
@@ -81,10 +95,11 @@ public struct ReasoningParser: Sendable {
                 break
             }
             reasoning.append(String(remaining[start.upperBound ..< end.lowerBound]))
-            remaining.removeSubrange(start.lowerBound ..< end.upperBound)
+            let contentStart = remaining[end] == closing ? end.upperBound : end.lowerBound
+            remaining.removeSubrange(start.lowerBound ..< contentStart)
         }
 
-        if reasoning.isEmpty, let end = remaining.range(of: "</think>") {
+        if reasoning.isEmpty, let end = remaining.range(of: closing) {
             reasoning.append(String(remaining[..<end.lowerBound]))
             remaining.removeSubrange(remaining.startIndex ..< end.upperBound)
         }

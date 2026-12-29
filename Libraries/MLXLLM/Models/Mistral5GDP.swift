@@ -301,6 +301,131 @@ func mistral5GatedDeltaOps(
     return (stacked(outputs, axis: 1), carry)
 }
 
+private final class Mistral5GDPKernelManager: Sendable {
+    static let shared = Mistral5GDPKernelManager()
+
+    let step: MLXFast.MLXFastKernel?
+
+    private init() {
+        // One launch per token: load and decay the state, apply R updates, read it once.
+        self.step = MLXFast.metalKernel(
+            name: "mistral5_gdp_step",
+            inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+            outputNames: ["y", "state_out"],
+            source: """
+                    auto n = thread_position_in_grid.z;
+                    auto b_idx = n / H;
+                    auto h_idx = n % H;
+                    auto dv_idx = thread_position_in_grid.y;
+                    auto dk_idx = thread_position_in_threadgroup.x;
+                    constexpr int n_per_t = Dk / 32;
+
+                    // q: [B, H, Dk], g: [B, H]
+                    auto q_ = q + n * Dk;
+                    // k: [B, R, H, Dk], v: [B, R, H, Dv], beta: [B, R, H]
+                    auto k_ = k + (b_idx * R * H + h_idx) * Dk;
+                    auto v_ = v + (b_idx * R * H + h_idx) * Dv;
+                    auto beta_ = beta + b_idx * R * H + h_idx;
+                    // state_in, state_out: [B, H, Dv, Dk]
+                    auto i_state = state_in + (n * Dv + dv_idx) * Dk;
+                    auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+
+                    float decay = static_cast<float>(g[n]);
+                    float state[n_per_t];
+                    for (int i = 0; i < n_per_t; ++i) {
+                      auto s_idx = n_per_t * dk_idx + i;
+                      state[i] = static_cast<float>(i_state[s_idx]) * decay;
+                    }
+
+                    for (int r_idx = 0; r_idx < R; ++r_idx) {
+                      float kv_mem = 0.0f;
+                      {
+                        // Preserve Kahan summation in every math mode.
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        float kv_compensation = 0.0f;
+                        for (int i = 0; i < n_per_t; ++i) {
+                          auto s_idx = n_per_t * dk_idx + i;
+                          float product = state[i] * static_cast<float>(k_[s_idx]);
+                          float corrected = product - kv_compensation;
+                          float next_sum = kv_mem + corrected;
+                          kv_compensation = (next_sum - kv_mem) - corrected;
+                          kv_mem = next_sum;
+                        }
+                      }
+                      kv_mem = simd_sum(kv_mem);
+
+                      float delta = (static_cast<float>(v_[dv_idx]) - kv_mem)
+                          * static_cast<float>(*beta_);
+                      for (int i = 0; i < n_per_t; ++i) {
+                        auto s_idx = n_per_t * dk_idx + i;
+                        state[i] = state[i] + static_cast<float>(k_[s_idx]) * delta;
+                      }
+                      k_ += H * Dk;
+                      v_ += H * Dv;
+                      beta_ += H;
+                    }
+
+                    float out = 0.0f;
+                    for (int i = 0; i < n_per_t; ++i) {
+                      auto s_idx = n_per_t * dk_idx + i;
+                      out += state[i] * static_cast<float>(q_[s_idx]);
+                      o_state[s_idx] = static_cast<StT>(state[i]);
+                    }
+                    out = simd_sum(out);
+                    if (thread_index_in_simdgroup == 0) {
+                      y[n * Dv + dv_idx] = static_cast<InT>(out);
+                    }
+                """
+        )
+    }
+}
+
+/// One unmasked token for any batch size, or nil when the Metal kernel cannot run it.
+///
+/// Shapes: q `[B, h, dk]` scaled by `1/sqrt(dk)`, k `[B, r, h, dk]`, v `[B, r, h, dv]`,
+/// g `[B, h]`, beta `[B, r, h]`, state `[B, h, dv, dk]`. Returns y `[B, 1, h, dv]`.
+func mistral5GDPStep(
+    q: MLXArray,
+    k: MLXArray,
+    v: MLXArray,
+    g: MLXArray,
+    beta: MLXArray,
+    state: MLXArray
+) -> (MLXArray, MLXArray)? {
+    let b = k.dim(0)
+    let r = k.dim(1)
+    let h = k.dim(2)
+    let dk = k.dim(3)
+    let dv = v.dim(3)
+    guard Device.defaultDevice() == .gpu,
+        dk % 32 == 0,
+        dv % 4 == 0,
+        let kernel = Mistral5GDPKernelManager.shared.step
+    else {
+        return nil
+    }
+    let outputs = kernel(
+        [
+            contiguous(q), contiguous(k), contiguous(v), contiguous(g), contiguous(beta),
+            contiguous(state),
+        ],
+        template: [
+            ("InT", q.dtype),
+            ("StT", DType.float32),
+            ("Dk", dk),
+            ("Dv", dv),
+            ("H", h),
+            ("R", r),
+        ],
+        grid: (32, dv, b * h),
+        threadGroup: (32, 4, 1),
+        outputShapes: [[b, 1, h, dv], [b, h, dv, dk]],
+        outputDTypes: [q.dtype, .float32]
+    )
+    return (outputs[0], outputs[1])
+}
+
 /// Each token decays the state once, applies `r` Householder updates, then reads it.
 public final class Mistral5GatedDeltaProduct: Module {
     public let h: Int
@@ -403,10 +528,69 @@ public final class Mistral5GatedDeltaProduct: Module {
             cache.advance(n)
         }
 
+        let state = cache?[1] ?? MLXArray.zeros([b, h, dv, dk], dtype: .float32)
+        let (y, nextState) = recurrence(x, convInput: convInput, state: state, mask: mask)
+        if let cache {
+            cache[1] = nextState
+        }
+        return project(y, x: x)
+    }
+
+    /// Gathers request-owned rows, runs one batched forward, then stages each row's next state.
+    func cbv2Forward(
+        _ x: MLXArray,
+        modelLayerIndex: Int,
+        recurrentState: [CBv2RecurrentStateEvaluation]
+    ) -> MLXArray {
+        let b = x.dim(0)
+        let n = x.dim(1)
+        precondition(recurrentState.count == b, "Mistral 5 CBv2 recurrent row count mismatch")
+
+        let projectedQKV = qkv(x)
+        var convRows: [MLXArray] = []
+        var ssmRows: [MLXArray] = []
+        convRows.reserveCapacity(b)
+        ssmRows.reserveCapacity(b)
+        for evaluation in recurrentState {
+            let input = evaluation.inputState(modelLayerIndex: modelLayerIndex)
+            convRows.append(
+                input?.conv
+                    ?? MLXArray.zeros([1, width - 1, projectedQKV.dim(-1)], dtype: x.dtype))
+            ssmRows.append(input?.ssm ?? MLXArray.zeros([1, h, dv, dk], dtype: .float32))
+        }
+        let history = b == 1 ? convRows[0] : concatenated(convRows, axis: 0)
+        let state = b == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
+
+        let convInput = concatenated([history, projectedQKV], axis: 1)
+        let nextHistory = contiguous(convInput[0..., n...])
+        let (y, nextState) = recurrence(x, convInput: convInput, state: state, mask: nil)
+
+        for (row, evaluation) in recurrentState.enumerated() {
+            do {
+                try evaluation.stage(
+                    modelLayerIndex: modelLayerIndex,
+                    conv: b == 1 ? nextHistory : contiguous(nextHistory[row ..< (row + 1)]),
+                    ssm: contiguous(b == 1 ? nextState : nextState[row ..< (row + 1)]))
+            } catch {
+                preconditionFailure(
+                    "Mistral 5 CBv2 recurrent stage failed at layer \(modelLayerIndex): \(error)")
+            }
+        }
+        return project(y, x: x)
+    }
+
+    /// Filters `convInput` and advances the state, returning y `[B, n, h, dv]` and the new state.
+    private func recurrence(
+        _ x: MLXArray, convInput: MLXArray, state: MLXArray, mask: MLXArray?
+    ) -> (MLXArray, MLXArray) {
+        let b = x.dim(0)
+        let n = x.dim(1)
+
         let convOut = causalSiLU(convInput, weight: conv.weight)
         let parts = split(convOut, indices: [qSize, qSize + kSize], axis: -1)
-        var q = parts[0].reshaped(b, n, h, dk)
-        var k = parts[1].reshaped(b, n, h, r, dk).swappedAxes(2, 3).flattened(start: 1, end: 2)
+        let q = unitNorm(parts[0].reshaped(b, n, h, dk))
+        let k = unitNorm(
+            parts[1].reshaped(b, n, h, r, dk).swappedAxes(2, 3).flattened(start: 1, end: 2))
         let v = parts[2].reshaped(b, n, h, r, dv).swappedAxes(2, 3).flattened(start: 1, end: 2)
 
         let betaRaw = wBeta(x).reshaped(b, n, h, r).swappedAxes(2, 3).flattened(start: 1, end: 2)
@@ -418,11 +602,17 @@ public final class Mistral5GatedDeltaProduct: Module {
             logG = maximum(logG, lowerBound)
         }
 
-        let expandedMask = mask.map { repeated($0, count: r, axis: 1) }
-        let state = cache?[1] ?? MLXArray.zeros([b, h, dv, dk], dtype: .float32)
-        q = repeated(unitNorm(q), count: r, axis: 1)
-        k = unitNorm(k)
+        let invSqrtDk = pow(Float(dk), -0.5)
+        if n == 1, mask == nil,
+            let fused = mistral5GDPStep(
+                q: (q * invSqrtDk).squeezed(axis: 1), k: k, v: v,
+                g: exp(logG).squeezed(axis: 1), beta: beta, state: state)
+        {
+            return fused
+        }
 
+        let expandedMask = mask.map { repeated($0, count: r, axis: 1) }
+        let expandedQ = repeated(q, count: r, axis: 1)
         let yExpanded: MLXArray
         let nextState: MLXArray
         if n > 8 {
@@ -431,14 +621,14 @@ public final class Mistral5GatedDeltaProduct: Module {
                 widths: [0, 0, [0, r - 1], 0]
             ).flattened(start: 1, end: 2)
             (yExpanded, nextState) = mistral5GroupedUpdate(
-                q: q, k: k, v: v, logDecay: g, beta: beta, state: state, mask: expandedMask)
+                q: expandedQ, k: k, v: v, logDecay: g, beta: beta, state: state,
+                mask: expandedMask)
         } else {
             let g = padded(
                 exp(logG)[0..., 0..., .newAxis, 0...],
                 widths: [0, 0, [0, r - 1], 0],
                 value: MLXArray(Float(1))
             ).flattened(start: 1, end: 2)
-            let invSqrtDk = pow(Float(dk), -0.5)
             let useKernel =
                 Device.defaultDevice() == .gpu
                 && isGatedDeltaKernelAvailable
@@ -446,7 +636,7 @@ public final class Mistral5GatedDeltaProduct: Module {
                 && dv % 4 == 0
             if useKernel {
                 (yExpanded, nextState) = gatedDeltaKernel(
-                    q: q * invSqrtDk,
+                    q: expandedQ * invSqrtDk,
                     k: k,
                     v: v,
                     g: g,
@@ -455,7 +645,7 @@ public final class Mistral5GatedDeltaProduct: Module {
                     mask: expandedMask)
             } else {
                 (yExpanded, nextState) = mistral5GatedDeltaOps(
-                    q: q * invSqrtDk,
+                    q: expandedQ * invSqrtDk,
                     k: k,
                     v: v,
                     g: g,
@@ -465,14 +655,16 @@ public final class Mistral5GatedDeltaProduct: Module {
             }
         }
 
-        if let cache {
-            cache[1] = nextState
-        }
-
         let stepIndices = MLXArray(
             Array(stride(from: Int32(r - 1), to: Int32(n * r), by: r)))
-        let y = take(yExpanded, stepIndices, axis: 1).reshaped(b, n, -1)
-        let gated = y.asType(.float32) * silu(woGate(x).asType(.float32))
+        return (take(yExpanded, stepIndices, axis: 1), nextState)
+    }
+
+    /// Gates and normalizes the recurrence output before the final projection.
+    private func project(_ y: MLXArray, x: MLXArray) -> MLXArray {
+        let b = x.dim(0)
+        let n = x.dim(1)
+        let gated = y.reshaped(b, n, -1).asType(.float32) * silu(woGate(x).asType(.float32))
         let normed = MLXFast.rmsNorm(
             gated.reshaped(b, n, h, dv),
             weight: MLXArray.ones([dv], dtype: .float32),

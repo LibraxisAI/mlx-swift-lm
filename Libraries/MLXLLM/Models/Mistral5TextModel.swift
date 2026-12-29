@@ -41,9 +41,12 @@ public final class Mistral5OutputProjection: Mistral5Linear {
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let v = weight.dim(0)
         let d = weight.dim(1)
-        let rows = x.ndim == 3 ? x.dim(-2) : x.size / d
+        // Rows that share one read of the weights: tokens, or the batch at one token per row.
+        let axis = x.ndim == 3 && x.dim(1) > 1 ? 1 : 0
+        let rows = x.ndim == 1 ? 1 : x.dim(axis)
         if Device.defaultDevice() == .gpu,
             bias == nil,
+            x.ndim <= 3,
             x.dtype == .bfloat16,
             weight.dtype == .bfloat16,
             d % 128 == 0,
@@ -54,7 +57,7 @@ public final class Mistral5OutputProjection: Mistral5Linear {
             if rows <= 8 {
                 let batchGroups = x.size / (d * rows)
                 return kernel(
-                    [x, weight],
+                    [contiguous(x), weight],
                     template: [("D", d), ("T", rows), ("V", v)],
                     grid: (32, v, batchGroups),
                     threadGroup: (32, 8, 1),
@@ -63,15 +66,14 @@ public final class Mistral5OutputProjection: Mistral5Linear {
                 )[0]
             }
             // Chunk longer sequences to avoid materializing a full FP32 copy of lm_head.
-            let axis = x.ndim == 3 ? 1 : 0
             var chunks: [MLXArray] = []
             var start = 0
             while start < rows {
                 let end = min(start + 8, rows)
                 let slice =
-                    x.ndim == 3
+                    axis == 1
                     ? x[0..., start ..< end, 0...]
-                    : x[start ..< end, 0...]
+                    : x[start ..< end]
                 chunks.append(callAsFunction(slice))
                 start = end
             }
@@ -127,16 +129,20 @@ public final class Mistral5DecoderLayer: Module {
         cache: KVCache? = nil,
         paddingMask: MLXArray? = nil
     ) -> MLXArray {
-        let mixerInput = attentionNorm(attentionConnection.read(streams))
-        let mixerOutput: MLXArray
-        if let gdp = attention as? Mistral5GatedDeltaProduct {
-            mixerOutput = gdp(
-                mixerInput, cache: cache as? ArraysCache, paddingMask: paddingMask)
-        } else if let attn = attention as? Mistral5SparseAttention {
-            mixerOutput = attn(mixerInput, cache: cache, paddingMask: paddingMask)
-        } else {
-            fatalError("Unexpected Mistral 5 mixer module: \(type(of: attention))")
+        forward(streams) { mixerInput in
+            if let gdp = attention as? Mistral5GatedDeltaProduct {
+                return gdp(mixerInput, cache: cache as? ArraysCache, paddingMask: paddingMask)
+            } else if let attn = attention as? Mistral5SparseAttention {
+                return attn(mixerInput, cache: cache, paddingMask: paddingMask)
+            } else {
+                fatalError("Unexpected Mistral 5 mixer module: \(type(of: attention))")
+            }
         }
+    }
+
+    /// Runs the residual connections and FFN around `mixer`.
+    func forward(_ streams: MLXArray, mixer: (MLXArray) -> MLXArray) -> MLXArray {
+        let mixerOutput = mixer(attentionNorm(attentionConnection.read(streams)))
         let y = attentionConnection.write(streams, update: mixerOutput)
 
         guard let ffn, let ffnConnection, let ffnNorm else {
@@ -183,10 +189,9 @@ public final class Mistral5TextInnerModel: Module {
         cache: [KVCache]? = nil,
         paddingMask: MLXArray? = nil
     ) -> MLXArray {
-        let x = embedTokens(inputs)
-        let b = x.dim(0)
-        let n = x.dim(1)
-        let d = x.dim(2)
+        var streams = embedStreams(inputs)
+        let b = streams.dim(0)
+        let n = streams.dim(1)
 
         var resolvedMask: MLXArray? = nil
         if let paddingMask {
@@ -200,8 +205,6 @@ public final class Mistral5TextInnerModel: Module {
                 paddingMask.asType(.bool), to: [b, paddingMask.dim(1)])
         }
 
-        var streams = broadcast(
-            x[.ellipsis, .newAxis, 0...], to: [b, n, numResiduals, d])
         if let cache {
             precondition(
                 cache.count == layers.count,
@@ -211,7 +214,19 @@ public final class Mistral5TextInnerModel: Module {
         for (i, layer) in layers.enumerated() {
             streams = layer(streams, cache: cache?[i], paddingMask: resolvedMask)
         }
-        return norm(wideResidualReadout(streams))
+        return readout(streams)
+    }
+
+    /// Embeds tokens and copies them into every residual stream: `[B, L, residuals, D]`.
+    func embedStreams(_ inputs: MLXArray) -> MLXArray {
+        let x = embedTokens(inputs)
+        return broadcast(
+            x[.ellipsis, .newAxis, 0...], to: [x.dim(0), x.dim(1), numResiduals, x.dim(2)])
+    }
+
+    /// Mixes the residual streams into normalized hidden states.
+    func readout(_ streams: MLXArray) -> MLXArray {
+        norm(wideResidualReadout(streams))
     }
 }
 

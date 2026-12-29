@@ -7,8 +7,23 @@ struct StreamingThinkReasoningParser: Sendable {
         case content
     }
 
+    private let opening: String
+    private let closing: String
+    /// Markers that end reasoning but stay in the content, such as a tool-call marker.
+    private let implicitEndDelimiters: [String]
+
     private var state: State = .undecided
     private var buffer = ""
+
+    init(
+        opening: String = "<think>",
+        closing: String = "</think>",
+        implicitEndDelimiters: [String] = []
+    ) {
+        self.opening = opening
+        self.closing = closing
+        self.implicitEndDelimiters = implicitEndDelimiters
+    }
 
     mutating func parse(_ chunk: String) -> [ParsedReasoning] {
         buffer += chunk
@@ -20,8 +35,7 @@ struct StreamingThinkReasoningParser: Sendable {
     }
 
     private mutating func drain(final: Bool) -> [ParsedReasoning] {
-        let opening = "<think>"
-        let closing = "</think>"
+        let reasoningEnds = [closing] + implicitEndDelimiters
         var output: [ParsedReasoning] = []
         var shouldContinue = true
 
@@ -44,14 +58,17 @@ struct StreamingThinkReasoningParser: Sendable {
                     shouldContinue = false
                 }
             case .reasoning:
-                if let close = buffer.range(of: closing) {
-                    appendReasoning(String(buffer[..<close.lowerBound]), to: &output)
-                    buffer.removeSubrange(buffer.startIndex..<close.upperBound)
+                if let end = firstRange(
+                    ofAny: reasoningEnds, in: buffer, range: buffer.startIndex..<buffer.endIndex)
+                {
+                    appendReasoning(String(buffer[..<end.lowerBound]), to: &output)
+                    let contentStart = buffer[end] == closing ? end.upperBound : end.lowerBound
+                    buffer.removeSubrange(buffer.startIndex..<contentStart)
                     state = .content
                 } else {
                     let reasoning = consumeSafePrefix(
                         from: &buffer,
-                        preservingPotentialPrefixOf: closing,
+                        preservingPotentialPrefixOfAny: reasoningEnds,
                         final: final
                     )
                     appendReasoning(reasoning, to: &output)

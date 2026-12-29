@@ -4,6 +4,8 @@ public struct StreamingReasoningParser: Sendable {
     public var format: ReasoningParserFormat
 
     private var thinkParser = StreamingThinkReasoningParser()
+    private var mistral5Parser = StreamingThinkReasoningParser(
+        opening: "[THINK]", closing: "[/THINK]", implicitEndDelimiters: ["[TOOL_CALLS]"])
     private var harmonyParser = StreamingHarmonyReasoningParser()
     private var gemma4Parser = StreamingGemma4ReasoningParser()
 
@@ -18,6 +20,8 @@ public struct StreamingReasoningParser: Sendable {
             return [.init(content: chunk, reasoningContent: nil)]
         case .deepseekR1, .qwen3:
             return thinkParser.parse(chunk)
+        case .mistral5:
+            return mistral5Parser.parse(chunk)
         case .harmony:
             return harmonyParser.parse(chunk)
         case .gemma4:
@@ -31,6 +35,8 @@ public struct StreamingReasoningParser: Sendable {
             return []
         case .deepseekR1, .qwen3:
             return thinkParser.finish()
+        case .mistral5:
+            return mistral5Parser.finish()
         case .harmony:
             return harmonyParser.finish()
         case .gemma4:
