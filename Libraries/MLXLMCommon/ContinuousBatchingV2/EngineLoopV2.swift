@@ -484,6 +484,10 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// whether to exit.
     public var shutdownTimeout: TimeInterval
 
+    /// Upper bound on CBv2 steps executed after an exclusive lease is released
+    /// before honoring the next waiting exclusive-access request. Clamped to at least `1`.
+    public var exclusiveYieldBurstSteps: Int
+
     public init(
         requestTimeout: TimeInterval = 120, stepTimeout: TimeInterval = 30,
         watchdogInterval: TimeInterval = 0.25, idleRecheckInterval: TimeInterval = 0.001,
@@ -494,7 +498,8 @@ public struct CBv2EngineLoopConfig: Sendable {
         decodeProgressLease: TimeInterval = 120,
         backpressureLease: TimeInterval = 120,
         safetyCeilingDecodeFloorTPS: Double = 5,
-        clock: CBv2Clock = .continuous
+        clock: CBv2Clock = .continuous,
+        exclusiveYieldBurstSteps: Int = 8
     ) {
         self.requestTimeout = requestTimeout
         self.stepTimeout = stepTimeout
@@ -509,6 +514,7 @@ public struct CBv2EngineLoopConfig: Sendable {
         self.backpressureLease = backpressureLease
         self.safetyCeilingDecodeFloorTPS = safetyCeilingDecodeFloorTPS
         self.clock = clock
+        self.exclusiveYieldBurstSteps = max(1, exclusiveYieldBurstSteps)
     }
 }
 
@@ -1080,10 +1086,11 @@ public final class EngineLoopV2: @unchecked Sendable {
     private var exclusiveAccessToken: UInt64 = 0
     private var nextExclusiveWaiterID: UInt64 = 1
     private var exclusiveAccessWaiters: [ExclusiveAccessWaiter] = []
-    /// Engine-queue-confined fairness toggle: after releasing an exclusive
-    /// lease, let one CBv2 step run before granting the next waiter so a burst
-    /// of fallback requests cannot starve queued CBv2 traffic.
-    private var preferCBv2StepAfterExclusive = false
+    /// Engine-queue-confined burst credit granted on exclusive lease handoff:
+    /// lets CBv2 execute up to `config.exclusiveYieldBurstSteps` steps (or drain
+    /// idle) before honoring the next exclusive-access waiter. Not cleared on
+    /// empty-waiter polls so lease-release/re-acquire jitter cannot drop it.
+    private var cbv2BurstStepsRemaining = 0
     private var stepStartedNanos: UInt64 = 0
     private var wedgeReported = false
     private var _healthy = true
@@ -2412,6 +2419,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             do {
                 let record = try scheduler.enqueue(request)
+                gauges.markWorkEnqueued()
                 record.timing.prefixLookupNanos = prefixLookup.lookupNanos
                 armLease(for: request)
                 detokenizers[request.id] =
@@ -2792,6 +2800,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                                 // Commit already won. Transfer the genuine
                                 // registered stream/retirement, never pretend a
                                 // post-commit fault was cold capacity rejection.
+                                gauges.markWorkEnqueued()
                                 waiter.resume(
                                     returning: .admitted(projectedWork, admittedAt: admittedAt))
                                 return
@@ -2801,6 +2810,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                                 detokenizerFactory.makeDetokenizer(
                                     stopStrings: request.stopStrings,
                                     scope: request.stopStringScope)
+                            gauges.markWorkEnqueued()
                             waiter.resume(
                                 returning: .admitted(
                                     projectedWork,
@@ -3146,6 +3156,16 @@ public final class EngineLoopV2: @unchecked Sendable {
         stateLock.withLock { !exclusiveAccessWaiters.isEmpty }
     }
 
+    private var shouldYieldExclusiveAccessForLifecycle: Bool {
+        let unhealthy = nativeShutdownState?.isIncomplete == true
+        let state = stateLock.withLock { (exclusiveAccessClosed, _healthy) }
+        return state.0 || !state.1 || unhealthy
+    }
+
+    var shouldYieldExclusiveAccess: Bool {
+        gauges.hasPendingWork || shouldYieldExclusiveAccessForLifecycle
+    }
+
     /// Acquires exclusive ownership of the shared model weights and compiled
     /// caches by quiescing `EngineLoopV2` between steps (breaking chained
     /// decode, finalizing any in-flight step, and synchronizing Metal GPU/CPU
@@ -3162,12 +3182,17 @@ public final class EngineLoopV2: @unchecked Sendable {
                 (continuation: CheckedContinuation<CBv2ExclusiveModelAccessLease, Error>) in
                 enum Action {
                     case closed
+                    case unhealthy
                     case cancelled
                     case enqueued
                 }
+                let nativeIncomplete = nativeShutdownState?.isIncomplete == true
                 let action: Action = stateLock.withLock {
                     if exclusiveAccessClosed {
                         return .closed
+                    }
+                    if !_healthy || nativeIncomplete {
+                        return .unhealthy
                     }
                     if Task.isCancelled {
                         return .cancelled
@@ -3180,6 +3205,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                 case .closed:
                     continuation.resume(
                         throwing: CBv2ExclusiveModelAccessError.engineShuttingDown)
+                case .unhealthy:
+                    continuation.resume(
+                        throwing: CBv2ExclusiveModelAccessError.engineUnhealthy)
                 case .cancelled:
                     continuation.resume(throwing: CancellationError())
                 case .enqueued:
@@ -3242,14 +3270,16 @@ public final class EngineLoopV2: @unchecked Sendable {
             !exclusiveAccessActive && !exclusiveAccessClosed && !exclusiveAccessWaiters.isEmpty
         }
         guard pending else {
-            preferCBv2StepAfterExclusive = false
+            if !scheduler.hasWork && inFlight == nil {
+                cbv2BurstStepsRemaining = 0
+            }
             return false
         }
-        if preferCBv2StepAfterExclusive {
-            preferCBv2StepAfterExclusive = false
-            if scheduler.hasWork || inFlight != nil {
-                return false
-            }
+        if cbv2BurstStepsRemaining > 0, scheduler.hasWork || inFlight != nil {
+            return false
+        }
+        if !scheduler.hasWork && inFlight == nil {
+            cbv2BurstStepsRemaining = 0
         }
         let stepNow = config.clock.now()
         var nativeCommitHeld = false
@@ -3299,7 +3329,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             releaseNativeCommit()
         }
         let granted: (waiter: ExclusiveAccessWaiter, token: UInt64)? = stateLock.withLock {
-            guard !exclusiveAccessActive, !exclusiveAccessClosed,
+            guard !exclusiveAccessActive, !exclusiveAccessClosed, _healthy,
                 !exclusiveAccessWaiters.isEmpty
             else { return nil }
             exclusiveAccessActive = true
@@ -3311,11 +3341,15 @@ public final class EngineLoopV2: @unchecked Sendable {
         guard let granted else {
             return false
         }
-        preferCBv2StepAfterExclusive = true
+        cbv2BurstStepsRemaining = max(1, config.exclusiveYieldBurstSteps)
         let token = granted.token
-        let lease = CBv2ExclusiveModelAccessLease { [weak self] in
-            self?.releaseExclusiveModelAccess(token: token)
-        }
+        let lease = CBv2ExclusiveModelAccessLease(
+            shouldYield: { [weak self] in
+                self?.shouldYieldExclusiveAccess ?? false
+            },
+            onRelease: { [weak self] in
+                self?.releaseExclusiveModelAccess(token: token)
+            })
         granted.waiter.continuation.resume(returning: lease)
         return true
     }
@@ -3482,6 +3516,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                     stampSubmitted(next)
                     chainedStepCount += 1
                     stepCount += 1
+                    if cbv2BurstStepsRemaining > 0 { cbv2BurstStepsRemaining -= 1 }
                     releaseNativeCommit()
                     finalize(previous, now: stepNow)
                     if inFlight === next {
@@ -3561,6 +3596,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
 
         guard scheduler.hasWork else {
+            cbv2BurstStepsRemaining = 0
             // Idle: no future step will rebind the eager caches, so drop
             // their row bindings now — otherwise the last batch's (retired)
             // rows stay strongly retained by the provider until some future
@@ -3583,7 +3619,11 @@ public final class EngineLoopV2: @unchecked Sendable {
                 if !running { return }
                 guard acquireNativeCommit() else { return }
             }
-            scheduleIdleRecheck()
+            if hasPendingExclusiveAccessWaiters {
+                scheduleNextStep()
+            } else {
+                scheduleIdleRecheck()
+            }
             return
         }
         nativeIdleSinceNanos = nil
@@ -3601,6 +3641,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         handlePreemptions(plan.preemptions, now: stepNow)
         guard !plan.assignments.isEmpty else {
+            cbv2BurstStepsRemaining = 0
             publishGauges()
             if hasPendingExclusiveAccessWaiters {
                 scheduleNextStep()
@@ -3653,6 +3694,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         attachMTPMeasurement(measurement, to: inFlight, chained: false)
         stepCount += 1
+        if cbv2BurstStepsRemaining > 0 { cbv2BurstStepsRemaining -= 1 }
         publishGauges()
         if nativeSegmentReleaseBackoff {
             // A lone row waits for an issued GLM pool's release: retry shortly.

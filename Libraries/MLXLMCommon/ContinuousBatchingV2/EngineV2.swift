@@ -35,16 +35,32 @@ public enum CBv2ExclusiveModelAccessError: Error, LocalizedError, Equatable, Sen
 /// model weights and compiled caches. Dropping the lease releases it safely.
 public final class CBv2ExclusiveModelAccessLease: @unchecked Sendable {
     private let lock = NSLock()
+    private var shouldYield: (@Sendable () -> Bool)?
     private var onRelease: (@Sendable () -> Void)?
 
-    init(onRelease: @escaping @Sendable () -> Void) {
+    init(
+        shouldYield: @escaping @Sendable () -> Bool = { false },
+        onRelease: @escaping @Sendable () -> Void
+    ) {
+        self.shouldYield = shouldYield
         self.onRelease = onRelease
+    }
+
+    /// True while the lease is active and `EngineV2` has queued/active work
+    /// or needs to unwind for shutdown or health failure. Always `false` after `release()`.
+    public var shouldYieldToEngine: Bool {
+        let probe: (@Sendable () -> Bool)? = lock.withLock {
+            guard onRelease != nil else { return nil }
+            return shouldYield
+        }
+        return probe?() ?? false
     }
 
     public func release() {
         let callback: (@Sendable () -> Void)? = lock.withLock {
             let cb = onRelease
             onRelease = nil
+            shouldYield = nil
             return cb
         }
         callback?()
@@ -73,6 +89,9 @@ final class CBv2EngineGauges: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: CBv2CapacitySnapshot
     private var pendingSubmits = 0
+    /// Bridges the gap on `engineQueue` between `scheduler.enqueue` / `endSubmit()`
+    /// and `publishGauges()` so `hasPendingWork` never flickers false mid-enqueue.
+    private var hasUnpublishedEnqueue = false
     private var stepTelemetry = CBv2StepTelemetrySnapshot()
 
     init(
@@ -95,6 +114,13 @@ final class CBv2EngineGauges: @unchecked Sendable {
     func update(_ newValue: CBv2CapacitySnapshot) {
         lock.lock()
         snapshot = newValue
+        hasUnpublishedEnqueue = false
+        lock.unlock()
+    }
+
+    func markWorkEnqueued() {
+        lock.lock()
+        hasUnpublishedEnqueue = true
         lock.unlock()
     }
 
@@ -133,6 +159,13 @@ final class CBv2EngineGauges: @unchecked Sendable {
     }
 
     var hasPendingSubmissions: Bool { lock.withLock { pendingSubmits != 0 } }
+
+    var hasPendingWork: Bool {
+        lock.withLock {
+            snapshot.activeRequests > 0 || snapshot.waitingRequests > 0
+                || pendingSubmits != 0 || hasUnpublishedEnqueue
+        }
+    }
 
     /// Point update for runtime KV-capacity changes: an idle engine
     /// publishes no step snapshots, so `capacity()` must reflect a
@@ -2097,6 +2130,17 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                     request: request, operationStreams: streams)
             }
         }
+    }
+
+    /// True when CBv2 has active, queued, or in-flight submitted work waiting on the model.
+    public var hasPendingCBv2Work: Bool {
+        gauges.hasPendingWork
+    }
+
+    /// True when an exclusive-access holder should yield at its next checkpoint
+    /// due to pending CBv2 work, shutdown, or unhealthy engine state.
+    public var shouldYieldExclusiveModelAccess: Bool {
+        loop.shouldYieldExclusiveAccess
     }
 
     /// Acquires exclusive access to the shared model weights and compiled
