@@ -761,10 +761,10 @@ final class WhisperBatchScheduler: @unchecked Sendable {
                     && shouldYieldForLive()
             },
             yieldNow: { [self] in
-                let pauseStart = clock()
+                let pauseStart = self.clock()
                 if yieldToLiveIfNeeded() {
                     pauses += 1
-                    pausedSeconds += clock() - pauseStart
+                    pausedSeconds += self.clock() - pauseStart
                 }
             }
         )
