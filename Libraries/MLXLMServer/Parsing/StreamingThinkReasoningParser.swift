@@ -22,7 +22,9 @@ struct StreamingThinkReasoningParser: Sendable {
     ) {
         self.opening = opening
         self.closing = closing
-        self.implicitEndDelimiters = implicitEndDelimiters
+        self.implicitEndDelimiters = implicitEndDelimiters.filter {
+            !$0.isEmpty && $0 != opening && $0 != closing
+        }
     }
 
     mutating func parse(_ chunk: String) -> [ParsedReasoning] {
@@ -42,13 +44,27 @@ struct StreamingThinkReasoningParser: Sendable {
         while shouldContinue {
             switch state {
             case .undecided:
-                if let open = buffer.range(of: opening) {
+                let open = buffer.range(of: opening)
+                let close = buffer.range(of: closing)
+                let implicit = firstRange(
+                    ofAny: implicitEndDelimiters, in: buffer,
+                    range: buffer.startIndex ..< buffer.endIndex)
+                if let implicit,
+                    open.map({ implicit.lowerBound < $0.lowerBound }) ?? true,
+                    close.map({ implicit.lowerBound < $0.lowerBound }) ?? true
+                {
+                    appendContent(String(buffer[..<implicit.upperBound]), to: &output)
+                    buffer.removeSubrange(buffer.startIndex ..< implicit.upperBound)
+                    state = .content
+                } else if let open,
+                    close.map({ open.lowerBound <= $0.lowerBound }) ?? true
+                {
                     appendContent(String(buffer[..<open.lowerBound]), to: &output)
-                    buffer.removeSubrange(buffer.startIndex..<open.upperBound)
+                    buffer.removeSubrange(buffer.startIndex ..< open.upperBound)
                     state = .reasoning
-                } else if let close = buffer.range(of: closing) {
+                } else if let close {
                     appendReasoning(String(buffer[..<close.lowerBound]), to: &output)
-                    buffer.removeSubrange(buffer.startIndex..<close.upperBound)
+                    buffer.removeSubrange(buffer.startIndex ..< close.upperBound)
                     state = .content
                 } else if final {
                     appendContent(buffer, to: &output)

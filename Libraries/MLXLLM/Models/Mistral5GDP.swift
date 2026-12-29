@@ -367,9 +367,22 @@ private final class Mistral5GDPKernelManager: Sendable {
                     }
 
                     float out = 0.0f;
+                    {
+                      // Preserve Kahan summation in every math mode.
+                      #pragma clang fp reassociate(off)
+                      #pragma clang fp contract(off)
+                      float out_compensation = 0.0f;
+                      for (int i = 0; i < n_per_t; ++i) {
+                        auto s_idx = n_per_t * dk_idx + i;
+                        float product = state[i] * static_cast<float>(q_[s_idx]);
+                        float corrected = product - out_compensation;
+                        float next_sum = out + corrected;
+                        out_compensation = (next_sum - out) - corrected;
+                        out = next_sum;
+                      }
+                    }
                     for (int i = 0; i < n_per_t; ++i) {
                       auto s_idx = n_per_t * dk_idx + i;
-                      out += state[i] * static_cast<float>(q_[s_idx]);
                       o_state[s_idx] = static_cast<StT>(state[i]);
                     }
                     out = simd_sum(out);
@@ -379,6 +392,10 @@ private final class Mistral5GDPKernelManager: Sendable {
                 """
         )
     }
+}
+
+internal var isMistral5GDPStepKernelAvailable: Bool {
+    Mistral5GDPKernelManager.shared.step != nil
 }
 
 /// One unmasked token for any batch size, or nil when the Metal kernel cannot run it.
@@ -399,20 +416,25 @@ func mistral5GDPStep(
     let dk = k.dim(3)
     let dv = v.dim(3)
     guard Device.defaultDevice() == .gpu,
+        dk > 0,
         dk % 32 == 0,
+        dv > 0,
         dv % 4 == 0,
         let kernel = Mistral5GDPKernelManager.shared.step
     else {
         return nil
     }
+    let gF32 = g.dtype == .float32 ? g : g.asType(.float32)
+    let betaF32 = beta.dtype == .float32 ? beta : beta.asType(.float32)
+    let stateF32 = state.dtype == .float32 ? state : state.asType(.float32)
     let outputs = kernel(
         [
-            contiguous(q), contiguous(k), contiguous(v), contiguous(g), contiguous(beta),
-            contiguous(state),
+            contiguous(q), contiguous(k), contiguous(v), contiguous(gF32), contiguous(betaF32),
+            contiguous(stateF32),
         ],
         template: [
             ("InT", q.dtype),
-            ("StT", DType.float32),
+            ("StT", stateF32.dtype),
             ("Dk", dk),
             ("Dv", dv),
             ("H", h),
@@ -421,7 +443,7 @@ func mistral5GDPStep(
         grid: (32, dv, b * h),
         threadGroup: (32, 4, 1),
         outputShapes: [[b, 1, h, dv], [b, h, dv, dk]],
-        outputDTypes: [q.dtype, .float32]
+        outputDTypes: [q.dtype, stateF32.dtype]
     )
     return (outputs[0], outputs[1])
 }
@@ -501,8 +523,9 @@ public final class Mistral5GatedDeltaProduct: Module {
                 mask[.ellipsis, .newAxis], projectedQKV, MLXArray(0, dtype: projectedQKV.dtype))
         }
 
+        let historyLen = max(0, width - 1)
         let history =
-            cache?[0] ?? MLXArray.zeros([b, width - 1, projectedQKV.dim(-1)], dtype: x.dtype)
+            cache?[0] ?? MLXArray.zeros([b, historyLen, projectedQKV.dim(-1)], dtype: x.dtype)
         let convInput = concatenated([history, projectedQKV], axis: 1)
 
         if let cache {
@@ -522,7 +545,7 @@ public final class Mistral5GatedDeltaProduct: Module {
                 }
                 let idx =
                     end[0..., .newAxis]
-                    + MLXArray(Int32(0) ..< Int32(width - 1))[.newAxis, 0...]
+                    + MLXArray(Int32(0) ..< Int32(historyLen))[.newAxis, 0...]
                 cache[0] = takeAlong(convInput, idx[.ellipsis, .newAxis], axis: 1)
             }
             cache.advance(n)
@@ -547,6 +570,7 @@ public final class Mistral5GatedDeltaProduct: Module {
         precondition(recurrentState.count == b, "Mistral 5 CBv2 recurrent row count mismatch")
 
         let projectedQKV = qkv(x)
+        let historyLen = max(0, width - 1)
         var convRows: [MLXArray] = []
         var ssmRows: [MLXArray] = []
         convRows.reserveCapacity(b)
@@ -555,21 +579,21 @@ public final class Mistral5GatedDeltaProduct: Module {
             let input = evaluation.inputState(modelLayerIndex: modelLayerIndex)
             convRows.append(
                 input?.conv
-                    ?? MLXArray.zeros([1, width - 1, projectedQKV.dim(-1)], dtype: x.dtype))
+                    ?? MLXArray.zeros([1, historyLen, projectedQKV.dim(-1)], dtype: x.dtype))
             ssmRows.append(input?.ssm ?? MLXArray.zeros([1, h, dv, dk], dtype: .float32))
         }
         let history = b == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         let state = b == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
 
         let convInput = concatenated([history, projectedQKV], axis: 1)
-        let nextHistory = contiguous(convInput[0..., n...])
+        let nextHistory = b == 1 ? contiguous(convInput[0..., n...]) : nil
         let (y, nextState) = recurrence(x, convInput: convInput, state: state, mask: nil)
 
         for (row, evaluation) in recurrentState.enumerated() {
             do {
                 try evaluation.stage(
                     modelLayerIndex: modelLayerIndex,
-                    conv: b == 1 ? nextHistory : contiguous(nextHistory[row ..< (row + 1)]),
+                    conv: nextHistory ?? contiguous(convInput[row ..< (row + 1), n..., 0...]),
                     ssm: contiguous(b == 1 ? nextState : nextState[row ..< (row + 1)]))
             } catch {
                 preconditionFailure(
@@ -605,7 +629,7 @@ public final class Mistral5GatedDeltaProduct: Module {
         let invSqrtDk = pow(Float(dk), -0.5)
         if n == 1, mask == nil,
             let fused = mistral5GDPStep(
-                q: (q * invSqrtDk).squeezed(axis: 1), k: k, v: v,
+                q: (q * invSqrtDk).asType(x.dtype).squeezed(axis: 1), k: k, v: v,
                 g: exp(logG).squeezed(axis: 1), beta: beta, state: state)
         {
             return fused

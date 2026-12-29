@@ -269,20 +269,28 @@ public final class Mistral5SparseAttention: Module {
             v = roundFP8(v, groupSize: 128)
         }
         let packedK = concatenated([k, indexer.keys(x)], axis: -1)[0..., .newAxis, 0..., 0...]
-        // CBv2 rows require K and V to share one dtype.
-        let packedV = v[0..., .newAxis, 0..., 0...].asType(packedK.dtype)
+        let packedV = v[0..., .newAxis, 0..., 0...]
 
-        let views = cache.updateKVAndAdvanceOffsets(keys: packedK, values: packedV)
+        // A CBv2 row stores K and V in one dtype; promote mismatches to FP32 so neither narrows.
+        let storageType: DType = packedK.dtype == packedV.dtype ? packedK.dtype : .float32
+        let storedK = packedK.dtype == storageType ? packedK : packedK.asType(storageType)
+        let storedV = packedV.dtype == storageType ? packedV : packedV.asType(storageType)
+        let views = cache.updateKVAndAdvanceOffsets(keys: storedK, values: storedV)
         precondition(views.count == b, "Mistral 5 CBv2 attention row count mismatch")
 
         let mask: MLXFast.ScaledDotProductAttentionMaskMode = n > 1 ? .causal : .none
         let rows = views.enumerated().map { row, view -> MLXArray in
-            let kvParts = split(view.keys, indices: [dim], axis: -1)
+            let rowK =
+                view.keys.dtype == packedK.dtype ? view.keys : view.keys.asType(packedK.dtype)
+            let rowV =
+                view.values.dtype == packedV.dtype
+                ? view.values : view.values.asType(packedV.dtype)
+            let kvParts = split(rowK, indices: [dim], axis: -1)
             return attendBlock(
                 x: b == 1 ? x : x[row ..< (row + 1)],
                 q: b == 1 ? q : q[row ..< (row + 1)],
                 k: kvParts[0],
-                v: view.values,
+                v: rowV,
                 indexK: kvParts[1],
                 mask: mask,
                 validKeys: nil

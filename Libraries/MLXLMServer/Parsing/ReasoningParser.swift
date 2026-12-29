@@ -1,6 +1,7 @@
 // Copyright © 2026 Eigen Labs Inc.
 
 import Foundation
+import MLXLMCommon
 
 public enum ReasoningParserFormat: String, Codable, Sendable, CaseIterable {
     case none
@@ -9,6 +10,15 @@ public enum ReasoningParserFormat: String, Codable, Sendable, CaseIterable {
     case harmony
     case gemma4
     case mistral5
+
+    /// Mistral 5 thinking markers. `[TOOL_CALLS]` ends reasoning and stays in the answer.
+    static let mistral5Reasoning = ReasoningConfig(
+        startDelimiter: "[THINK]",
+        endDelimiter: "[/THINK]",
+        promptStrategy: .alwaysOn,
+        isSpecialToken: true,
+        implicitEndDelimiters: ["[TOOL_CALLS]"]
+    )
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -62,9 +72,10 @@ public struct ReasoningParser: Sendable {
         case .deepseekR1, .qwen3:
             return parseThinkTags(text)
         case .mistral5:
+            let markers = ReasoningParserFormat.mistral5Reasoning
             return parseThinkTags(
-                text, opening: "[THINK]", closing: "[/THINK]",
-                implicitEndDelimiters: ["[TOOL_CALLS]"])
+                text, opening: markers.startDelimiter, closing: markers.endDelimiter,
+                implicitEndDelimiters: markers.implicitEndDelimiters)
         case .harmony:
             return parseHarmony(text)
         case .gemma4:
@@ -79,13 +90,28 @@ public struct ReasoningParser: Sendable {
         closing: String = "</think>",
         implicitEndDelimiters: [String] = []
     ) -> ParsedReasoning {
+        let effectiveImplicit = implicitEndDelimiters.filter {
+            !$0.isEmpty && $0 != opening && $0 != closing
+        }
         var remaining = text
         var reasoning: [String] = []
+
+        // Handle an unambiguous orphan closing marker before the first opening marker,
+        // unless an implicit content marker (e.g. `[TOOL_CALLS]`) precedes it.
+        if let firstClose = remaining.range(of: closing),
+            remaining.range(of: opening).map({ firstClose.lowerBound < $0.lowerBound }) ?? true,
+            firstRange(
+                ofAny: effectiveImplicit, in: remaining,
+                range: remaining.startIndex ..< firstClose.lowerBound) == nil
+        {
+            reasoning.append(String(remaining[..<firstClose.lowerBound]))
+            remaining.removeSubrange(remaining.startIndex ..< firstClose.upperBound)
+        }
 
         while let start = remaining.range(of: opening) {
             guard
                 let end = firstRange(
-                    ofAny: [closing] + implicitEndDelimiters, in: remaining,
+                    ofAny: [closing] + effectiveImplicit, in: remaining,
                     range: start.upperBound ..< remaining.endIndex)
             else {
                 // A length stop can leave a generated or prompt-seeded block
@@ -97,11 +123,6 @@ public struct ReasoningParser: Sendable {
             reasoning.append(String(remaining[start.upperBound ..< end.lowerBound]))
             let contentStart = remaining[end] == closing ? end.upperBound : end.lowerBound
             remaining.removeSubrange(start.lowerBound ..< contentStart)
-        }
-
-        if reasoning.isEmpty, let end = remaining.range(of: closing) {
-            reasoning.append(String(remaining[..<end.lowerBound]))
-            remaining.removeSubrange(remaining.startIndex ..< end.upperBound)
         }
 
         let reasoningText = reasoning.joined(separator: "\n").trimmedForReasoning

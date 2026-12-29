@@ -77,6 +77,10 @@ extension Mistral5TextInnerModel {
         precondition(
             caches.count == layers.filter({ !$0.isLinear }).count,
             "Mistral 5 CBv2 requires one cache per sparse attention layer")
+        let b = inputs.dim(0)
+        precondition(
+            recurrentState.count == b,
+            "Mistral 5 CBv2 recurrent row count (\(recurrentState.count)) must match batch (\(b))")
         var streams = embedStreams(inputs)
         var attentionIndex = 0
         for (modelLayerIndex, layer) in layers.enumerated() {

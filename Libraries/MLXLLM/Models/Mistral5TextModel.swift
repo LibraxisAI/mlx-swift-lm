@@ -52,12 +52,13 @@ public final class Mistral5OutputProjection: Mistral5Linear {
             d % 128 == 0,
             v % 8 == 0,
             rows > 0,
+            x.size > 0,
             let kernel = Mistral5LogitsKernelManager.shared.kernel
         {
             if rows <= 8 {
                 let batchGroups = x.size / (d * rows)
                 return kernel(
-                    [contiguous(x), weight],
+                    [contiguous(x), contiguous(weight)],
                     template: [("D", d), ("T", rows), ("V", v)],
                     grid: (32, v, batchGroups),
                     threadGroup: (32, 8, 1),

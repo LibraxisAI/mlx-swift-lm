@@ -739,18 +739,14 @@ public struct MLXModelContainerEngine: MLXServerEngine {
         for parser: ReasoningParserFormat?, configuration: ModelConfiguration
     ) -> ReasoningConfig? {
         if parser == .mistral5 {
+            let fallback = ReasoningParserFormat.mistral5Reasoning
             if let config = configuration.reasoningConfig,
-                config.startDelimiter == "[THINK]", config.endDelimiter == "[/THINK]"
+                config.startDelimiter == fallback.startDelimiter,
+                config.endDelimiter == fallback.endDelimiter
             {
                 return config
             }
-            return ReasoningConfig(
-                startDelimiter: "[THINK]",
-                endDelimiter: "[/THINK]",
-                promptStrategy: .alwaysOn,
-                isSpecialToken: true,
-                implicitEndDelimiters: ["[TOOL_CALLS]"]
-            )
+            return fallback
         }
         guard parser == .qwen3 || parser == .deepseekR1 else { return nil }
         if let config = configuration.reasoningConfig {
