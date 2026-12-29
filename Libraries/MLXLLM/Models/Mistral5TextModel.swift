@@ -3,9 +3,80 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-/// Output projection returning FP32 logits from model-dtype weights.
+private final class Mistral5LogitsKernelManager: Sendable {
+    static let shared = Mistral5LogitsKernelManager()
+
+    let kernel: MLXFast.MLXFastKernel?
+
+    private init() {
+        self.kernel = MLXFast.metalKernel(
+            name: "mistral5_logits",
+            inputNames: ["x", "w"],
+            outputNames: ["out"],
+            source: """
+                    uint row = thread_position_in_grid.y;
+                    uint lane = thread_index_in_simdgroup;
+                    uint start = thread_position_in_grid.z * T;
+                    auto weights = reinterpret_cast<const device bfloat4*>(w) + row * (D/4);
+                    auto input = reinterpret_cast<const device bfloat4*>(x) + start * (D/4);
+                    float4 acc[T];
+                    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+                    for (int i = lane; i < D / 4; i += 32) {
+                        float4 v = float4(weights[i]);
+                        for (int t = 0; t < T; ++t) {
+                            acc[t] += v * float4(input[t * (D/4) + i]);
+                        }
+                    }
+                    for (int t = 0; t < T; ++t) {
+                        float s = simd_sum((acc[t].x + acc[t].y) + (acc[t].z + acc[t].w));
+                        if (lane == 0) out[(start + t) * V + row] = s;
+                    }
+                """
+        )
+    }
+}
+
+/// Output projection returning FP32 logits from BF16 weights without casting the matrix.
 public final class Mistral5OutputProjection: Mistral5Linear {
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let v = weight.dim(0)
+        let d = weight.dim(1)
+        let rows = x.ndim == 3 ? x.dim(-2) : x.size / d
+        if Device.defaultDevice() == .gpu,
+            bias == nil,
+            x.dtype == .bfloat16,
+            weight.dtype == .bfloat16,
+            d % 128 == 0,
+            v % 8 == 0,
+            rows > 0,
+            let kernel = Mistral5LogitsKernelManager.shared.kernel
+        {
+            if rows <= 8 {
+                let batchGroups = x.size / (d * rows)
+                return kernel(
+                    [x, weight],
+                    template: [("D", d), ("T", rows), ("V", v)],
+                    grid: (32, v, batchGroups),
+                    threadGroup: (32, 8, 1),
+                    outputShapes: [Array(x.shape.dropLast()) + [v]],
+                    outputDTypes: [.float32]
+                )[0]
+            }
+            // Chunk longer sequences to avoid materializing a full FP32 copy of lm_head.
+            let axis = x.ndim == 3 ? 1 : 0
+            var chunks: [MLXArray] = []
+            var start = 0
+            while start < rows {
+                let end = min(start + 8, rows)
+                let slice =
+                    x.ndim == 3
+                    ? x[0..., start ..< end, 0...]
+                    : x[start ..< end, 0...]
+                chunks.append(callAsFunction(slice))
+                start = end
+            }
+            return concatenated(chunks, axis: axis)
+        }
         let out = matmul(x.asType(.float32), weight.transposed())
         if let bias {
             return out + bias
@@ -174,6 +245,13 @@ public final class Mistral5TextModel: Module, LLMModel, KVCacheDimensionProvider
             logits: forwardWithPaddingMask(input.tokens, cache: cache, paddingMask: input.mask))
     }
 
+    public func nextTokenLogits(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        let hidden = model(input.tokens, cache: cache, paddingMask: input.mask)
+        return LMOutput(logits: lmHead(hidden[0..., (-1)..., 0...]))
+    }
+
     public func forwardWithPaddingMask(
         _ inputs: MLXArray,
         cache: [KVCache]?,
@@ -204,4 +282,14 @@ extension Mistral5TextModel: LoRAModel {
 
 extension Mistral5TextModel {
     public var toolCallFormat: ToolCallFormat? { .mistral }
+
+    public var reasoningConfig: ReasoningConfig? {
+        ReasoningConfig(
+            startDelimiter: "[THINK]",
+            endDelimiter: "[/THINK]",
+            promptStrategy: .alwaysOn,
+            isSpecialToken: true,
+            implicitEndDelimiters: ["[TOOL_CALLS]"]
+        )
+    }
 }

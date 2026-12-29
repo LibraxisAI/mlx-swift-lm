@@ -3,18 +3,30 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+private let mistral5RoutedActivationCompiled: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+    shapeless: true
+) { x, limit in
+    square(MLXNN.relu(limit * tanh(x.asType(.float32) / limit)).asType(x.dtype))
+}
+
+private let mistral5ClampedRelu2Compiled: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+    shapeless: true
+) { x, limit in
+    square(MLXNN.relu(limit * tanh(x.asType(.float32) / limit))).asType(x.dtype)
+}
+
 func mistral5ClampedRelu(_ x: MLXArray, limit: Float) -> MLXArray {
     MLXNN.relu(limit * tanh(x.asType(.float32) / limit))
 }
 
 /// Routed experts round the clamped ReLU back to the model dtype before squaring.
 func mistral5RoutedActivation(_ x: MLXArray, limit: Float) -> MLXArray {
-    square(mistral5ClampedRelu(x, limit: limit).asType(x.dtype))
+    mistral5RoutedActivationCompiled(x, MLXArray(limit, dtype: .float32))
 }
 
 /// Dense and shared FFNs keep the intermediate in FP32 through the square.
 func mistral5ClampedRelu2(_ x: MLXArray, limit: Float) -> MLXArray {
-    square(mistral5ClampedRelu(x, limit: limit)).asType(x.dtype)
+    mistral5ClampedRelu2Compiled(x, MLXArray(limit, dtype: .float32))
 }
 
 public final class Mistral5FeedForward: Module, UnaryLayer {
@@ -30,7 +42,7 @@ public final class Mistral5FeedForward: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        w2(mistral5ClampedRelu2(w1(x), limit: limit))
+        w2(mistral5ClampedRelu2Compiled(w1(x), MLXArray(limit, dtype: .float32)))
     }
 }
 
@@ -67,7 +79,7 @@ public final class Mistral5PackedExperts: Module {
     }
 
     public func activation(_ x: MLXArray) -> MLXArray {
-        mistral5RoutedActivation(x, limit: limit)
+        mistral5RoutedActivationCompiled(x, MLXArray(limit, dtype: .float32))
     }
 
     public func weighted(_ x: MLXArray, indices: MLXArray, weights: MLXArray) -> MLXArray {

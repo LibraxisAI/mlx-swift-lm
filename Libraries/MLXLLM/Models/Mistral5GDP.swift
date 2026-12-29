@@ -3,9 +3,31 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+private let mistral5CausalSiLU4Compiled: @Sendable (MLXArray, MLXArray) -> MLXArray = compile {
+    x, weight in
+    let n = x.dim(1) - 3
+    let w = weight[0..., 0..., 0].asType(.float32)
+    let y =
+        x[0..., 0 ..< n, 0...].asType(.float32) * w[0..., 0]
+        + x[0..., 1 ..< (1 + n), 0...].asType(.float32) * w[0..., 1]
+        + x[0..., 2 ..< (2 + n), 0...].asType(.float32) * w[0..., 2]
+        + x[0..., 3 ..< (3 + n), 0...].asType(.float32) * w[0..., 3]
+    return (y / (1 + exp(-y))).asType(x.dtype)
+}
+
+private let mistral5UnitNormCompiled: @Sendable (MLXArray) -> MLXArray = compile(
+    shapeless: true
+) { x in
+    let v = x.asType(.float32)
+    return (v * rsqrt((v * v).sum(axis: -1, keepDims: true) + 1e-6)).asType(x.dtype)
+}
+
 /// Depthwise causal filter and SiLU sharing a single FP32 accumulator.
 func causalSiLU(_ x: MLXArray, weight: MLXArray) -> MLXArray {
     let width = weight.dim(1)
+    if width == 4 {
+        return mistral5CausalSiLU4Compiled(x, weight)
+    }
     let n = x.dim(1) - width + 1
     let w = weight[0..., 0..., 0].asType(.float32)
     var y = x[0..., 0 ..< n, 0...].asType(.float32) * w[0..., 0]
@@ -16,8 +38,125 @@ func causalSiLU(_ x: MLXArray, weight: MLXArray) -> MLXArray {
 }
 
 func unitNorm(_ x: MLXArray) -> MLXArray {
-    let v = x.asType(.float32)
-    return (v * rsqrt((v * v).sum(axis: -1, keepDims: true) + 1e-6)).asType(x.dtype)
+    mistral5UnitNormCompiled(x)
+}
+
+private final class Mistral5InverseKernelManager: Sendable {
+    static let shared = Mistral5InverseKernelManager()
+
+    let direct: MLXFast.MLXFastKernel?
+    let blocked: MLXFast.MLXFastKernel?
+
+    private init() {
+        self.direct = MLXFast.metalKernel(
+            name: "mistral5_direct_inverse",
+            inputNames: ["a"],
+            outputNames: ["out"],
+            source: """
+                    uint lane = thread_index_in_simdgroup;
+                    uint offset = thread_position_in_grid.y * 4096;
+                    uint col = thread_position_in_grid.x / 4;
+                    uint part = lane % 4;
+                    float vec[16];
+                    for (ushort j = 0; j < 16; ++j) vec[j] = 0;
+                    for (ushort i = 0; i < 64; ++i) {
+                        float sum = 0;
+                        auto row = a + offset + i * 64;
+                        for (ushort j = 0; j < (i + 3) / 4; ++j)
+                            sum += row[j * 4 + part] * vec[j];
+                        sum += simd_shuffle_xor(sum, 1);
+                        sum += simd_shuffle_xor(sum, 2);
+                        if (part == i % 4) {
+                            vec[i / 4] = float(i == col) - sum;
+                            out[offset + i * 64 + col] = vec[i / 4];
+                        }
+                    }
+                """
+        )
+        self.blocked = MLXFast.metalKernel(
+            name: "mistral5_block_inverse",
+            inputNames: ["a"],
+            outputNames: ["out"],
+            source: """
+                    uint lane = thread_index_in_simdgroup;
+                    uint offset = thread_position_in_grid.y * 4096;
+                    uint col = thread_position_in_grid.x / 4;
+                    uint part = lane % 4;
+                    uint start = col / 16;
+                    threadgroup float diag[1024];
+                    float v[4][4];
+                    for (int i = 0; i < 4; i++)
+                        for (int j = 0; j < 4; j++)
+                            v[i][j] = 0;
+                    for (int i = 0; i < 16; i++) {
+                        float s = 0;
+                        auto row = a + offset + (start * 16 + i) * 64 + start * 16;
+                        for (int j = 0; j < 4; j++)
+                            s += row[4 * j + part] * v[start][j];
+                        s += simd_shuffle_xor(s, 1);
+                        s += simd_shuffle_xor(s, 2);
+                        if (part == i % 4) {
+                            float x = float(i == col % 16) - s;
+                            v[start][i / 4] = x;
+                            diag[start * 256 + i * 16 + col % 16] = x;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint i = start + 1; i < 4; i++) {
+                        float tmp[4];
+                        for (int r = 0; r < 4; r++) {
+                            auto row = a + offset + (i * 16 + r * 4 + part) * 64;
+                            float acc = 0;
+                            for (uint j = start; j < i; j++) {
+                                float s = 0;
+                                for (int l = 0; l < 4; l++) {
+                                    for (int t = 0; t < 4; t++)
+                                        s += row[j * 16 + 4 * l + t] *
+                                             simd_shuffle(v[j][l], ushort(lane / 4 * 4 + t));
+                                }
+                                acc += s;
+                            }
+                            tmp[r] = acc;
+                        }
+                        for (int r = 0; r < 4; r++) {
+                            float s = 0;
+                            for (int j = 0; j < 4; j++)
+                                for (int t = 0; t < 4; t++)
+                                    s += diag[i * 256 + (r * 4 + part) * 16 + j * 4 + t] *
+                                         simd_shuffle(tmp[j], ushort(lane / 4 * 4 + t));
+                            v[i][r] = -s;
+                        }
+                    }
+                    for (int i = 0; i < 4; i++)
+                        for (int r = 0; r < 4; r++)
+                            out[offset + (i * 16 + r * 4 + part) * 64 + col] = v[i][r];
+                """
+        )
+    }
+}
+
+/// Invert `I + L` using Metal direct/blocked forward substitution on GPU when eligible.
+func mistral5UnitLowerInverse(_ lower: MLXArray) -> MLXArray {
+    guard Device.defaultDevice() == .gpu,
+        lower.ndim >= 3,
+        lower.dim(-1) == 64,
+        lower.dim(-2) == 64,
+        lower.dtype == .float32,
+        lower.size % 4096 == 0,
+        let kernel =
+            lower.dim(-3) == 24
+            ? Mistral5InverseKernelManager.shared.direct
+            : Mistral5InverseKernelManager.shared.blocked
+    else {
+        return portableUnitLowerInverse(lower)
+    }
+    return kernel(
+        [contiguous(lower)],
+        grid: (256, lower.size / 4096, 1),
+        threadGroup: (256, 1, 1),
+        outputShapes: [lower.shape],
+        outputDTypes: [.float32]
+    )[0]
 }
 
 /// Invert `I + L` for a strictly lower-triangular matrix `L` by block doubling in FP32.
@@ -95,7 +234,7 @@ func mistral5GroupedUpdate(
     let kf = kT.asType(.float32)
     let kt = kf.swappedAxes(-1, -2)
     let lower = tril(matmul(kf, kt) * decay * betaT, k: -1)
-    let inv = portableUnitLowerInverse(lower).asType(dtype)
+    let inv = mistral5UnitLowerInverse(lower).asType(dtype)
     let w = matmul(inv, (kf * betaT * gain).asType(dtype))
     let u = matmul(inv, (vT * betaT).asType(dtype))
     let qf = qT.asType(.float32)
@@ -300,14 +439,30 @@ public final class Mistral5GatedDeltaProduct: Module {
                 value: MLXArray(Float(1))
             ).flattened(start: 1, end: 2)
             let invSqrtDk = pow(Float(dk), -0.5)
-            (yExpanded, nextState) = mistral5GatedDeltaOps(
-                q: q * invSqrtDk,
-                k: k,
-                v: v,
-                g: g,
-                beta: beta,
-                state: state,
-                mask: expandedMask)
+            let useKernel =
+                Device.defaultDevice() == .gpu
+                && isGatedDeltaKernelAvailable
+                && dk % 32 == 0
+                && dv % 4 == 0
+            if useKernel {
+                (yExpanded, nextState) = gatedDeltaKernel(
+                    q: q * invSqrtDk,
+                    k: k,
+                    v: v,
+                    g: g,
+                    beta: beta,
+                    state: state,
+                    mask: expandedMask)
+            } else {
+                (yExpanded, nextState) = mistral5GatedDeltaOps(
+                    q: q * invSqrtDk,
+                    k: k,
+                    v: v,
+                    g: g,
+                    beta: beta,
+                    state: state,
+                    mask: expandedMask)
+            }
         }
 
         if let cache {

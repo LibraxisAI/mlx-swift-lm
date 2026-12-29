@@ -675,4 +675,113 @@ struct Mistral5Tests {
         }
         print("[ORACLE \(fixture)] " + summary.joined(separator: " | "))
     }
+
+    @Test(
+        "mistral5_logits GPU kernel matches FP32 reference for single, verify, and chunked rows",
+        arguments: [1, 4, 8, 11]
+    )
+    func logitsKernelParity(rows: Int) {
+        guard Device.defaultDevice() == .gpu else { return }
+        MLXRandom.seed(UInt64(170 + rows))
+        let head = Mistral5OutputProjection(256, 512, bias: false)
+        try? head.update(
+            parameters: ModuleParameters.unflattened(["weight": head.weight.asType(.bfloat16)]),
+            verify: .all)
+        let x = MLXRandom.normal([2, rows, 256]).asType(.bfloat16)
+        let logits = head(x)
+        #expect(logits.dtype == .float32)
+        #expect(logits.shape == [2, rows, 512])
+        let ref = matmul(x.asType(.float32), head.weight.transposed())
+        assertClose(logits, ref, atol: 1e-5)
+    }
+
+    @Test(
+        "Unit lower inverse Metal kernels match portableUnitLowerInverse",
+        arguments: [24, 32]
+    )
+    func unitLowerInverseKernelsParity(heads: Int) {
+        guard Device.defaultDevice() == .gpu else { return }
+        MLXRandom.seed(UInt64(900 + heads))
+        let raw = MLXRandom.normal([2, heads, 64, 64]) * 0.05
+        let lower = tril(raw, k: -1)
+        let actual = mistral5UnitLowerInverse(lower)
+        let expected = portableUnitLowerInverse(lower)
+        #expect(actual.dtype == .float32)
+        #expect(actual.shape == lower.shape)
+        assertClose(actual, expected, atol: 1e-5)
+    }
+
+    @Test(
+        "GatedDeltaProduct GPU gatedDeltaKernel matches ops fallback (unmasked and masked)",
+        arguments: [false, true]
+    )
+    func gdpKernelMatchesOps(masked: Bool) {
+        guard Device.defaultDevice() == .gpu, isGatedDeltaKernelAvailable else { return }
+        MLXRandom.seed(masked ? 401 : 400)
+        let b = 2
+        let t = 6
+        let h = 4
+        let dk = 32
+        let dv = 16
+        let q = unitNorm(MLXRandom.normal([b, t, h, dk])) * pow(Float(dk), -0.5)
+        let k = unitNorm(MLXRandom.normal([b, t, h, dk]))
+        let v = MLXRandom.normal([b, t, h, dv])
+        let g = exp(-MLXRandom.uniform(low: 0, high: 0.5, [b, t, h]))
+        let beta = MLXRandom.uniform(low: 0, high: 1, [b, t, h])
+        let state = MLXRandom.normal([b, h, dv, dk])
+        let mask: MLXArray? =
+            masked
+            ? (MLXArray(Int32(0) ..< Int32(t))[.newAxis, 0...]
+                .>= MLXArray([Int32(0), 2])[0..., .newAxis]) : nil
+
+        let (kY, kState) = gatedDeltaKernel(
+            q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
+        let (oY, oState) = mistral5GatedDeltaOps(
+            q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
+        assertClose(kState, oState, atol: 2e-5)
+        if let mask {
+            let validY = which(mask[.ellipsis, .newAxis, .newAxis], kY, MLXArray(Float(0)))
+            let refY = which(mask[.ellipsis, .newAxis, .newAxis], oY, MLXArray(Float(0)))
+            assertClose(validY, refY, atol: 2e-5)
+        } else {
+            assertClose(kY, oY, atol: 2e-5)
+        }
+    }
+
+    @Test("Compiled causalSiLU handles varying sequence lengths (shapeless)")
+    func causalSiLUShapelessLengths() {
+        MLXRandom.seed(512)
+        let w = MLXRandom.normal([64, 4, 1]).asType(.bfloat16)
+        for n in [1, 7, 11, 45] {
+            let x = MLXRandom.normal([2, n + 3, 64]).asType(.bfloat16)
+            var raw = MLXArray.zeros([2, n, 64], dtype: .float32)
+            for i in 0 ..< 4 {
+                raw = raw + x[0..., i ..< (i + n), 0...].asType(.float32) * w[0..., i, 0]
+            }
+            let expected = (raw / (1 + exp(-raw))).asType(.bfloat16)
+            let actual = causalSiLU(x, weight: w)
+            #expect(actual.shape == [2, n, 64])
+            #expect(actual.dtype == .bfloat16)
+            #expect(arrayEqual(actual, expected).item(Bool.self))
+        }
+    }
+
+    @Test("Mistral5TextModel exposes [THINK]/[/THINK] reasoningConfig and nextTokenLogits")
+    func reasoningConfigAndNextTokenLogits() throws {
+        let config = try makeTinyConfig()
+        let model = Mistral5TextModel(config)
+        let reasoning = try #require(model.reasoningConfig)
+        #expect(reasoning.startDelimiter == "[THINK]")
+        #expect(reasoning.endDelimiter == "[/THINK]")
+        #expect(reasoning.promptStrategy == .alwaysOn)
+        #expect(reasoning.isSpecialToken == true)
+        #expect(reasoning.implicitEndDelimiters == ["[TOOL_CALLS]"])
+        #expect(model.toolCallFormat == .mistral)
+
+        let ids = MLXArray(Int32(1) ..< Int32(6))[.newAxis, 0...]
+        let full = model(ids, cache: nil)
+        let last = model.nextTokenLogits(LMInput.Text(tokens: ids), cache: nil, state: nil).logits
+        #expect(last.shape == [1, 1, config.vocabSize])
+        assertClose(last, full[0..., (-1)..., 0...], atol: 1e-5)
+    }
 }

@@ -18,6 +18,28 @@ public final class Mistral5RMSNorm: Module, UnaryLayer {
     }
 }
 
+private let mistral5ReadStreams3Compiled: @Sendable (MLXArray, MLXArray) -> MLXArray = compile {
+    streams, readLogit in
+    let w = sigmoid(readLogit.asType(.float32)).asType(streams.dtype).asType(.float32)
+    let mixed =
+        streams[.ellipsis, 0, 0...] * w[0]
+        + streams[.ellipsis, 1, 0...] * w[1]
+        + streams[.ellipsis, 2, 0...] * w[2]
+    return mixed.asType(streams.dtype)
+}
+
+private let mistral5WriteStreamsCompiled:
+    @Sendable (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray = compile(
+        shapeless: true
+    ) { streams, update, retentionLogit, writeLogit, maxForget in
+        let keep = expandedDimensions(
+            1 - maxForget * sigmoid(-retentionLogit.asType(.float32)), axis: -1)
+        let writeWeight = expandedDimensions(
+            2 * sigmoid(writeLogit.asType(.float32)), axis: -1)
+        return (streams * keep + expandedDimensions(update, axis: -2) * writeWeight)
+            .asType(streams.dtype)
+    }
+
 /// Reads a learned weighted combination across the wide residual streams.
 public class Mistral5WideRead: Module {
     @ParameterInfo(key: "read_logit") public var readLogit: MLXArray
@@ -28,6 +50,9 @@ public class Mistral5WideRead: Module {
     }
 
     public func callAsFunction(_ streams: MLXArray) -> MLXArray {
+        if readLogit.dim(0) == 3 {
+            return mistral5ReadStreams3Compiled(streams, readLogit)
+        }
         // Round read coefficients to the stream dtype before the FP32 reduction.
         let w = sigmoid(readLogit.asType(.float32)).asType(streams.dtype).asType(.float32)
         var mixed = streams[.ellipsis, 0, 0...] * w[0]
@@ -56,10 +81,7 @@ public final class Mistral5WideConnection: Mistral5WideRead {
     }
 
     public func write(_ streams: MLXArray, update: MLXArray) -> MLXArray {
-        let keep = 1 - maxForget * sigmoid(-retentionLogit.asType(.float32))
-        let writeWeight = 2 * sigmoid(writeLogit.asType(.float32))
-        return
-            (streams * keep[0..., .newAxis] + update[.ellipsis, .newAxis, 0...]
-            * writeWeight[0..., .newAxis]).asType(streams.dtype)
+        mistral5WriteStreamsCompiled(
+            streams, update, retentionLogit, writeLogit, MLXArray(maxForget, dtype: .float32))
     }
 }
