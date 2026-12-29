@@ -302,6 +302,76 @@ final class WhisperDecoderLayer: Module {
         h = fc2(h)
         return residual + h
     }
+
+    /// Run one uncached full-sequence pass over `tokens` against `encoderHidden`,
+    /// capturing pre-softmax cross-attention `[T, frames]` (`Float32`) for each
+    /// head in `selectedHeads`.
+    func forwardCapturingCrossQK(
+        _ x: MLXArray,
+        encoderHidden: MLXArray,
+        selfMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        selectedHeads: [Int],
+        contentFrames: Int,
+        computeHiddenOutput: Bool
+    ) -> (hidden: MLXArray, captured: [MLXArray]) {
+        var residual = x
+        var h = selfAttnLayerNorm(x)
+        let (selfOut, _, _) = selfAttn(
+            h,
+            keyValueInput: h,
+            cachedKeys: nil,
+            cachedValues: nil,
+            mask: selfMask
+        )
+        h = residual + selfOut
+
+        residual = h
+        let crossIn = encoderAttnLayerNorm(h)
+        let B = crossIn.shape[0]
+        let Tq = crossIn.shape[1]
+        let Tk = encoderHidden.shape[1]
+        let q = encoderAttn.qProj(crossIn)
+            .reshaped([B, Tq, encoderAttn.numHeads, encoderAttn.headDim])
+            .transposed(0, 2, 1, 3)
+        let k = encoderAttn.kProj(encoderHidden)
+            .reshaped([B, Tk, encoderAttn.numHeads, encoderAttn.headDim])
+            .transposed(0, 2, 1, 3)
+
+        var captured: [MLXArray] = []
+        if !selectedHeads.isEmpty {
+            let frames = min(Tk, contentFrames)
+            captured.reserveCapacity(selectedHeads.count)
+            for headIndex in selectedHeads {
+                let qHead = q[0, headIndex, 0..., 0...].asType(.float32)
+                let kHead = k[0, headIndex, 0 ..< frames, 0...].asType(.float32)
+                let scores = matmul(qHead, kHead.transposed(1, 0)) * encoderAttn.scaling
+                captured.append(scores)
+            }
+        }
+
+        guard computeHiddenOutput else {
+            return (residual, captured)
+        }
+
+        let v = encoderAttn.vProj(encoderHidden)
+            .reshaped([B, Tk, encoderAttn.numHeads, encoderAttn.headDim])
+            .transposed(0, 2, 1, 3)
+        let attn = MLXFast.scaledDotProductAttention(
+            queries: q,
+            keys: k,
+            values: v,
+            scale: encoderAttn.scaling,
+            mask: .none
+        )
+        let merged = attn.transposed(0, 2, 1, 3).reshaped([B, Tq, encoderAttn.embedDim])
+        h = residual + encoderAttn.outProj(merged)
+
+        residual = h
+        h = finalLayerNorm(h)
+        h = gelu(fc1(h))
+        h = fc2(h)
+        return (residual + h, captured)
+    }
 }
 
 final class WhisperDecoder: Module {
@@ -337,33 +407,94 @@ final class WhisperDecoder: Module {
     ) -> MLXArray {
         let Tnew = tokens.shape[1]
         let posIndices = MLXArray((startPosition ..< (startPosition + Tnew)).map { Int32($0) })
-        let positions = embedPositions(posIndices).expandedDimensions(axis: 0)
-
-        var h = embedTokens(tokens) + positions
+            .expandedDimensions(axis: 0)
 
         let selfMask: MLXFast.ScaledDotProductAttentionMaskMode
         if Tnew > 1 {
             let total = startPosition + Tnew
-            selfMask = .array(causalMask(Tnew: Tnew, Ttotal: total, dtype: h.dtype))
+            selfMask = .array(causalMask(Tnew: Tnew, Ttotal: total, dtype: encoderHidden.dtype))
         } else {
             selfMask = .none
         }
+
+        return self(
+            tokens: tokens,
+            positions: posIndices,
+            encoderHidden: encoderHidden,
+            selfMask: selfMask,
+            caches: &caches
+        )
+    }
+
+    /// Batched decoder step supporting per-slot position IDs (`[B, Tnew]` or `[1, Tnew]`)
+    /// and an explicit self-attention mask for left-padded heterogeneous prompts.
+    func callAsFunction(
+        tokens: MLXArray,
+        positions: MLXArray,
+        encoderHidden: MLXArray,
+        selfMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        maxCacheLength: Int? = nil,
+        caches: inout [WhisperLayerCache]
+    ) -> MLXArray {
+        var h = embedTokens(tokens) + embedPositions(positions)
+        let cacheLimit = maxCacheLength ?? config.maxTargetPositions
 
         for index in layers.indices {
             h = layers[index](
                 h,
                 encoderHidden: encoderHidden,
                 selfMask: selfMask,
-                maxCacheLength: config.maxTargetPositions,
+                maxCacheLength: cacheLimit,
                 cache: &caches[index]
             )
         }
         return layerNorm(h)
     }
 
-    private func causalMask(Tnew: Int, Ttotal: Int, dtype: DType) -> MLXArray {
+    /// Additive causal mask `[B, 1, maxLen, maxLen]` for left-padded batched prefill.
+    /// Padded query rows attend to themselves so softmax never produces NaN.
+    static func leftPaddedPrefillMask(padLengths: [Int], maxLen: Int, dtype: DType) -> MLXArray {
+        let batch = padLengths.count
+        var values = [Float](repeating: -1e9, count: batch * maxLen * maxLen)
+        for b in 0 ..< batch {
+            let pad = padLengths[b]
+            let batchBase = b * maxLen * maxLen
+            for q in 0 ..< maxLen {
+                let rowBase = batchBase + q * maxLen
+                if q < pad {
+                    values[rowBase + q] = 0.0
+                } else {
+                    for k in pad ... q {
+                        values[rowBase + k] = 0.0
+                    }
+                }
+            }
+        }
+        return MLXArray(values).reshaped([batch, 1, maxLen, maxLen]).asType(dtype)
+    }
+
+    /// Additive mask `[B, 1, 1, maxTotalLen]` hiding left-padded prefix keys during decode.
+    static func leftPaddedDecodeMask(
+        padLengths: [Int],
+        maxTotalLen: Int,
+        dtype: DType
+    ) -> MLXArray {
+        let batch = padLengths.count
+        var values = [Float](repeating: 0.0, count: batch * maxTotalLen)
+        for b in 0 ..< batch {
+            let pad = min(padLengths[b], maxTotalLen)
+            let base = b * maxTotalLen
+            for k in 0 ..< pad {
+                values[base + k] = -1e9
+            }
+        }
+        return MLXArray(values).reshaped([batch, 1, 1, maxTotalLen]).asType(dtype)
+    }
+
+    func causalMask(Tnew: Int, Ttotal: Int, dtype: DType) -> MLXArray {
         let startPosition = Ttotal - Tnew
-        let rows = MLXArray((0 ..< Tnew).map { Int32($0 + startPosition) }).expandedDimensions(axis: 1)
+        let rows = MLXArray((0 ..< Tnew).map { Int32($0 + startPosition) }).expandedDimensions(
+            axis: 1)
         let cols = MLXArray((0 ..< Ttotal).map(Int32.init)).expandedDimensions(axis: 0)
         let allowed = cols .<= rows
         let zero = MLXArray.zeros([Tnew, Ttotal], dtype: dtype)
@@ -373,6 +504,71 @@ final class WhisperDecoder: Module {
 
     func projectToVocab(_ hidden: MLXArray) -> MLXArray {
         embedTokens.asLinear(hidden)
+    }
+
+    /// One uncached full-sequence pass returning stacked pre-softmax cross-attention
+    /// `[alignmentHeads.count, T, min(E, contentFrames)]` (`Float32`) in `alignmentHeads` order.
+    func alignmentQK(
+        tokens: MLXArray,
+        encoderHidden: MLXArray,
+        alignmentHeads: [(layer: Int, head: Int)],
+        contentFrames: Int
+    ) -> MLXArray? {
+        let seqLen = tokens.shape[1]
+        let encoderFrames = encoderHidden.shape[1]
+        guard !alignmentHeads.isEmpty, seqLen > 0, seqLen <= config.maxTargetPositions,
+            contentFrames > 0, encoderFrames > 0
+        else {
+            return nil
+        }
+        var maxLayer = -1
+        var slotsByLayer: [Int: [(slot: Int, head: Int)]] = [:]
+        for (slot, pair) in alignmentHeads.enumerated() {
+            guard pair.layer >= 0, pair.layer < layers.count,
+                pair.head >= 0, pair.head < config.decoderAttentionHeads
+            else {
+                return nil
+            }
+            if pair.layer > maxLayer { maxLayer = pair.layer }
+            slotsByLayer[pair.layer, default: []].append((slot, pair.head))
+        }
+        guard maxLayer >= 0 else { return nil }
+
+        let posIndices = MLXArray((0 ..< seqLen).map(Int32.init))
+        let positions = embedPositions(posIndices).expandedDimensions(axis: 0)
+        var h = embedTokens(tokens) + positions
+
+        let selfMask: MLXFast.ScaledDotProductAttentionMaskMode =
+            seqLen > 1
+            ? .array(causalMask(Tnew: seqLen, Ttotal: seqLen, dtype: h.dtype))
+            : .none
+
+        var capturedSlots = [MLXArray?](repeating: nil, count: alignmentHeads.count)
+        for layerIndex in 0 ... maxLayer {
+            let selected = slotsByLayer[layerIndex] ?? []
+            let headIndices = selected.map(\.head)
+            let needNextHidden = layerIndex < maxLayer
+            let (nextHidden, captured) = layers[layerIndex].forwardCapturingCrossQK(
+                h,
+                encoderHidden: encoderHidden,
+                selfMask: selfMask,
+                selectedHeads: headIndices,
+                contentFrames: contentFrames,
+                computeHiddenOutput: needNextHidden
+            )
+            h = nextHidden
+            for ((slot, _), matrix) in zip(selected, captured) {
+                capturedSlots[slot] = matrix
+            }
+        }
+
+        var ordered: [MLXArray] = []
+        ordered.reserveCapacity(alignmentHeads.count)
+        for slot in capturedSlots {
+            guard let matrix = slot else { return nil }
+            ordered.append(matrix)
+        }
+        return MLX.stacked(ordered, axis: 0)
     }
 }
 

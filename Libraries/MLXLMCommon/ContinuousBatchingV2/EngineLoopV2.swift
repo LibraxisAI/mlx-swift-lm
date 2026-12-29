@@ -1070,6 +1070,20 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// from the old stream must never cancel the new generation.
     private var pendingCancels: [CBv2RequestID: UInt64] = [:]
     private var deadlineAdmissionOperations: [CBv2RequestID: CBv2FirstTokenDeadlineOperation] = [:]
+    private struct ExclusiveAccessWaiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<CBv2ExclusiveModelAccessLease, Error>
+    }
+
+    private var exclusiveAccessActive = false
+    private var exclusiveAccessClosed = false
+    private var exclusiveAccessToken: UInt64 = 0
+    private var nextExclusiveWaiterID: UInt64 = 1
+    private var exclusiveAccessWaiters: [ExclusiveAccessWaiter] = []
+    /// Engine-queue-confined fairness toggle: after releasing an exclusive
+    /// lease, let one CBv2 step run before granting the next waiter so a burst
+    /// of fallback requests cannot starve queued CBv2 traffic.
+    private var preferCBv2StepAfterExclusive = false
     private var stepStartedNanos: UInt64 = 0
     private var wedgeReported = false
     private var _healthy = true
@@ -1486,6 +1500,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                     return
                 }
                 draining = true
+                failPendingExclusiveAccessWaiters(
+                    CBv2ExclusiveModelAccessError.engineShuttingDown, closing: true)
                 // One read (per clock domain) for every waiting row the
                 // drain cancels.
                 let drainNanos = DispatchTime.now().uptimeNanoseconds
@@ -1520,6 +1536,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 guard
                     tracking.commitIfHealthy({
                         draining = true
+                        failPendingExclusiveAccessWaiters(
+                            CBv2ExclusiveModelAccessError.engineShuttingDown, closing: true)
                         let nanos = DispatchTime.now().uptimeNanoseconds
                         let now = config.clock.now()
                         for rec in scheduler.waiting {
@@ -1798,6 +1816,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                 pendingCancels[id] = generation
             }
         }
+        exclusiveAccessClosed = true
+        let cancelledExclusiveWaiters = exclusiveAccessWaiters
+        exclusiveAccessWaiters.removeAll()
         stateLock.unlock()
         for (_, stream) in liveStreams {
             stream.finish(
@@ -1807,6 +1828,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         for operation in deadlineOperations {
             operation.waiter.resume(returning: .capacityRejected)
+        }
+        for waiter in cancelledExclusiveWaiters {
+            waiter.continuation.resume(
+                throwing: CBv2ExclusiveModelAccessError.engineShuttingDown)
         }
     }
 
@@ -1819,6 +1844,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         attentionPacket = nil
         running = false
         draining = false
+        failPendingExclusiveAccessWaiters(
+            CBv2ExclusiveModelAccessError.engineShuttingDown, closing: true)
         stopWatchdog()
     }
 
@@ -1826,7 +1853,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// queue and calls this, so a drain with no scheduler work wakes promptly
     /// instead of waiting for another polling step.
     private func completeDrainIfReady() {
-        guard draining, !scheduler.hasWork, inFlight == nil,
+        guard draining, !isExclusiveAccessActive, !scheduler.hasWork, inFlight == nil,
             pendingDonationReleaseCount == 0, nativePrefixRetiredRows.isEmpty,
             buildingMiMoKeyRangeWork.isEmpty, pendingMiMoKeyRangeByRequest.isEmpty,
             nativePrefixReservations.isEmpty,
@@ -3109,16 +3136,206 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
     }
 
+    // MARK: Exclusive external model access
+
+    private var isExclusiveAccessActive: Bool {
+        stateLock.withLock { exclusiveAccessActive }
+    }
+
+    private var hasPendingExclusiveAccessWaiters: Bool {
+        stateLock.withLock { !exclusiveAccessWaiters.isEmpty }
+    }
+
+    /// Acquires exclusive ownership of the shared model weights and compiled
+    /// caches by quiescing `EngineLoopV2` between steps (breaking chained
+    /// decode, finalizing any in-flight step, and synchronizing Metal GPU/CPU
+    /// streams) without blocking `engineQueue`.
+    func acquireExclusiveModelAccess() async throws -> CBv2ExclusiveModelAccessLease {
+        try Task.checkCancellation()
+        let waiterID: UInt64 = stateLock.withLock {
+            let id = nextExclusiveWaiterID
+            nextExclusiveWaiterID &+= 1
+            return id
+        }
+        let lease = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<CBv2ExclusiveModelAccessLease, Error>) in
+                enum Action {
+                    case closed
+                    case cancelled
+                    case enqueued
+                }
+                let action: Action = stateLock.withLock {
+                    if exclusiveAccessClosed {
+                        return .closed
+                    }
+                    if Task.isCancelled {
+                        return .cancelled
+                    }
+                    exclusiveAccessWaiters.append(
+                        ExclusiveAccessWaiter(id: waiterID, continuation: continuation))
+                    return .enqueued
+                }
+                switch action {
+                case .closed:
+                    continuation.resume(
+                        throwing: CBv2ExclusiveModelAccessError.engineShuttingDown)
+                case .cancelled:
+                    continuation.resume(throwing: CancellationError())
+                case .enqueued:
+                    engineQueue.async { [weak self] in self?.engineStep() }
+                }
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<CBv2ExclusiveModelAccessLease, Error>? =
+                stateLock.withLock {
+                    guard let idx = exclusiveAccessWaiters.firstIndex(where: { $0.id == waiterID })
+                    else { return nil }
+                    return exclusiveAccessWaiters.remove(at: idx).continuation
+                }
+            cancelled?.resume(throwing: CancellationError())
+            if !isExclusiveAccessActive {
+                engineQueue.async { [weak self] in self?.engineStep() }
+            }
+        }
+        if Task.isCancelled {
+            lease.release()
+            throw CancellationError()
+        }
+        return lease
+    }
+
+    func beginRejectingExclusiveAccess() {
+        failPendingExclusiveAccessWaiters(
+            CBv2ExclusiveModelAccessError.engineShuttingDown, closing: true)
+    }
+
+    private func failPendingExclusiveAccessWaiters(_ error: Error, closing: Bool) {
+        let waiters: [ExclusiveAccessWaiter] = stateLock.withLock {
+            if closing {
+                exclusiveAccessClosed = true
+            }
+            let pending = exclusiveAccessWaiters
+            exclusiveAccessWaiters.removeAll()
+            return pending
+        }
+        for waiter in waiters {
+            waiter.continuation.resume(throwing: error)
+        }
+    }
+
+    private func releaseExclusiveModelAccess(token: UInt64) {
+        let didRelease: Bool = stateLock.withLock {
+            guard exclusiveAccessActive, exclusiveAccessToken == token else { return false }
+            exclusiveAccessActive = false
+            return true
+        }
+        guard didRelease else { return }
+        engineQueue.async { [weak self] in self?.engineStep() }
+    }
+
+    /// Engine-queue-only quiesce and handoff. Returns `true` when a lease was
+    /// granted and the loop must pause until `releaseExclusiveModelAccess`.
+    private func quiesceAndGrantExclusiveAccessIfRequested() -> Bool {
+        guard !draining else { return false }
+        let pending: Bool = stateLock.withLock {
+            !exclusiveAccessActive && !exclusiveAccessClosed && !exclusiveAccessWaiters.isEmpty
+        }
+        guard pending else {
+            preferCBv2StepAfterExclusive = false
+            return false
+        }
+        if preferCBv2StepAfterExclusive {
+            preferCBv2StepAfterExclusive = false
+            if scheduler.hasWork || inFlight != nil {
+                return false
+            }
+        }
+        let stepNow = config.clock.now()
+        var nativeCommitHeld = false
+        func releaseNativeCommit() {
+            if nativeCommitHeld {
+                nativeShutdownState?.endCommit()
+                nativeCommitHeld = false
+            }
+        }
+        func acquireNativeCommit() -> Bool {
+            if let tracking = nativeShutdownState {
+                guard tracking.beginCommit() else { return false }
+                nativeCommitHeld = true
+            }
+            return true
+        }
+        markStepStarted()
+        if let previous = inFlight {
+            inFlight = nil
+            finalize(previous, now: stepNow)
+            if !leasePreemptionsPendingFinalize.isEmpty {
+                guard acquireNativeCommit() else {
+                    markStepEnded()
+                    return false
+                }
+                for id in leasePreemptionsPendingFinalize {
+                    resetResidentPrefixPublication(id)
+                    if var lease = leasesByID[id] {
+                        lease.markPreempted(now: stepNow)
+                        leasesByID[id] = lease
+                    }
+                }
+                leasePreemptionsPendingFinalize.removeAll(keepingCapacity: true)
+                releaseNativeCommit()
+            }
+        }
+        guard nativeShutdownState?.mayExecute != false else {
+            markStepEnded()
+            return false
+        }
+        // Drain any lazy Metal/CPU work queued by CBv2 before handing the model
+        // to the fallback engine.
+        Stream.gpu.synchronize()
+        Stream.cpu.synchronize()
+        if acquireNativeCommit() {
+            publishGauges()
+            releaseNativeCommit()
+        }
+        let granted: (waiter: ExclusiveAccessWaiter, token: UInt64)? = stateLock.withLock {
+            guard !exclusiveAccessActive, !exclusiveAccessClosed,
+                !exclusiveAccessWaiters.isEmpty
+            else { return nil }
+            exclusiveAccessActive = true
+            exclusiveAccessToken &+= 1
+            let waiter = exclusiveAccessWaiters.removeFirst()
+            return (waiter, exclusiveAccessToken)
+        }
+        markStepEnded()
+        guard let granted else {
+            return false
+        }
+        preferCBv2StepAfterExclusive = true
+        let token = granted.token
+        let lease = CBv2ExclusiveModelAccessLease { [weak self] in
+            self?.releaseExclusiveModelAccess(token: token)
+        }
+        granted.waiter.continuation.resume(returning: lease)
+        return true
+    }
+
     // MARK: The step loop
 
     private func engineStep() {
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
+        if isExclusiveAccessActive {
+            return
+        }
         if let suspendedAt = suspendStepExecutionAtCountForTesting,
             stepCount >= suspendedAt
         {
             scheduleIdleRecheck()
+            return
+        }
+        if quiesceAndGrantExclusiveAccessIfRequested() {
             return
         }
         let stepStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
@@ -3385,7 +3602,11 @@ public final class EngineLoopV2: @unchecked Sendable {
         handlePreemptions(plan.preemptions, now: stepNow)
         guard !plan.assignments.isEmpty else {
             publishGauges()
-            scheduleIdleRecheck()
+            if hasPendingExclusiveAccessWaiters {
+                scheduleNextStep()
+            } else {
+                scheduleIdleRecheck()
+            }
             return
         }
         // First engine work for any newly-admitted row ends its admission lease
@@ -7378,6 +7599,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 pendingCancels[id] = generation
             }
         }
+        let cancelledExclusiveWaiters = exclusiveAccessWaiters
+        exclusiveAccessWaiters.removeAll()
         stateLock.unlock()
 
         // Signal BEFORE erroring the streams: a consumer woken by the
@@ -7394,6 +7617,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         for operation in deadlineOperations {
             operation.waiter.resume(returning: .capacityRejected)
+        }
+        for waiter in cancelledExclusiveWaiters {
+            waiter.continuation.resume(
+                throwing: CBv2ExclusiveModelAccessError.engineUnhealthy)
         }
     }
 }

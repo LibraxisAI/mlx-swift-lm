@@ -279,6 +279,10 @@ public final class GrammarConstraint: @unchecked Sendable {
     ///     grammar admits any whitespace between JSON tokens. When `false`,
     ///     separators are fixed (`", "` and `": "`) and no other whitespace
     ///     is allowed, so the output is single-line JSON.
+    ///   - maxWhitespaceCount: Optional cap on consecutive whitespace
+    ///     characters when `anyWhitespace` is `true`. Values `> 0` pass
+    ///     `max_whitespace_cnt` through `xg_compile_json_schema_with_options`;
+    ///     `nil` or values `<= 0` leave whitespace unbounded.
     ///   - fastForward: When `true`, `commitToken` emits the tokens
     ///     produced by xgrammar's `FindJumpForwardString` on every
     ///     successful commit (requires `hostTokenizer`). Defaults to
@@ -292,6 +296,7 @@ public final class GrammarConstraint: @unchecked Sendable {
         tokenizer: GrammarTokenizer,
         jsonSchema: String,
         anyWhitespace: Bool = true,
+        maxWhitespaceCount: Int? = nil,
         fastForward: Bool = false,
         hostTokenizer: (any Tokenizer)? = nil
     ) throws {
@@ -311,16 +316,24 @@ public final class GrammarConstraint: @unchecked Sendable {
             )
         }
 
+        let boundedMaxWhitespace: Int32? = maxWhitespaceCount.flatMap { limit in
+            limit > 0 ? Int32(clamping: limit) : nil
+        }
         var compiledPtr: OpaquePointer?
         let compileStatus = jsonSchema.withCString { schemaPtr in
-            xg_compile_json_schema_with_whitespace(
+            if let limit = boundedMaxWhitespace {
+                return xg_compile_json_schema_with_options(
+                    compilerHandle, schemaPtr, anyWhitespace ? 1 : 0, limit, &compiledPtr)
+            }
+            return xg_compile_json_schema_with_whitespace(
                 compilerHandle, schemaPtr, anyWhitespace ? 1 : 0, &compiledPtr)
         }
         guard compileStatus == XG_OK, let compiledHandle = compiledPtr else {
             xg_grammar_compiler_free(compilerHandle)
-            let message = Self.captureShimError(
-                status: compileStatus, fallback: "xg_compile_json_schema_with_whitespace"
-            )
+            let fallback = boundedMaxWhitespace != nil
+                ? "xg_compile_json_schema_with_options"
+                : "xg_compile_json_schema_with_whitespace"
+            let message = Self.captureShimError(status: compileStatus, fallback: fallback)
             // Discriminate user-schema errors from generic compile
             // failures. xgrammar's typed exceptions map 1:1 to
             // XG_ERR_INVALID_JSON{,_SCHEMA}; both indicate bad input

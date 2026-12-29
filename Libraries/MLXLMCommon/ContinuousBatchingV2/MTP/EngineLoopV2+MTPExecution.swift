@@ -467,6 +467,12 @@ extension EngineLoopV2 {
                 }
                 let positions = rec.request.positionState?.promptSlice(
                     row.start ..< row.start + row.count)
+                let deferredFills = CBv2DeferredHostFill.hasOpenScope
+                    ? nil : CBv2DeferredHostFill.open()
+                defer {
+                    deferredFills?.close()
+                    deferredFills?.run()
+                }
                 let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: positions) {
                     try checkedModelForward(phase: .prefill) {
                         recurrentModel.forwardWithHiddenForPrefill(

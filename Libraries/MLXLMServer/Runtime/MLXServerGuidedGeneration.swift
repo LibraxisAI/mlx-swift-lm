@@ -7,6 +7,11 @@ import MLXLMCommon
 
 /// Caches grammar templates for the loaded model. Each request owns its matcher.
 actor MLXServerGuidedGeneration {
+    /// Caps consecutive JSON whitespace characters in XGrammar's FSM so
+    /// pretty-printed multiline output works while CBv2 cannot enter an
+    /// unbounded whitespace loop.
+    static let defaultMaxWhitespaceCount = 32
+
     struct RequestGrammar: Sendable {
         let matcher: GrammarConstraint
         let vocabSize: Int
@@ -33,14 +38,9 @@ actor MLXServerGuidedGeneration {
             throw MLXOpenAIServiceError.invalidResponseFormatOutput(
                 "Structured output requires a tokenizer with an end-of-sequence token")
         }
-        var declaredStops = Set<Int>([eos])
-        declaredStops.formUnion(configuration.eosTokenIds)
-        for token in configuration.extraEOSTokens {
-            if let id = hostTokenizer.convertTokenToId(token) {
-                declaredStops.insert(id)
-            }
-        }
-        let sortedStops = declaredStops.sorted()
+        let sortedStops = MLXCBv2ServerEngine.resolvedStopTokens(
+            tokenizer: hostTokenizer, configuration: configuration
+        ).sorted()
         let identity = TokenizerIdentity(
             directory: try? configuration.tokenizerDirectory, modelName: configuration.name,
             eos: eos, stopTokenIds: sortedStops)
@@ -74,7 +74,8 @@ actor MLXServerGuidedGeneration {
         let template: GrammarConstraint
         do {
             template = try GrammarConstraint(
-                tokenizer: grammarTokenizer, jsonSchema: source, anyWhitespace: false)
+                tokenizer: grammarTokenizer, jsonSchema: source,
+                anyWhitespace: true, maxWhitespaceCount: Self.defaultMaxWhitespaceCount)
         } catch GrammarError.invalidJSONSchema {
             throw MLXOpenAIServiceError.invalidResponseFormatOutput("Invalid JSON schema")
         }
