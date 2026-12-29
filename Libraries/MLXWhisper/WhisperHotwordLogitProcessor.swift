@@ -8,11 +8,20 @@ import Accelerate
 ///
 /// Multi-token terms use front-loaded potential `boost * sqrt(d / L)` with a
 /// conservative cap (`0.55 * boost`) on short/ambiguous incomplete prefixes,
-/// smart first-letter capitalization for lowercase entries, and a flat-top
-/// tapered acoustic deficit gate against the max finite logit (including
-/// `<|endoftext|>` and timestamps). Control/timestamp tokens at or above
+/// smart first-letter capitalization for lowercase entries, and a 3-tier
+/// flat-top tapered acoustic deficit gate against the max finite logit
+/// (`shortRoot` 1.0/1.8, `root` 1.5/2.5, `continuation` 2.1/3.5). If the
+/// greedy argmax token is a control/timestamp token (`>= textLimit`), the
+/// step is returned untouched. Boosted non-top candidates are clamped to
+/// `maxLogit + maxNonTopOvershoot`. Control/timestamp tokens at or above
 /// `textLimit` and non-finite logits are never modified.
 public struct WhisperHotwordLogitProcessor: Sendable {
+    enum GateTier: Sendable, Equatable {
+        case shortRoot
+        case root
+        case continuation
+    }
+
     private struct Edge: Sendable {
         let token: Int
         let child: Int
@@ -22,11 +31,14 @@ public struct WhisperHotwordLogitProcessor: Sendable {
         let edgeStart: Int
         let edgeEnd: Int
         let potential: Float
+        let tier: GateTier
     }
 
     private struct BuildNode {
         var children: [Int: Int] = [:]
         var potential: Float = 0
+        var hasShortRoot = false
+        var hasRegularRoot = false
     }
 
     private static let maxTermTokens = 16
@@ -34,11 +46,13 @@ public struct WhisperHotwordLogitProcessor: Sendable {
     private static let segmentRoot = 1
 
     static let shortPrefixCapFactor: Float = 0.55
-    static let rootAcousticMargin: Float = 2.5
+    static let shortRootAcousticFullCutoff: Float = 1.0
+    static let shortRootAcousticMargin: Float = 1.8
     static let rootAcousticFullCutoff: Float = 1.5
-    static let continuationAcousticMargin: Float = 3.5
+    static let rootAcousticMargin: Float = 2.5
     static let continuationAcousticFullCutoff: Float = 2.1
-    static let maxNonTopOvershoot: Float = 1.5
+    static let continuationAcousticMargin: Float = 3.5
+    static let maxNonTopOvershoot: Float = 0.75
 
     private let nodes: [Node]
     private let edges: [Edge]
@@ -139,6 +153,13 @@ public struct WhisperHotwordLogitProcessor: Sendable {
                     index + 1 < length
                     && index < decodedPrefixes.count
                     && Self.isShortAmbiguousPrefix(decodedPrefixes[index], stepIndex: index)
+                if index == 0 {
+                    if isShortPrefix {
+                        buildNodes[nextIndex].hasShortRoot = true
+                    } else {
+                        buildNodes[nextIndex].hasRegularRoot = true
+                    }
+                }
                 let potential = Self.nodePotential(
                     step: index + 1,
                     length: length,
@@ -182,15 +203,30 @@ public struct WhisperHotwordLogitProcessor: Sendable {
         flatEdges.reserveCapacity(totalEdges)
         var flatNodes: [Node] = []
         flatNodes.reserveCapacity(buildNodes.count)
-        for node in buildNodes {
+        for (nodeIndex, node) in buildNodes.enumerated() {
             let start = flatEdges.count
             if !node.children.isEmpty {
                 for (token, child) in node.children.sorted(by: { $0.key < $1.key }) {
                     flatEdges.append(Edge(token: token, child: child))
                 }
             }
+            let tier: GateTier
+            if nodeIndex < 2 {
+                tier = .root
+            } else if node.hasShortRoot && !node.hasRegularRoot {
+                tier = .shortRoot
+            } else if node.hasRegularRoot {
+                tier = .root
+            } else {
+                tier = .continuation
+            }
             flatNodes.append(
-                Node(edgeStart: start, edgeEnd: flatEdges.count, potential: node.potential)
+                Node(
+                    edgeStart: start,
+                    edgeEnd: flatEdges.count,
+                    potential: node.potential,
+                    tier: tier
+                )
             )
         }
 
@@ -201,18 +237,19 @@ public struct WhisperHotwordLogitProcessor: Sendable {
     }
 
     static func caseVariants(for term: String) -> [String] {
-        guard let first = term.first, first.isLowercase else {
-            return [term]
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, first.isLowercase else {
+            return trimmed.isEmpty ? [] : [trimmed]
         }
         // Keep mixed-case/camelCase terms (e.g. "pH", "mRNA", "iPhone") untouched.
-        if term.dropFirst().contains(where: { $0.isUppercase }) {
-            return [term]
+        if trimmed.dropFirst().contains(where: { $0.isUppercase }) {
+            return [trimmed]
         }
-        let capitalized = String(first).uppercased() + String(term.dropFirst())
-        if capitalized == term {
-            return [term]
+        let capitalized = String(first).uppercased() + String(trimmed.dropFirst())
+        if capitalized == trimmed {
+            return [trimmed]
         }
-        return [term, capitalized]
+        return [trimmed, capitalized]
     }
 
     static func isShortAmbiguousPrefix(_ decodedPrefix: String, stepIndex: Int) -> Bool {
@@ -249,12 +286,22 @@ public struct WhisperHotwordLogitProcessor: Sendable {
         return min(boost, potential)
     }
 
-    static func acousticGate(deficit: Float, isContinuation: Bool) -> Float {
+    static func acousticGate(deficit: Float, tier: GateTier) -> Float {
         guard deficit.isFinite else { return 0 }
         let clampedDeficit = max(0, deficit)
-        let margin = isContinuation ? continuationAcousticMargin : rootAcousticMargin
-        let fullCutoff =
-            isContinuation ? continuationAcousticFullCutoff : rootAcousticFullCutoff
+        let fullCutoff: Float
+        let margin: Float
+        switch tier {
+        case .shortRoot:
+            fullCutoff = shortRootAcousticFullCutoff
+            margin = shortRootAcousticMargin
+        case .root:
+            fullCutoff = rootAcousticFullCutoff
+            margin = rootAcousticMargin
+        case .continuation:
+            fullCutoff = continuationAcousticFullCutoff
+            margin = continuationAcousticMargin
+        }
         if clampedDeficit <= fullCutoff {
             return 1
         }
@@ -264,24 +311,32 @@ public struct WhisperHotwordLogitProcessor: Sendable {
         return (margin - clampedDeficit) / (margin - fullCutoff)
     }
 
-    private static func maxFiniteLogit(in logits: [Float]) -> Float {
+    private static func maxFiniteLogitAndIndex(in logits: [Float]) -> (value: Float, index: Int) {
         let length = logits.count
-        guard length > 0 else { return -.infinity }
+        guard length > 0 else { return (-.infinity, 0) }
         #if canImport(Accelerate)
         var maxVal: Float = -.infinity
+        var maxIdx: vDSP_Length = 0
         logits.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
-            vDSP_maxv(base, 1, &maxVal, vDSP_Length(length))
+            vDSP_maxvi(base, 1, &maxVal, &maxIdx, vDSP_Length(length))
         }
-        if maxVal.isFinite {
-            return maxVal
+        if maxVal.isFinite, let idx = Int(exactly: maxIdx), idx >= 0, idx < length,
+            logits[idx] == maxVal
+        {
+            return (maxVal, idx)
         }
         #endif
-        var fallback: Float = -.infinity
-        for value in logits where value.isFinite && value > fallback {
-            fallback = value
+        var bestVal: Float = -.infinity
+        var bestIdx = 0
+        for idx in 0 ..< length {
+            let value = logits[idx]
+            if value.isFinite && value > bestVal {
+                bestVal = value
+                bestIdx = idx
+            }
         }
-        return fallback
+        return (bestVal, bestIdx)
     }
 
     private func child(of nodeIndex: Int, token: Int) -> Int? {
@@ -325,8 +380,9 @@ public struct WhisperHotwordLogitProcessor: Sendable {
     public func apply(generated: [Int], logits: inout [Float]) {
         let vocabCount = logits.count
         guard vocabCount > 0 else { return }
-        let maxLogit = Self.maxFiniteLogit(in: logits)
-        guard maxLogit.isFinite else { return }
+        let (maxLogit, argmax) = Self.maxFiniteLogitAndIndex(in: logits)
+        // Earliest max wins ties, matching greedy decoding; skip step when control token leads.
+        guard maxLogit.isFinite, argmax < textLimit else { return }
 
         let effectiveLimit = min(textLimit, vocabCount)
         let runStart: Int
@@ -378,13 +434,12 @@ public struct WhisperHotwordLogitProcessor: Sendable {
                 guard token >= 0, token < effectiveLimit else { continue }
                 let rawLogit = logits[token]
                 guard rawLogit.isFinite else { continue }
+                let childNode = nodes[edge.child]
                 let deficit = max(0, maxLogit - rawLogit)
-                let gate = Self.acousticGate(deficit: deficit, isContinuation: isContinuation)
+                let tier: GateTier = isContinuation ? .continuation : childNode.tier
+                let gate = Self.acousticGate(deficit: deficit, tier: tier)
                 guard gate > 0 else { continue }
-                var bonus = nodes[edge.child].potential * gate
-                if deficit > 0 {
-                    bonus = min(bonus, deficit + Self.maxNonTopOvershoot)
-                }
+                let bonus = childNode.potential * gate
                 guard bonus.isFinite, bonus > 0 else { continue }
                 record(token: token, bonus: bonus)
             }
@@ -411,16 +466,25 @@ public struct WhisperHotwordLogitProcessor: Sendable {
             }
         }
 
+        let maxAllowed = maxLogit + Self.maxNonTopOvershoot
+        func applyBonus(token: Int, bonus: Float) {
+            let rawLogit = logits[token]
+            let biased = rawLogit < maxLogit ? min(rawLogit + bonus, maxAllowed) : rawLogit + bonus
+            if biased.isFinite, biased > rawLogit {
+                logits[token] = biased
+            }
+        }
+
         if let overflow {
             for (token, bonus) in overflow {
-                logits[token] += bonus
+                applyBonus(token: token, bonus: bonus)
             }
         } else {
             if firstToken >= 0 {
-                logits[firstToken] += firstBonus
+                applyBonus(token: firstToken, bonus: firstBonus)
             }
             if secondToken >= 0 {
-                logits[secondToken] += secondBonus
+                applyBonus(token: secondToken, bonus: secondBonus)
             }
         }
     }
