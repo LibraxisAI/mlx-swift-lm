@@ -841,7 +841,7 @@ extension KernelTests {
             harness.tracker.releaseCBv2Hold()
 
             let cbv2Text = try await withTimeout(seconds: 10) { try await cbv2Task.value }
-            let outcome = try await withTimeout(seconds: 10) { await fallbackTask.value }
+            let outcome = try await withTimeout(seconds: 10) { try await fallbackTask.value }
             #expect(cbv2Text == "cccc")
             #expect(fallbackTask.isCancelled)
             #expect(outcome.text.count < 24)
@@ -877,7 +877,7 @@ extension KernelTests {
             try await Task.sleep(for: .milliseconds(40))
             harness.tracker.releaseFallbackHold()
 
-            let outcome = try await withTimeout(seconds: 10) { await fallbackTask.value }
+            let outcome = try await withTimeout(seconds: 10) { try await fallbackTask.value }
             try await withTimeout(seconds: 10) { await shutdownTask.value }
 
             #expect(outcome.error as? CBv2ExclusiveModelAccessError == .engineShuttingDown)
@@ -913,7 +913,7 @@ extension KernelTests {
             #expect(harness.tracker.waitUntilCBv2Held())
 
             // Watchdog fires while CBv2 is wedged and fallback waits to re-acquire.
-            let outcome = try await withTimeout(seconds: 5) { await fallbackTask.value }
+            let outcome = try await withTimeout(seconds: 5) { try await fallbackTask.value }
             #expect(outcome.error as? CBv2ExclusiveModelAccessError == .engineUnhealthy)
             #expect(!outcome.stopReasons.contains("stop"))
             #expect(!outcome.stopReasons.contains("length"))
@@ -925,7 +925,7 @@ extension KernelTests {
             }
 
             harness.tracker.releaseCBv2Hold()
-            _ = try await withTimeout(seconds: 5) { await cbv2Task.value }
+            _ = try await withTimeout(seconds: 5) { try await cbv2Task.value }
             try await withTimeout(seconds: 5) { await harness.engine.shutdown() }
         }
 
