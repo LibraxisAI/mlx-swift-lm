@@ -220,6 +220,9 @@ public final class Mistral5TextInnerModel: Module {
 
     /// Embeds tokens and copies them into every residual stream: `[B, L, residuals, D]`.
     func embedStreams(_ inputs: MLXArray) -> MLXArray {
+        precondition(
+            inputs.ndim == 2,
+            "Mistral5TextModel expects 2D [batch, seq] tokens, got shape \(inputs.shape)")
         let x = embedTokens(inputs)
         return broadcast(
             x[.ellipsis, .newAxis, 0...], to: [x.dim(0), x.dim(1), numResiduals, x.dim(2)])

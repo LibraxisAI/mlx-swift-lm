@@ -59,7 +59,8 @@ private func tinyMistral5ServerConfigJSON(topk: Int = 8, vocabSize: Int = 128) -
     return Data(json.utf8)
 }
 
-private func makeTinyServerMistral5(topk: Int = 8, seed: UInt64 = 5500) throws -> Mistral5TextModel {
+private func makeTinyServerMistral5(topk: Int = 8, seed: UInt64 = 5500) throws -> Mistral5TextModel
+{
     let config = try Mistral5TextConfiguration.fromConsolidated(
         paramsData: tinyMistral5ServerConfigJSON(topk: topk))
     MLXRandom.seed(seed)
@@ -111,7 +112,7 @@ private struct Mistral5TestProcessor: UserInputProcessor {
         }
         let tokens = try Mistral5TestTokenizer().applyChatTemplate(
             messages: messages, tools: nil, additionalContext: nil)
-        return LMInput(tokens: MLXArray(tokens.map(Int32.init)).reshaped([1, tokens.count]))
+        return LMInput(tokens: MLXArray(tokens.map(Int32.init)))
     }
 }
 
@@ -193,7 +194,9 @@ private func collectCompletion(
 @Suite("Mistral 5 Server Wiring & [THINK] Parser")
 struct Mistral5ServerTests {
 
-    @Test("§2.1 MLXCBv2ServerEngine enables batching for Mistral5TextModel and serves concurrent streams")
+    @Test(
+        "§2.1 MLXCBv2ServerEngine enables batching for Mistral5TextModel and serves concurrent streams"
+    )
     func cbv2ServerEngineConcurrentCompletions() async throws {
         let model = try makeTinyServerMistral5(topk: 8, seed: 6101)
         let fallback = makeContainerEngine(model: model)
@@ -227,7 +230,9 @@ struct Mistral5ServerTests {
         }
     }
 
-    @Test("§2.2 ReasoningParser(format: .mistral5) handles standard, unclosed, orphan, and [TOOL_CALLS] cases")
+    @Test(
+        "§2.2 ReasoningParser(format: .mistral5) handles standard, unclosed, orphan, and [TOOL_CALLS] cases"
+    )
     func nonStreamingMistral5ReasoningParser() {
         let parser = ReasoningParser(format: .mistral5)
 
@@ -260,69 +265,80 @@ struct Mistral5ServerTests {
         #expect(orphanAfterTool.content == "plain text [TOOL_CALLS]args [/THINK]")
     }
 
-    @Test("§2.3 StreamingReasoningParser(format: .mistral5) matches non-streaming across 1-byte and awkward splits")
+    @Test(
+        "§2.3 StreamingReasoningParser(format: .mistral5) matches non-streaming across 1-byte and awkward splits"
+    )
     func streamingMistral5ReasoningParser() {
-        let cases: [(name: String, input: String, awkward: [String], reasoning: String?, content: String)] = [
-            (
-                "standard",
-                "[THINK]plan[/THINK]answer",
-                ["[TH", "INK]", "pl", "an", "[/TH", "INK]", "ans", "wer"],
-                "plan",
-                "answer"
-            ),
-            (
-                "unclosed",
-                "[THINK]cut off",
-                ["[TH", "INK]", "cut ", "off"],
-                "cut off",
-                ""
-            ),
-            (
-                "implicit_tool",
-                "[THINK]plan[TOOL_CALLS][{\"name\":\"f\"}]",
-                ["[TH", "INK]", "plan", "[TOOL_", "CALLS]", "[{\"name\":\"f\"}]"],
-                "plan",
-                "[TOOL_CALLS][{\"name\":\"f\"}]"
-            ),
-            (
-                "orphaned",
-                "primed[/THINK]answer",
-                ["pri", "med", "[/TH", "INK]", "answer"],
-                "primed",
-                "answer"
-            ),
-            (
-                "orphan_then_open",
-                "primed[/THINK]a[THINK]b[/THINK]c",
-                ["primed", "[/TH", "INK]", "a", "[TH", "INK]", "b", "[/TH", "INK]", "c"],
-                "primedb",
-                "ac"
-            ),
-            (
-                "bare_tool",
-                "plain text [TOOL_CALLS][{\"name\":\"f\"}]",
-                ["plain text ", "[TOOL_", "CALLS]", "[{\"name\":\"f\"}]"],
-                nil,
-                "plain text [TOOL_CALLS][{\"name\":\"f\"}]"
-            ),
-            (
-                "orphan_after_tool",
-                "plain text [TOOL_CALLS]args [/THINK]",
-                ["plain text ", "[TOOL_", "CALLS]", "args ", "[/TH", "INK]"],
-                nil,
-                "plain text [TOOL_CALLS]args [/THINK]"
-            ),
-        ]
+        let cases:
+            [(name: String, input: String, awkward: [String], reasoning: String?, content: String)] =
+                [
+                    (
+                        "standard",
+                        "[THINK]plan[/THINK]answer",
+                        ["[TH", "INK]", "pl", "an", "[/TH", "INK]", "ans", "wer"],
+                        "plan",
+                        "answer"
+                    ),
+                    (
+                        "unclosed",
+                        "[THINK]cut off",
+                        ["[TH", "INK]", "cut ", "off"],
+                        "cut off",
+                        ""
+                    ),
+                    (
+                        "implicit_tool",
+                        "[THINK]plan[TOOL_CALLS][{\"name\":\"f\"}]",
+                        ["[TH", "INK]", "plan", "[TOOL_", "CALLS]", "[{\"name\":\"f\"}]"],
+                        "plan",
+                        "[TOOL_CALLS][{\"name\":\"f\"}]"
+                    ),
+                    (
+                        "orphaned",
+                        "primed[/THINK]answer",
+                        ["pri", "med", "[/TH", "INK]", "answer"],
+                        "primed",
+                        "answer"
+                    ),
+                    (
+                        "orphan_then_open",
+                        "primed[/THINK]a[THINK]b[/THINK]c",
+                        ["primed", "[/TH", "INK]", "a", "[TH", "INK]", "b", "[/TH", "INK]", "c"],
+                        "primedb",
+                        "ac"
+                    ),
+                    (
+                        "bare_tool",
+                        "plain text [TOOL_CALLS][{\"name\":\"f\"}]",
+                        ["plain text ", "[TOOL_", "CALLS]", "[{\"name\":\"f\"}]"],
+                        nil,
+                        "plain text [TOOL_CALLS][{\"name\":\"f\"}]"
+                    ),
+                    (
+                        "orphan_after_tool",
+                        "plain text [TOOL_CALLS]args [/THINK]",
+                        ["plain text ", "[TOOL_", "CALLS]", "args ", "[/TH", "INK]"],
+                        nil,
+                        "plain text [TOOL_CALLS]args [/THINK]"
+                    ),
+                ]
 
         for testCase in cases {
             let oneByteChunks = testCase.input.map(String.init)
             let byOne = collectStreaming(format: .mistral5, chunks: oneByteChunks)
-            #expect(byOne.reasoning == testCase.reasoning, "1-byte reasoning mismatch for \(testCase.name)")
-            #expect(byOne.content == testCase.content, "1-byte content mismatch for \(testCase.name)")
+            #expect(
+                byOne.reasoning == testCase.reasoning,
+                "1-byte reasoning mismatch for \(testCase.name)")
+            #expect(
+                byOne.content == testCase.content, "1-byte content mismatch for \(testCase.name)")
 
             let awkwardResult = collectStreaming(format: .mistral5, chunks: testCase.awkward)
-            #expect(awkwardResult.reasoning == testCase.reasoning, "awkward reasoning mismatch for \(testCase.name)")
-            #expect(awkwardResult.content == testCase.content, "awkward content mismatch for \(testCase.name)")
+            #expect(
+                awkwardResult.reasoning == testCase.reasoning,
+                "awkward reasoning mismatch for \(testCase.name)")
+            #expect(
+                awkwardResult.content == testCase.content,
+                "awkward content mismatch for \(testCase.name)")
         }
     }
 
@@ -368,7 +384,7 @@ struct Mistral5ServerTests {
         // Direct chunked prepare exercising stepSize = 8 on lengths 20 (tail > 0) and 17 (tail == 1).
         for length in [20, 17] {
             let cache = try model.newCache(parameters: nil)
-            let tokens = MLXArray((0 ..< length).map { Int32($0 % 128) }).reshaped([1, length])
+            let tokens = MLXArray((0 ..< length).map { Int32($0 % 128) })
             let result = try model.prepare(
                 LMInput(tokens: tokens),
                 cache: cache,
@@ -416,7 +432,9 @@ struct Mistral5ServerTests {
         }
     }
 
-    @Test("§2.6 Sparse L > topk works on both standalone MLXModelContainerEngine and CBv2 multi-stream")
+    @Test(
+        "§2.6 Sparse L > topk works on both standalone MLXModelContainerEngine and CBv2 multi-stream"
+    )
     func sparseAboveTopKStandaloneAndCBv2() async throws {
         let model = try makeTinyServerMistral5(topk: 8, seed: 6106)
         let promptText = String(repeating: "P", count: 24)  // L = 24 > topk = 8

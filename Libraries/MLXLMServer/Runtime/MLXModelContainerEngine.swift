@@ -577,7 +577,7 @@ public struct MLXModelContainerEngine: MLXServerEngine {
                             let batch =
                                 remaining.tokens.ndim == 1
                                 ? remaining[.newAxis, 0...] : remaining
-                            let totalRemaining = batch.tokens.size
+                            let totalRemaining = batch.tokens.dim(-1)
                             let chunked = try parameters.prefill.forEachChunk(
                                 total: totalRemaining, reserving: 1
                             ) { range in

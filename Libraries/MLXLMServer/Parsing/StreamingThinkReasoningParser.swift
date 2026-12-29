@@ -75,11 +75,11 @@ struct StreamingThinkReasoningParser: Sendable {
                 }
             case .reasoning:
                 if let end = firstRange(
-                    ofAny: reasoningEnds, in: buffer, range: buffer.startIndex..<buffer.endIndex)
+                    ofAny: reasoningEnds, in: buffer, range: buffer.startIndex ..< buffer.endIndex)
                 {
                     appendReasoning(String(buffer[..<end.lowerBound]), to: &output)
                     let contentStart = buffer[end] == closing ? end.upperBound : end.lowerBound
-                    buffer.removeSubrange(buffer.startIndex..<contentStart)
+                    buffer.removeSubrange(buffer.startIndex ..< contentStart)
                     state = .content
                 } else {
                     let reasoning = consumeSafePrefix(
@@ -93,7 +93,7 @@ struct StreamingThinkReasoningParser: Sendable {
             case .content:
                 if let open = buffer.range(of: opening) {
                     appendContent(String(buffer[..<open.lowerBound]), to: &output)
-                    buffer.removeSubrange(buffer.startIndex..<open.upperBound)
+                    buffer.removeSubrange(buffer.startIndex ..< open.upperBound)
                     state = .reasoning
                 } else {
                     let content = consumeSafePrefix(

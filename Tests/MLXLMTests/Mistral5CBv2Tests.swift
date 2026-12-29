@@ -117,9 +117,9 @@ private func runSoloGreedy(
             promptTokens: prompt,
             sampling: CBv2SamplingParams(temperature: 0),
             maxTokens: maxTokens))
-    let result = await cbv2SchedCollect(stream)
+    let result = try await cbv2CollectFinished(
+        stream, label: "solo(len=\(prompt.count))", expectedTokens: maxTokens)
     await engine.shutdown()
-    #expect(result.finishReason == .length)
     return result.tokens
 }
 
@@ -132,8 +132,10 @@ private func assertClose(
     sourceLocation: SourceLocation = #_sourceLocation
 ) {
     let diff = max(abs(a.asType(.float32) - b.asType(.float32))).item(Float.self)
-    let ok = MLX.allClose(a.asType(.float32), b.asType(.float32), rtol: Double(rtol), atol: Double(atol))
-        .item(Bool.self)
+    let ok = MLX.allClose(
+        a.asType(.float32), b.asType(.float32), rtol: Double(rtol), atol: Double(atol)
+    )
+    .item(Bool.self)
     #expect(
         ok,
         "Arrays not close (maxAbsDiff=\(diff), rtol=\(rtol), atol=\(atol))",
@@ -239,7 +241,8 @@ struct Mistral5CBv2Tests {
 
     // MARK: - §1.2 Batched Single-Read Mistral5OutputProjection
 
-    @Test("§1.2 Mistral5OutputProjection matches FP32 matmul for [B,1,D], [B,D], and strided slices")
+    @Test(
+        "§1.2 Mistral5OutputProjection matches FP32 matmul for [B,1,D], [B,D], and strided slices")
     func outputProjectionBatchedParity() throws {
         let d = 128
         let v = 128
@@ -284,7 +287,8 @@ struct Mistral5CBv2Tests {
         MLXRandom.seed(1303)
         let weight = MLXRandom.normal([dOut, dIn]).asType(.bfloat16)
         let linear = Mistral5Linear(dIn, dOut, bias: false)
-        try linear.update(parameters: ModuleParameters.unflattened(["weight": weight]), verify: .all)
+        try linear.update(
+            parameters: ModuleParameters.unflattened(["weight": weight]), verify: .all)
 
         let batched = MLXRandom.normal([5, 1, dIn]).asType(.bfloat16)
         let actualBatched = linear(batched)
@@ -318,7 +322,8 @@ struct Mistral5CBv2Tests {
 
         var expected: [[Int]] = []
         for prompt in prompts {
-            expected.append(try await runSoloGreedy(model: model, prompt: prompt, maxTokens: maxTokens))
+            expected.append(
+                try await runSoloGreedy(model: model, prompt: prompt, maxTokens: maxTokens))
         }
 
         let (engine, backend) = makeMistral5Engine(model: model, maxConcurrentRequests: 5)
@@ -334,8 +339,10 @@ struct Mistral5CBv2Tests {
         }
 
         var results: [CBv2SchedCollected] = []
-        for stream in streams {
-            results.append(await cbv2SchedCollect(stream))
+        for (idx, stream) in streams.enumerated() {
+            results.append(
+                try await cbv2CollectFinished(
+                    stream, label: "§1.4.1[\(idx)]", expectedTokens: maxTokens))
         }
         await engine.shutdown()
 
@@ -389,11 +396,13 @@ struct Mistral5CBv2Tests {
                             id: CBv2RequestID(3), promptTokens: promptC,
                             sampling: CBv2SamplingParams(temperature: 0), maxTokens: 18))
                     let collectorB = Task<CBv2SchedCollected, Error> {
-                        await cbv2SchedCollect(streamB)
+                        try await cbv2CollectFinished(
+                            streamB, label: "§1.4.2[B]", expectedTokens: 6)
                     }
                     taskB = collectorB
                     taskC = Task<CBv2SchedCollected, Error> {
-                        await cbv2SchedCollect(streamC)
+                        try await cbv2CollectFinished(
+                            streamC, label: "§1.4.2[C]", expectedTokens: 18)
                     }
                     taskD = Task<CBv2SchedCollected, Error> {
                         _ = try await collectorB.value
@@ -401,7 +410,8 @@ struct Mistral5CBv2Tests {
                             CBv2Request(
                                 id: CBv2RequestID(4), promptTokens: promptD,
                                 sampling: CBv2SamplingParams(temperature: 0), maxTokens: 12))
-                        return await cbv2SchedCollect(streamD)
+                        return try await cbv2CollectFinished(
+                            streamD, label: "§1.4.2[D]", expectedTokens: 12)
                     }
                 }
             case .finished(let reason, _):
@@ -429,9 +439,12 @@ struct Mistral5CBv2Tests {
         let prompts = (0 ..< 5).map { idx in makePrompt(length: 6 + idx * 3, seed: 50 + idx) }
         let maxTokens = 20
 
-        let expected1 = try await runSoloGreedy(model: model, prompt: prompts[0], maxTokens: maxTokens)
-        let expected3 = try await runSoloGreedy(model: model, prompt: prompts[2], maxTokens: maxTokens)
-        let expected5 = try await runSoloGreedy(model: model, prompt: prompts[4], maxTokens: maxTokens)
+        let expected1 = try await runSoloGreedy(
+            model: model, prompt: prompts[0], maxTokens: maxTokens)
+        let expected3 = try await runSoloGreedy(
+            model: model, prompt: prompts[2], maxTokens: maxTokens)
+        let expected5 = try await runSoloGreedy(
+            model: model, prompt: prompts[4], maxTokens: maxTokens)
 
         let (engine, backend) = makeMistral5Engine(model: model, maxConcurrentRequests: 5)
         var submissions: [(events: AsyncStream<CBv2Event>, retirement: CBv2RequestRetirement)] = []
@@ -474,9 +487,12 @@ struct Mistral5CBv2Tests {
             }
         }
 
-        let res1 = await cbv2SchedCollect(submissions[0].events)
-        let res3 = await cbv2SchedCollect(submissions[2].events)
-        let res5 = await cbv2SchedCollect(submissions[4].events)
+        let res1 = try await cbv2CollectFinished(
+            submissions[0].events, label: "§1.4.3[1]", expectedTokens: maxTokens)
+        let res3 = try await cbv2CollectFinished(
+            submissions[2].events, label: "§1.4.3[3]", expectedTokens: maxTokens)
+        let res5 = try await cbv2CollectFinished(
+            submissions[4].events, label: "§1.4.3[5]", expectedTokens: maxTokens)
         await watchTask.value
         await watchTask4.value
         for sub in submissions {
@@ -517,7 +533,8 @@ struct Mistral5CBv2Tests {
                     promptTokens: prompt,
                     sampling: CBv2SamplingParams(temperature: 0),
                     maxTokens: maxTokens))
-            let actual = await cbv2SchedCollect(stream)
+            let actual = try await cbv2CollectFinished(
+                stream, label: "§1.4.4(len=\(len))", expectedTokens: maxTokens)
             await engine.shutdown()
 
             #expect(actual.finishReason == .length)
@@ -539,7 +556,8 @@ struct Mistral5CBv2Tests {
         let maxTokens = 12
         var expected: [[Int]] = []
         for prompt in prompts {
-            expected.append(try await runSoloGreedy(model: model, prompt: prompt, maxTokens: maxTokens))
+            expected.append(
+                try await runSoloGreedy(model: model, prompt: prompt, maxTokens: maxTokens))
         }
 
         let (engine, backend) = makeMistral5Engine(
@@ -555,8 +573,10 @@ struct Mistral5CBv2Tests {
                         maxTokens: maxTokens)))
         }
         var results: [CBv2SchedCollected] = []
-        for stream in streams {
-            results.append(await cbv2SchedCollect(stream))
+        for (idx, stream) in streams.enumerated() {
+            results.append(
+                try await cbv2CollectFinished(
+                    stream, label: "§1.4.5[\(idx)]", expectedTokens: maxTokens))
         }
         await engine.shutdown()
 
