@@ -695,6 +695,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         if let model = model as? Qwen4ExpTextModel { return Hooks(model) }
         if let model = model as? Qwen4Exp { return Hooks(model.cbv2LanguageModel) }
         if let model = model as? GPTOSSModel { return Hooks(model) }
+        if let model = model as? Mistral5TextModel { return Hooks(model) }
         return nil
     }
 
@@ -1103,6 +1104,12 @@ private extension MLXCBv2ServerEngine {
         }
 
         init(_ model: GPTOSSModel) {
+            self.model = model
+            self.layerKinds = model.cbv2LayerKinds
+            self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }
+        }
+
+        init(_ model: Mistral5TextModel) {
             self.model = model
             self.layerKinds = model.cbv2LayerKinds
             self.makeCaches = { try model.newCacheV2(makeLayerCache: $0) }

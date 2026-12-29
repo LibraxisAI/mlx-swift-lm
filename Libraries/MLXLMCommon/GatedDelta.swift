@@ -649,7 +649,12 @@ enum GatedDeltaPrefill {
 
 // MARK: - Kernel Dispatch
 
-func gatedDeltaKernel(
+public var isGatedDeltaKernelAvailable: Bool {
+    GatedDeltaKernelManager.shared.kernel != nil
+        && GatedDeltaKernelManager.shared.kernelMasked != nil
+}
+
+public func gatedDeltaKernel(
     q: MLXArray,
     k: MLXArray,
     v: MLXArray,

@@ -42,6 +42,13 @@ private func createQwen3CompatibleModel(configuration data: Data) throws -> any 
     return Qwen3Model(configuration)
 }
 
+private func createMistral5(configuration data: Data) throws -> any LanguageModel {
+    let model = Mistral5TextModel(
+        try JSONDecoder.json5().decode(Mistral5TextConfiguration.self, from: data))
+    try model.packExperts()
+    return model
+}
+
 /// Registry of model type, e.g 'llama', to functions that can instantiate the model from configuration.
 ///
 /// Typically called via ``LLMModelFactory/loadContainer(from:using:configuration:useLatest:progressHandler:)``.
@@ -141,6 +148,7 @@ public enum LLMTypeRegistry {
         "afmoe": create(AfMoEConfiguration.self, AfMoEModel.init),
         "jamba": create(JambaConfiguration.self, JambaModel.init),
         "mamba2": create(Mamba2Configuration.self, Mamba2Model.init),
+        "mistral5_text": createMistral5,
         "mistral3": create(Mistral3TextConfiguration.self, Mistral3TextModel.init),
         "apertus": create(ApertusConfiguration.self, ApertusModel.init),
         "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),

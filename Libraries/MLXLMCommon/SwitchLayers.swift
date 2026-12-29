@@ -1499,6 +1499,47 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
         self.freeze()
     }
 
+    /// Retains an already-packed OCP MXFP4 expert bank: MLX `mxfp4` words
+    /// `[E, out, in/8]` and one power-of-two exponent byte per 32 values,
+    /// `[E, out, in/32]`. Without arrays the bank holds lazy zeros that a strict
+    /// checkpoint update replaces, so no dense weight is ever quantized.
+    public init(
+        mxfp4InputDims inputDims: Int, outputDims: Int, numExperts: Int,
+        weight: MLXArray? = nil, scales: MLXArray? = nil
+    ) throws {
+        guard inputDims > 0, outputDims > 0, numExperts > 0 else {
+            throw LoadError.invalidDimensions
+        }
+        guard inputDims.isMultiple(of: 32) else { throw LoadError.nonDivisibleInput }
+        let (rows, rowsOverflow) = numExperts.multipliedReportingOverflow(by: outputDims)
+        let (_, sizeOverflow) = rows.multipliedReportingOverflow(by: inputDims)
+        guard !rowsOverflow, !sizeOverflow, inputDims <= Int32.max, outputDims <= Int32.max,
+            numExperts <= Int32.max
+        else {
+            throw LoadError.dimensionOverflow
+        }
+        let weight = weight ?? .zeros([numExperts, outputDims, inputDims / 8], dtype: .uint32)
+        let scales = scales ?? .zeros([numExperts, outputDims, inputDims / 32], dtype: .uint8)
+        guard weight.dtype == .uint32, weight.shape == [numExperts, outputDims, inputDims / 8]
+        else {
+            throw LoadError.invalidWeight
+        }
+        guard scales.dtype == .uint8, scales.shape == [numExperts, outputDims, inputDims / 32]
+        else {
+            throw LoadError.invalidScales
+        }
+        self.groupSize = 32
+        self.bits = 4
+        self.mode = .mxfp4
+        self._scales.wrappedValue = scales
+        self._biases.wrappedValue = nil
+        self._globalScales.wrappedValue = nil
+        super.init(
+            inputDims: inputDims, outputDims: outputDims, numExperts: numExperts,
+            weight: weight, bias: nil)
+        self.freeze()
+    }
+
     /// NVFP4 per-expert FP32 scales `[E]`, applied to each gathered output
     /// because MLX's weight-only gather matmul takes no global scale.
     @ModuleInfo(key: "global_scales") public internal(set) var globalScales: MLXArray?
