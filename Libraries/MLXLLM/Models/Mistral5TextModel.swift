@@ -170,7 +170,8 @@ public final class Mistral5TextModel: Module, LLMModel, KVCacheDimensionProvider
     public func callAsFunction(
         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
-        LMOutput(logits: forwardWithPaddingMask(input.tokens, cache: cache, paddingMask: input.mask))
+        LMOutput(
+            logits: forwardWithPaddingMask(input.tokens, cache: cache, paddingMask: input.mask))
     }
 
     public func forwardWithPaddingMask(

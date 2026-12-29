@@ -61,7 +61,8 @@ private func makeTinyConfig(topk: Int = 3, routerBiasSpace: String = "score") th
         paramsData: tinyConsolidatedParamsJSON(topk: topk, routerBiasSpace: routerBiasSpace))
 }
 
-private func allClose(_ a: MLXArray, _ b: MLXArray, rtol: Float = 1e-5, atol: Float = 1e-5) -> Bool {
+private func allClose(_ a: MLXArray, _ b: MLXArray, rtol: Float = 1e-5, atol: Float = 1e-5) -> Bool
+{
     MLX.allClose(a, b, rtol: Double(rtol), atol: Double(atol)).item(Bool.self)
 }
 
@@ -189,8 +190,8 @@ struct Mistral5Tests {
         let w = sigmoid(conn.readLogit.asType(.float32)).asType(.bfloat16).asType(.float32)
         let refRead =
             (streams[0..., 0..., 0, 0...].asType(.float32) * w[0]
-                + streams[0..., 0..., 1, 0...].asType(.float32) * w[1]
-                + streams[0..., 0..., 2, 0...].asType(.float32) * w[2]).asType(.bfloat16)
+            + streams[0..., 0..., 1, 0...].asType(.float32) * w[1]
+            + streams[0..., 0..., 2, 0...].asType(.float32) * w[2]).asType(.bfloat16)
         #expect(arrayEqual(read, refRead).item(Bool.self))
     }
 
@@ -225,7 +226,9 @@ struct Mistral5Tests {
         assertClose(finalState, refState, atol: 2e-5)
     }
 
-    @Test("GDP prefill cache matches step-by-step decode with left and right padding", arguments: [false, true])
+    @Test(
+        "GDP prefill cache matches step-by-step decode with left and right padding",
+        arguments: [false, true])
     func gdpPrefillCachePadding(left: Bool) throws {
         MLXRandom.seed(123)
         let config = try makeTinyConfig()
@@ -325,7 +328,9 @@ struct Mistral5Tests {
         let (baseIds, baseWeights) = moe.route(x)
         #expect(baseIds.shape == [1, 4, config.moe.numExpertsPerTok])
         let weightSums = baseWeights.sum(axis: -1)
-        assertClose(weightSums, MLXArray.full(weightSums.shape, values: MLXArray(config.moe.routedScale)), atol: 1e-4)
+        assertClose(
+            weightSums, MLXArray.full(weightSums.shape, values: MLXArray(config.moe.routedScale)),
+            atol: 1e-4)
 
         let rawLogits = moe.gate(x.asType(.float32))
         let rawScores = sigmoid(rawLogits)
@@ -339,7 +344,8 @@ struct Mistral5Tests {
         #expect(picked.allSatisfy { $0 == 2 || $0 == 3 })
         let expectedSelected = takeAlong(rawScores, biasedIds, axis: -1)
         let expectedWeights =
-            expectedSelected / expectedSelected.sum(axis: -1, keepDims: true) * config.moe.routedScale
+            expectedSelected / expectedSelected.sum(axis: -1, keepDims: true)
+            * config.moe.routedScale
         assertClose(biasedWeights, expectedWeights, atol: 1e-5)
 
         // Verify MXFP4 QuantizedSwitchLinear forward pass on packed experts.
@@ -360,7 +366,9 @@ struct Mistral5Tests {
         #expect(isFinite(qOut).all().item(Bool.self))
     }
 
-    @Test("Full Mistral5TextModel prefill, decode, padding parity, and FP32 logits", arguments: [3, 64])
+    @Test(
+        "Full Mistral5TextModel prefill, decode, padding parity, and FP32 logits",
+        arguments: [3, 64])
     func fullModelPaddingAndDecode(topk: Int) throws {
         MLXRandom.seed(11)
         let config = try makeTinyConfig(topk: topk)
@@ -483,7 +491,9 @@ struct Mistral5Tests {
         #expect(config.moe.numExpertsPerTok == 10)
     }
 
-    private func loadOracleModel(fixtureDir: String) throws -> (Mistral5TextModel, [String: MLXArray]) {
+    private func loadOracleModel(fixtureDir: String) throws -> (
+        Mistral5TextModel, [String: MLXArray]
+    ) {
         let paramsURL = URL(fileURLWithPath: "\(fixtureDir)/params.json")
         let weightsURL = URL(fileURLWithPath: "\(fixtureDir)/mlx_names.safetensors")
         let expectedURL = URL(fileURLWithPath: "\(fixtureDir)/expected.safetensors")
@@ -535,7 +545,8 @@ struct Mistral5Tests {
 
             let x = model.model.embedTokens(ids)
             var streams = broadcast(
-                x[.ellipsis, .newAxis, 0...], to: [1, n, model.configuration.numResiduals, x.dim(-1)])
+                x[.ellipsis, .newAxis, 0...],
+                to: [1, n, model.configuration.numResiduals, x.dim(-1)])
 
             var maxLayerDiff: Float = 0
             for (li, layer) in model.model.layers.enumerated() {
@@ -575,14 +586,16 @@ struct Mistral5Tests {
                         "\(fixture) \(prefix) layer\(li).experts mismatch")
                     let dWt = maxAbsDiff(sortedWt, expWt)
                     maxLayerDiff = max(maxLayerDiff, dWt)
-                    #expect(dWt <= atol, "\(fixture) \(prefix) layer\(li).expert_weights diff=\(dWt)")
+                    #expect(
+                        dWt <= atol, "\(fixture) \(prefix) layer\(li).expert_weights diff=\(dWt)")
                 }
 
                 streams = layer(streams, cache: cache[li])
                 let expStreams = expected["\(prefix).layer\(li).streams"]!
                 let dStreams = maxAbsDiff(streams, expStreams)
                 maxLayerDiff = max(maxLayerDiff, dStreams)
-                #expect(dStreams <= atol, "\(fixture) \(prefix) layer\(li).streams diff=\(dStreams)")
+                #expect(
+                    dStreams <= atol, "\(fixture) \(prefix) layer\(li).streams diff=\(dStreams)")
 
                 for (ci, c) in cache[li].state.enumerated() {
                     let expC = expected["\(prefix).layer\(li).cache\(ci)"]!

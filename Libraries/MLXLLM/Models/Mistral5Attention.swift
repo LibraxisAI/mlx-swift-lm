@@ -327,15 +327,17 @@ public final class Mistral5SparseAttention: Module {
             let end = min(start + chunkSize, qLen)
             var scores = indexer(x[0..., start ..< end], keys: indexK)
             var visible: MLXArray
-            if case .array(let maskArray) = mask {
+            switch mask {
+            case .array(let maskArray):
                 visible =
                     maskArray.ndim == 4
                     ? maskArray[0..., 0, start ..< end, 0...]
                     : maskArray[start ..< end, 0...]
-            } else {
-                visible =
-                    MLXArray(Int32(0) ..< Int32(kLen))[.newAxis, 0...]
-                    .<= MLXArray(Int32(offset + start) ..< Int32(offset + end))[0..., .newAxis]
+            default:
+                let keyPositions = MLXArray(Int32(0) ..< Int32(kLen))[.newAxis, 0...]
+                let queryPositions = MLXArray(Int32(offset + start) ..< Int32(offset + end))[
+                    0..., .newAxis]
+                visible = lessEqual(keyPositions, queryPositions)
             }
             if let validKeys {
                 visible = visible & validKeys[0..., .newAxis, 0...]

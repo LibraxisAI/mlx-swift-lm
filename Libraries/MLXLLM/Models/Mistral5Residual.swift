@@ -58,7 +58,8 @@ public final class Mistral5WideConnection: Mistral5WideRead {
     public func write(_ streams: MLXArray, update: MLXArray) -> MLXArray {
         let keep = 1 - maxForget * sigmoid(-retentionLogit.asType(.float32))
         let writeWeight = 2 * sigmoid(writeLogit.asType(.float32))
-        return (streams * keep[0..., .newAxis] + update[.ellipsis, .newAxis, 0...]
+        return
+            (streams * keep[0..., .newAxis] + update[.ellipsis, .newAxis, 0...]
             * writeWeight[0..., .newAxis]).asType(streams.dtype)
     }
 }
