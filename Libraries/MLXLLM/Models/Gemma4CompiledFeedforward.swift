@@ -36,7 +36,11 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
         let forward: (MLXArray) -> MLXArray
     }
 
-    private let lock = NSLock()
+    // Lock order: executionLock < MLX eval-lock < stateLock.
+    // `invalidate()` and `isCompiled` acquire only `stateLock`, never
+    // `executionLock`, so retiring a trace never deadlocks against a call.
+    private let executionLock = NSLock()
+    private let stateLock = NSLock()
     private var entry: Entry?
 
     private static let enabled: Bool = {
@@ -83,10 +87,10 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
             && !Gemma4BatchDecodeProjection.active && !Gemma4PrefillProjection.active
     }
 
-    var isCompiled: Bool { lock.withLock { entry != nil } }
+    var isCompiled: Bool { stateLock.withLock { entry != nil } }
 
     func invalidate() {
-        let retired = lock.withLock {
+        let retired = stateLock.withLock {
             let retired = entry
             entry = nil
             return retired
@@ -100,6 +104,8 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
         _ owner: Gemma4DecoderLayer, _ input: MLXArray, isExpertPrefill: Bool
     ) -> MLXArray? {
         guard Self.enabled, MLXHardwareInfo.isCompiledDecodeSupported else { return nil }
+        executionLock.lock()
+        defer { executionLock.unlock() }
         // Structural fallback must also retire an older trace. Otherwise an
         // adapter or unsupported replacement would retain the old weight bank.
         guard let state = owner.feedforwardCompilationState() else {
@@ -114,7 +120,7 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
             // Preserve existing per-invocation component receipts.
             && !CBv2ForwardShapeObservation.isActive
 
-        let result: (forward: ((MLXArray) -> MLXArray)?, retired: Entry?) = lock.withLock {
+        let result: (forward: ((MLXArray) -> MLXArray)?, retired: Entry?) = stateLock.withLock {
             var retired: Entry?
             if let current = entry,
                 current.suppliesHostRowIndices != state.suppliesHostRowIndices

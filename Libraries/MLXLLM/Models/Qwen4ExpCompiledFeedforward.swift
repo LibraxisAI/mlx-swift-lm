@@ -225,7 +225,11 @@ final class Qwen4ExpCompiledFeedforwardCache: CompiledTraceInvalidating {
 
     static let maximumWidth = 6
 
-    private let lock = NSLock()
+    // Lock order: executionLock < MLX eval-lock < stateLock.
+    // `invalidate()` and `isCompiled` acquire only `stateLock`, never
+    // `executionLock`.
+    private let executionLock = NSLock()
+    private let stateLock = NSLock()
     private var entry: Entry?
 
     static func admitsShape(rows: Int, width: Int) -> Bool {
@@ -233,10 +237,10 @@ final class Qwen4ExpCompiledFeedforwardCache: CompiledTraceInvalidating {
             || (width == 1 && (2 ... CBv2Qwen4BatchPolicy.maximumCandidateRows).contains(rows))
     }
 
-    var isCompiled: Bool { lock.withLock { entry != nil } }
+    var isCompiled: Bool { stateLock.withLock { entry != nil } }
 
     func invalidate() {
-        let retired = lock.withLock {
+        let retired = stateLock.withLock {
             let retired = entry
             entry = nil
             return retired
@@ -262,8 +266,10 @@ final class Qwen4ExpCompiledFeedforwardCache: CompiledTraceInvalidating {
             input.dim(2) == mixer.hcCount * mixer.hiddenSize,
             Self.admitsShape(rows: input.dim(0), width: input.dim(1))
         else { return Count.bypass(Count.bypassShape) }
+        executionLock.lock()
+        defer { executionLock.unlock() }
         let generation = Qwen4ExpEnvironment.generation
-        if let fastForward = lock.withLock({ () -> ((MLXArray) -> MLXArray)? in
+        if let fastForward = stateLock.withLock({ () -> ((MLXArray) -> MLXArray)? in
             guard let entry, entry.matchesFast(layer: layer, generation: generation) else {
                 return nil
             }
@@ -277,7 +283,7 @@ final class Qwen4ExpCompiledFeedforwardCache: CompiledTraceInvalidating {
             invalidate()
             return Count.bypass(Count.bypassState)
         }
-        let result: (forward: (MLXArray) -> MLXArray, retired: Entry?) = lock.withLock {
+        let result: (forward: (MLXArray) -> MLXArray, retired: Entry?) = stateLock.withLock {
             if let entry, entry.matches(state, generation: generation) { return (entry.forward, nil) }
             let retired = entry
             let weights = Qwen4ExpWeakFeedforwardState(layer, parameters: state.parameters)

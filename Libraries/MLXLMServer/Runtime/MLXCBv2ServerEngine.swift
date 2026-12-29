@@ -22,6 +22,28 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
     /// `false` means this loaded model is intentionally served by the generic engine.
     public var usesBatching: Bool { engine != nil }
 
+    /// Test initializer injecting an already-constructed `EngineV2` alongside
+    /// its container fallback so server concurrency tests can instrument
+    /// forward overlap directly.
+    init(
+        fallback: MLXModelContainerEngine,
+        engine: EngineV2,
+        supportsCausalVision: Bool = false,
+        prefixCacheEnabled: Bool = false,
+        outputLimitEnvironment: [String: String] = [:],
+        engineCapabilities: ServerEngineCapabilities? = nil,
+        qwen4Witness: @escaping @Sendable () -> Qwen4WitnessWire =
+            MLXCBv2ServerEngine.defaultQwen4Witness
+    ) {
+        self.fallback = fallback
+        self.engine = engine
+        self.supportsCausalVision = supportsCausalVision
+        self.prefixCacheEnabled = prefixCacheEnabled
+        self.outputLimitEnvironment = outputLimitEnvironment
+        self.engineCapabilities = engineCapabilities
+        self.qwen4Witness = qwen4Witness
+    }
+
     public init(
         fallback: MLXModelContainerEngine,
         maxConcurrency: Int? = nil,
@@ -414,7 +436,22 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         }
         let hasMedia = request.messages.contains(where: { $0.content.hasMedia })
         if hasMedia && !supportsCausalVision {
-            return try await fallback.streamChatCompletion(request: request)
+            // Hold EngineLoopV2 quiesced across the entire fallback lifetime
+            // (including generationTask drain + Stream.defaultStream.synchronize)
+            // so TokenIterator never shares live weights/compiled caches with CBv2.
+            let lease = try await engine.acquireExclusiveModelAccess()
+            var leaseTransferred = false
+            defer {
+                if !leaseTransferred {
+                    lease.release()
+                }
+            }
+            try Task.checkCancellation()
+            let stream = try await fallback.streamChatCompletion(
+                request: request,
+                onRelease: { lease.release() })
+            leaseTransferred = true
+            return stream
         }
 
         try await fallback.validateToolParserOverride(for: request)
@@ -427,6 +464,16 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
         let slots =
             engineCapabilities?.prefixCacheMode == "hybrid"
             ? engineCapabilities?.maxConcurrency ?? 1 : 1
+        // Causal vision preprocessing reads model embedding dtype and calls
+        // eval() on the shared default stream; quiesce CBv2 for that brief span.
+        let visionLease: CBv2ExclusiveModelAccessLease?
+        if hasMedia {
+            visionLease = try await engine.acquireExclusiveModelAccess()
+        } else {
+            visionLease = nil
+        }
+        defer { visionLease?.release() }
+        try Task.checkCancellation()
         let prepared = try await fallback.model.perform(nonSendable: userInput) { context, input in
             let input = try await context.processor.prepare(input: input)
             let promptTokens = input.text.tokens.asArray(Int.self)
@@ -513,6 +560,7 @@ public final class MLXCBv2ServerEngine: MLXServerEngine, @unchecked Sendable {
                 toolFormat: format,
                 tokenizer: context.tokenizer)
         }
+        visionLease?.release()
 
         try Task.checkCancellation()
         let id = requestIDs.next()
