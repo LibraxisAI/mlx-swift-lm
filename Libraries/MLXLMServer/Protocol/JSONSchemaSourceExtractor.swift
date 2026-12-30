@@ -80,6 +80,12 @@ enum JSONSchemaSourceExtractor {
         return String(bytes: compacted, encoding: .utf8)
     }
 
+    static func logFallbackToSortedKeys(endpoint: String) {
+        let line =
+            "mlx-server: could not extract raw json_schema order for \(endpoint); falling back to sorted keys\n"
+        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+    }
+
     private static func compact(bytes: [UInt8], range: Range<Int>) -> String? {
         var scanner = Scanner(bytes: bytes, startIndex: range.lowerBound, endIndex: range.upperBound)
         scanner.skipWhitespace()
@@ -166,6 +172,7 @@ enum JSONSchemaSourceExtractor {
             }
 
             let remainingPath = path.dropFirst()
+            var keySeen = false
             var matched: Range<Int>?
             while true {
                 skipWhitespace()
@@ -173,10 +180,13 @@ enum JSONSchemaSourceExtractor {
                 skipWhitespace()
                 guard consumeByte(0x3A) else { return (false, nil) }
                 skipWhitespace()
-                if keyMatches(keyToken, target: targetKey) {
+                if !keySeen, keyMatches(keyToken, target: targetKey) {
+                    // Foundation.JSONDecoder uses first-key-wins semantics:
+                    // only descend into the first occurrence of targetKey, while
+                    // still validating subsequent duplicates and trailing members.
+                    keySeen = true
                     let sub = findValue(at: remainingPath, depth: depth + 1)
                     guard sub.valid else { return (false, nil) }
-                    // RFC 8259 / JSONDecoder last-key-wins semantics.
                     matched = sub.range
                 } else {
                     var noOutput: [UInt8]? = nil

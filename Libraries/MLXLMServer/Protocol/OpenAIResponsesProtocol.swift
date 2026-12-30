@@ -225,9 +225,12 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         else {
             return
         }
-        text?.format?.rawSchemaJSON = JSONSchemaSourceExtractor.extractResponsesTextSchema(
-            from: rawData
-        )
+        if let rawSchema = JSONSchemaSourceExtractor.extractResponsesTextSchema(from: rawData) {
+            text?.format?.rawSchemaJSON = rawSchema
+        } else {
+            text?.format?.rawSchemaJSON = nil
+            JSONSchemaSourceExtractor.logFallbackToSortedKeys(endpoint: "/v1/responses")
+        }
     }
 
     public static func decodePreservingSchemaOrder(

@@ -581,9 +581,9 @@ extension UnitTests {
             }
         }
 
-        @Test("Extractor handles BOM, escaped keys, duplicate keys, Polish UTF-8, boolean schema, and cache compaction")
+        @Test("Extractor handles BOM, escaped keys, duplicate keys (first-key-wins), Polish UTF-8, boolean schema, and cache compaction")
         func extractorEdgeCasesAndDecodePreservingOrder() throws {
-            // 1. UTF-8 BOM + escaped key ("sch\u0065ma") + duplicate key (last-key-wins) + Polish UTF-8
+            // 1. UTF-8 BOM + escaped key ("sch\u0065ma") + duplicate key (first-key-wins, matching Swift Foundation.JSONDecoder) + Polish UTF-8
             let bom = Data([0xEF, 0xBB, 0xBF])
             let bodyJSON = """
                 {
@@ -593,10 +593,6 @@ extension UnitTests {
                     "format": {
                       "type": "json_schema",
                       "name": "notatka",
-                      "schema": {
-                        "type": "object",
-                        "properties": { "a": {"type": "string"}, "z": {"type": "string"} }
-                      },
                       "sch\\u0065ma": {
                         "type": "object",
                         "properties": {
@@ -606,6 +602,10 @@ extension UnitTests {
                         },
                         "required": ["wywiad", "ocena_wstępna", "wskazówki"],
                         "additionalProperties": false
+                      },
+                      "schema": {
+                        "type": "object",
+                        "properties": { "a": {"type": "string"}, "z": {"type": "string"} }
                       }
                     }
                   }
@@ -619,6 +619,21 @@ extension UnitTests {
                 extracted
                     == #"{"type":"object","properties":{"wywiad":{"type":"string"},"ocena_wstępna":{"type":"string"},"wskazówki":{"type":"string"}},"required":["wywiad","ocena_wstępna","wskazówki"],"additionalProperties":false}"#
             )
+
+            // Verify Foundation.JSONDecoder and JSONSchemaSourceExtractor agree on the first duplicate key.
+            let decodedDuplicate = try OpenAIResponseRequest.decodePreservingSchemaOrder(
+                from: Data(bodyJSON.utf8)
+            )
+            let decodedProps = try #require(
+                decodedDuplicate.text?.format?.schema
+            )
+            if case .object(let root) = decodedProps,
+                case .object(let props) = root["properties"]
+            {
+                #expect(Set(props.keys) == Set(["wywiad", "ocena_wstępna", "wskazówki"]))
+            } else {
+                Issue.record("Expected decoded schema properties object to match first duplicate key")
+            }
 
             // 2. Pretty-printed vs compact schemas with identical order compact to the exact same cache key.
             let pretty = """

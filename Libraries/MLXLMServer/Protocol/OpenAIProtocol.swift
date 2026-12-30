@@ -783,25 +783,29 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         else {
             return
         }
-        responseFormat?.jsonSchema?.rawSchemaJSON =
-            JSONSchemaSourceExtractor.extractChatResponseSchema(from: rawData)
+        if let rawSchema = JSONSchemaSourceExtractor.extractChatResponseSchema(from: rawData) {
+            responseFormat?.jsonSchema?.rawSchemaJSON = rawSchema
+        } else {
+            responseFormat?.jsonSchema?.rawSchemaJSON = nil
+            JSONSchemaSourceExtractor.logFallbackToSortedKeys(endpoint: "/v1/chat/completions")
+        }
     }
 
     static func attachPreservedBatchSchemaOrder(to requests: inout [Self], from rawData: Data) {
-        guard
-            let schemas = JSONSchemaSourceExtractor.extractBatchChatResponseSchemas(from: rawData)
-        else {
-            return
-        }
-        let count = min(requests.count, schemas.count)
-        for index in 0 ..< count {
+        let schemas = JSONSchemaSourceExtractor.extractBatchChatResponseSchemas(from: rawData)
+        for index in requests.indices {
             guard requests[index].responseFormat?.type == .jsonSchema,
-                requests[index].responseFormat?.jsonSchema != nil,
-                let rawSchema = schemas[index]
+                requests[index].responseFormat?.jsonSchema != nil
             else {
                 continue
             }
-            requests[index].responseFormat?.jsonSchema?.rawSchemaJSON = rawSchema
+            if let schemas, index < schemas.count, let rawSchema = schemas[index] {
+                requests[index].responseFormat?.jsonSchema?.rawSchemaJSON = rawSchema
+            } else {
+                JSONSchemaSourceExtractor.logFallbackToSortedKeys(
+                    endpoint: "/v1/chat/completions/batch"
+                )
+            }
         }
     }
 
