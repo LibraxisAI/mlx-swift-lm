@@ -46,20 +46,20 @@ final class CBv2TokenConstraintSampler {
     /// Bounded per-row LRU of uploaded masks.
     private struct MaskCache {
         static let capacity = 8
-        private(set) var entries: [(key: Int, mask: MLXArray)] = []
+        private(set) var entries: [(key: Int, mask: MLXArray, isFullOpen: Bool)] = []
 
-        mutating func lookup(_ key: Int, vocab: Int) -> MLXArray? {
+        mutating func lookup(_ key: Int, vocab: Int) -> (mask: MLXArray, isFullOpen: Bool)? {
             guard let index = entries.firstIndex(where: { $0.key == key }) else { return nil }
             let entry = entries.remove(at: index)
             guard entry.mask.dim(-1) == vocab else { return nil }
             entries.append(entry)
-            return entry.mask
+            return (entry.mask, entry.isFullOpen)
         }
 
-        mutating func insert(_ key: Int, _ mask: MLXArray) {
+        mutating func insert(_ key: Int, _ mask: MLXArray, isFullOpen: Bool) {
             entries.removeAll { $0.key == key }
             if entries.count == Self.capacity { entries.removeFirst() }
-            entries.append((key, mask))
+            entries.append((key, mask, isFullOpen))
         }
     }
 
@@ -79,8 +79,10 @@ final class CBv2TokenConstraintSampler {
     private var rows: [CBv2RequestID: RowState] = [:]
     private var invalidated: [CBv2RequestID] = []
     private var openRow: MLXArray?
+    private var bitShifts32: MLXArray?
+    private var partialOpenRow: (validBits: Int, vocab: Int, mask: MLXArray)?
 
-    /// Test hooks: mask builds that ran `allowedTokenIDs` + upload, and
+    /// Test hooks: mask builds that ran mask extraction + upload, and
     /// cached-mask reuses.
     private(set) var maskBuildCount = 0
     private(set) var maskCacheHitCount = 0
@@ -148,6 +150,7 @@ final class CBv2TokenConstraintSampler {
         let vocab = logits.dim(-1)
         var rowMasks: [MLXArray] = []
         rowMasks.reserveCapacity(requestIDs.count)
+        var allFullOpen = true
         for id in requestIDs {
             guard var row = rows[id] else {
                 rowMasks.append(open(vocab: vocab))
@@ -162,21 +165,27 @@ final class CBv2TokenConstraintSampler {
             var failure: String?
             if let key, let cached = row.masks.lookup(key, vocab: vocab) {
                 maskCacheHitCount += 1
-                rowMasks.append(cached)
+                if !cached.isFullOpen { allFullOpen = false }
+                rowMasks.append(cached.mask)
             } else {
-                var allowed =
-                    row.failure == nil
-                    ? row.constraint.allowedTokenIDs(
-                        state: row.state, remainingTokens: remaining)
-                    : []
-                if allowed.isEmpty || allowed.contains(where: { $0 < 0 || $0 >= vocab }) {
-                    failure = CBv2TokenConstraintFailure.impossibleState
-                    allowed = [row.constraint.fallbackTokenID]
+                let built: (mask: MLXArray, failure: String?, isFullOpen: Bool)
+                if row.failure == nil {
+                    built = buildDeviceMask(
+                        for: row.constraint, state: row.state, remaining: remaining, vocab: vocab)
+                } else {
+                    built = (
+                        Self.deviceMask(allowed: [row.constraint.fallbackTokenID], vocab: vocab),
+                        CBv2TokenConstraintFailure.impossibleState,
+                        false
+                    )
                 }
-                let mask = Self.deviceMask(allowed: allowed, vocab: vocab)
+                failure = built.failure
+                if !built.isFullOpen { allFullOpen = false }
                 maskBuildCount += 1
-                if let key, failure == nil { row.masks.insert(key, mask) }
-                rowMasks.append(mask)
+                if let key, failure == nil {
+                    row.masks.insert(key, built.mask, isFullOpen: built.isFullOpen)
+                }
+                rowMasks.append(built.mask)
             }
             if speculative {
                 row.speculation = Speculation(
@@ -188,9 +197,116 @@ final class CBv2TokenConstraintSampler {
             }
             rows[id] = row
         }
+        if allFullOpen { return logits }
         let mask = rowMasks.count == 1 ? rowMasks[0] : concatenated(rowMasks, axis: 0)
         let broadcastMask = logits.ndim == 3 ? mask.expandedDimensions(axis: 1) : mask
         return which(broadcastMask, logits, MLXArray(-Float.infinity).asType(logits.dtype))
+    }
+
+    /// Build a `[1, vocab]` bool mask for one constraint state. Uses packed
+    /// GPU bit-unpacking and `.open` fast paths for `CBv2BitmaskTokenConstraint`
+    /// while preserving exact legacy failure semantics.
+    private func buildDeviceMask(
+        for constraint: any CBv2TokenConstraint,
+        state: Int,
+        remaining: Int,
+        vocab: Int
+    ) -> (mask: MLXArray, failure: String?, isFullOpen: Bool) {
+        guard vocab > 0 else {
+            return (
+                Self.deviceMask(allowed: [constraint.fallbackTokenID], vocab: max(0, vocab)),
+                CBv2TokenConstraintFailure.impossibleState,
+                false
+            )
+        }
+        if let bitmask = constraint as? any CBv2BitmaskTokenConstraint {
+            switch bitmask.tokenMask(state: state, remainingTokens: remaining) {
+            case .impossible:
+                let fallback = Self.deviceMask(allowed: [constraint.fallbackTokenID], vocab: vocab)
+                return (fallback, CBv2TokenConstraintFailure.impossibleState, false)
+            case .open(let validBits):
+                guard validBits > 0, validBits <= vocab else {
+                    let fallback = Self.deviceMask(
+                        allowed: [constraint.fallbackTokenID], vocab: vocab)
+                    return (fallback, CBv2TokenConstraintFailure.impossibleState, false)
+                }
+                if validBits == vocab {
+                    return (open(vocab: vocab), nil, true)
+                }
+                return (partialOpen(validBits: validBits, vocab: vocab), nil, false)
+            case .packedBitmask(let words, let validBits):
+                guard validBits > 0 else {
+                    let fallback = Self.deviceMask(
+                        allowed: [constraint.fallbackTokenID], vocab: vocab)
+                    return (fallback, CBv2TokenConstraintFailure.impossibleState, false)
+                }
+                if validBits > vocab,
+                    Self.hasSetBit(in: words, startBitIndex: vocab, endBitExclusive: validBits)
+                {
+                    let fallback = Self.deviceMask(
+                        allowed: [constraint.fallbackTokenID], vocab: vocab)
+                    return (fallback, CBv2TokenConstraintFailure.impossibleState, false)
+                }
+                let effectiveBits = min(validBits, vocab)
+                let vocabWordCount = (vocab - 1) / 32 + 1
+                let effectiveWordCount = (effectiveBits - 1) / 32 + 1
+                let copyWordCount = min(words.count, effectiveWordCount)
+                var packedWords = [UInt32](repeating: 0, count: vocabWordCount)
+                var hasAllowed = false
+                let tailBits = effectiveBits % 32
+                for wordIndex in 0 ..< copyWordCount {
+                    var word = UInt32(bitPattern: words[wordIndex])
+                    if tailBits != 0, wordIndex == effectiveWordCount - 1 {
+                        word &= (UInt32(1) << UInt32(tailBits)) - 1
+                    }
+                    packedWords[wordIndex] = word
+                    if word != 0 { hasAllowed = true }
+                }
+                guard hasAllowed else {
+                    let fallback = Self.deviceMask(
+                        allowed: [constraint.fallbackTokenID], vocab: vocab)
+                    return (fallback, CBv2TokenConstraintFailure.impossibleState, false)
+                }
+                let packed = MLXArray(packedWords, [vocabWordCount, 1])
+                let unpacked = (bitwiseAnd(packed, shifts32()) .!= MLXArray(UInt32(0)))
+                    .reshaped([1, vocabWordCount * 32])
+                let mask = vocabWordCount * 32 == vocab ? unpacked : unpacked[0..., 0 ..< vocab]
+                return (mask, nil, false)
+            }
+        }
+
+        var allowed = constraint.allowedTokenIDs(state: state, remainingTokens: remaining)
+        var failure: String?
+        if allowed.isEmpty || allowed.contains(where: { $0 < 0 || $0 >= vocab }) {
+            failure = CBv2TokenConstraintFailure.impossibleState
+            allowed = [constraint.fallbackTokenID]
+        }
+        return (Self.deviceMask(allowed: allowed, vocab: vocab), failure, false)
+    }
+
+    private static func hasSetBit(
+        in words: [Int32], startBitIndex: Int, endBitExclusive: Int
+    ) -> Bool {
+        guard startBitIndex >= 0, startBitIndex < endBitExclusive, !words.isEmpty else {
+            return false
+        }
+        let startWord = startBitIndex / 32
+        guard startWord < words.count else { return false }
+        let startBit = startBitIndex % 32
+        let endWord = (endBitExclusive - 1) / 32
+        let endBit = endBitExclusive % 32
+        let lastWord = min(endWord, words.count - 1)
+        for wordIndex in startWord ... lastWord {
+            var word = UInt32(bitPattern: words[wordIndex])
+            if wordIndex == startWord, startBit != 0 {
+                word &= UInt32.max << UInt32(startBit)
+            }
+            if wordIndex == endWord, endBit != 0 {
+                word &= (UInt32(1) << UInt32(endBit)) - 1
+            }
+            if word != 0 { return true }
+        }
+        return false
     }
 
     /// `[1, vocab]` bool, true exactly at `allowed`. An out-of-range id
@@ -202,6 +318,27 @@ final class CBv2TokenConstraintSampler {
             for token in allowed { flags[token] = true }
         }
         return MLXArray(flags).reshaped([1, vocab])
+    }
+
+    private func shifts32() -> MLXArray {
+        if let bitShifts32 { return bitShifts32 }
+        let shifts = MLXArray((0 ..< 32).map { UInt32(1) << UInt32($0) }, [1, 32])
+        bitShifts32 = shifts
+        return shifts
+    }
+
+    private func partialOpen(validBits: Int, vocab: Int) -> MLXArray {
+        if let partialOpenRow,
+            partialOpenRow.validBits == validBits,
+            partialOpenRow.vocab == vocab
+        {
+            return partialOpenRow.mask
+        }
+        var flags = [Bool](repeating: false, count: vocab)
+        for index in 0 ..< validBits { flags[index] = true }
+        let mask = MLXArray(flags).reshaped([1, vocab])
+        partialOpenRow = (validBits: validBits, vocab: vocab, mask: mask)
+        return mask
     }
 
     private func open(vocab: Int) -> MLXArray {
@@ -356,21 +493,27 @@ final class CBv2TokenConstraintSampler {
                 var colFailure = simFailure
                 if let key, let cached = row.masks.lookup(key, vocab: vocab) {
                     maskCacheHitCount += 1
-                    columnMasks.append(cached)
+                    columnMasks.append(cached.mask)
                 } else {
-                    var allowed =
-                        simFailure == nil
-                        ? row.constraint.allowedTokenIDs(
-                            state: simState, remainingTokens: remaining)
-                        : []
-                    if allowed.isEmpty || allowed.contains(where: { $0 < 0 || $0 >= vocab }) {
-                        colFailure = CBv2TokenConstraintFailure.impossibleState
-                        allowed = [row.constraint.fallbackTokenID]
+                    let built: (mask: MLXArray, failure: String?, isFullOpen: Bool)
+                    if simFailure == nil {
+                        built = buildDeviceMask(
+                            for: row.constraint, state: simState, remaining: remaining,
+                            vocab: vocab)
+                    } else {
+                        built = (
+                            Self.deviceMask(
+                                allowed: [row.constraint.fallbackTokenID], vocab: vocab),
+                            CBv2TokenConstraintFailure.impossibleState,
+                            false
+                        )
                     }
-                    let mask = Self.deviceMask(allowed: allowed, vocab: vocab)
+                    colFailure = built.failure
                     maskBuildCount += 1
-                    if let key, colFailure == nil { row.masks.insert(key, mask) }
-                    columnMasks.append(mask)
+                    if let key, colFailure == nil {
+                        row.masks.insert(key, built.mask, isFullOpen: built.isFullOpen)
+                    }
+                    columnMasks.append(built.mask)
                 }
                 if let colFailure { simFailure = colFailure }
                 columnFailures.append(colFailure)

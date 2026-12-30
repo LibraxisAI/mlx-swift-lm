@@ -1755,6 +1755,7 @@ public struct CBv2StepTelemetrySnapshot: Sendable, Equatable {
     public var ttftMsP95: Double
     public var stepsExecuted: Int
     public var chainedDecodeSteps: Int
+    public var constrainedChainRedraws: Int
     /// `DispatchTime` uptime of the last launch, finalize or resume. 0 before any step.
     public var lastStepProgressUptimeNanos: UInt64
     /// Running rows not paused by client backpressure. A paused row waits on
@@ -1766,6 +1767,7 @@ public struct CBv2StepTelemetrySnapshot: Sendable, Equatable {
         decodeTokPerS: Double = 0, prefillTokPerS: Double = 0,
         ttftMsLast: Double = 0, ttftMsP50: Double = 0, ttftMsP95: Double = 0,
         stepsExecuted: Int = 0, chainedDecodeSteps: Int = 0,
+        constrainedChainRedraws: Int = 0,
         lastStepProgressUptimeNanos: UInt64 = 0, progressingRequests: Int = 0
     ) {
         self.graphBuildMs = graphBuildMs
@@ -1778,6 +1780,7 @@ public struct CBv2StepTelemetrySnapshot: Sendable, Equatable {
         self.ttftMsP95 = ttftMsP95
         self.stepsExecuted = stepsExecuted
         self.chainedDecodeSteps = chainedDecodeSteps
+        self.constrainedChainRedraws = constrainedChainRedraws
         self.lastStepProgressUptimeNanos = lastStepProgressUptimeNanos
         self.progressingRequests = progressingRequests
     }
@@ -1868,7 +1871,8 @@ struct CBv2StepTelemetryWindow {
     }
 
     func snapshot(
-        stepsExecuted: Int, chainedDecodeSteps: Int, progressingRequests: Int
+        stepsExecuted: Int, chainedDecodeSteps: Int,
+        constrainedChainRedraws: Int = 0, progressingRequests: Int
     ) -> CBv2StepTelemetrySnapshot {
         CBv2StepTelemetrySnapshot(
             graphBuildMs: ewmaBuildMs ?? 0,
@@ -1878,6 +1882,7 @@ struct CBv2StepTelemetryWindow {
             prefillTokPerS: Self.rate(prefillTokens, prefillBusyNanos),
             ttftMsLast: ttftLast, ttftMsP50: ttftP50, ttftMsP95: ttftP95,
             stepsExecuted: stepsExecuted, chainedDecodeSteps: chainedDecodeSteps,
+            constrainedChainRedraws: constrainedChainRedraws,
             lastStepProgressUptimeNanos: lastProgressNanos,
             progressingRequests: progressingRequests)
     }
