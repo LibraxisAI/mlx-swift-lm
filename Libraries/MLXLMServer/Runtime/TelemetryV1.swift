@@ -94,6 +94,24 @@ public struct MLXTelemetryV1: Codable, Sendable, Equatable {
             self.chainedDecodeSteps = chainedDecodeSteps
             self.constrainedChainRedraws = constrainedChainRedraws
         }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                graphBuildMs: try container.decode(Double.self, forKey: .graphBuildMs),
+                gpuEvalWaitMs: try container.decode(Double.self, forKey: .gpuEvalWaitMs),
+                stepWallMs: try container.decode(Double.self, forKey: .stepWallMs),
+                decodeTokPerS: try container.decode(Double.self, forKey: .decodeTokPerS),
+                prefillTokPerS: try container.decode(Double.self, forKey: .prefillTokPerS),
+                ttftMsLast: try container.decode(Double.self, forKey: .ttftMsLast),
+                ttftMsP50: try container.decode(Double.self, forKey: .ttftMsP50),
+                ttftMsP95: try container.decode(Double.self, forKey: .ttftMsP95),
+                stepsExecuted: try container.decode(Int.self, forKey: .stepsExecuted),
+                chainedDecodeSteps: try container.decode(Int.self, forKey: .chainedDecodeSteps),
+                constrainedChainRedraws: try container.decodeIfPresent(
+                    Int.self, forKey: .constrainedChainRedraws) ?? 0
+            )
+        }
     }
 
     public struct MTP: Codable, Sendable, Equatable {

@@ -300,6 +300,7 @@ let package = Package(
             dependencies: [
                 "MLXLMServer",
                 "MLXLMCommon",
+                "MLXGuidedGeneration",
                 "MLXWhisper",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
                 .product(name: "Jinja", package: "swift-jinja"),

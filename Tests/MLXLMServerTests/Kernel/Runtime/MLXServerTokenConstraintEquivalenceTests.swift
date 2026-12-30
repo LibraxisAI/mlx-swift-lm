@@ -7,6 +7,7 @@
 
 import Foundation
 import MLX
+import MLXGuidedGeneration
 import Testing
 
 @testable import MLXLMCommon
@@ -75,32 +76,65 @@ private struct EquivalenceByteTokenizer: MLXLMCommon.Tokenizer {
     }
 }
 
-/// Strips bitmask/cache/chaining opt-ins from `MLXServerTokenConstraint` to serve
-/// as an exact legacy unchained `[Int]` oracle over the same XGrammar grammar.
+/// Independent brute-force unchained `[Int]` oracle backed directly by raw
+/// XGrammar (`GrammarConstraint.computeMask()` + `commitToken(_:)`).
+/// Shares zero masking/unpacking/state-caching code with `MLXServerTokenConstraint`.
 private final class UnoptimizedLegacyOracle: CBv2TokenConstraint, @unchecked Sendable {
-    private let inner: MLXServerTokenConstraint
-    let mode: CBv2TokenConstraintMode
-    let initialState: Int
+    private let lock = NSLock()
+    private let constraint: GrammarConstraint
+    private let vocabSize: Int
+    private var currentState: Int = 0
+    private var terminated: Bool = false
+
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState: Int = 0
     let maxTokens: Int
     let fallbackTokenID: Int
     var allowsChainedDecode: Bool { false }
 
-    init(_ inner: MLXServerTokenConstraint) {
-        self.inner = inner
-        self.mode = inner.mode
-        self.initialState = inner.initialState
-        self.maxTokens = inner.maxTokens
-        self.fallbackTokenID = inner.fallbackTokenID
+    init(constraint: GrammarConstraint, vocabSize: Int, maxTokens: Int, fallbackTokenID: Int) {
+        self.constraint = constraint
+        self.vocabSize = vocabSize
+        self.maxTokens = maxTokens
+        self.fallbackTokenID = fallbackTokenID
     }
 
     func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
-        inner.allowedTokenIDs(state: state, remainingTokens: remainingTokens)
+        lock.withLock {
+            guard state == currentState, remainingTokens > 0, !terminated, vocabSize > 0,
+                let mask = try? constraint.computeMask()
+            else {
+                return []
+            }
+            if !mask.needsApply {
+                return Array(0 ..< vocabSize)
+            }
+            var allowed: [Int] = []
+            for tokenID in 0 ..< vocabSize {
+                let wordIndex = tokenID >> 5
+                guard wordIndex < mask.mask.count else { break }
+                let word = UInt32(bitPattern: mask.mask[wordIndex])
+                if (word & (UInt32(1) << UInt32(tokenID & 31))) != 0 {
+                    allowed.append(tokenID)
+                }
+            }
+            return allowed
+        }
     }
 
     func maskCacheKey(state: Int, remainingTokens: Int) -> Int? { nil }
 
     func nextState(state: Int, tokenID: Int) -> Int? {
-        inner.nextState(state: state, tokenID: tokenID)
+        lock.withLock {
+            guard state == currentState, !terminated, let token = Int32(exactly: tokenID),
+                let result = try? constraint.commitToken(token), result.tokens.isEmpty
+            else {
+                return nil
+            }
+            terminated = result.isTerminated
+            currentState += 1
+            return currentState
+        }
     }
 }
 
@@ -286,15 +320,27 @@ struct MLXServerTokenConstraintEquivalenceTests {
             maskCacheHits: Int
         ) {
             let guided = MLXServerGuidedGeneration()
-            let serverConstraint = try #require(
-                await guided.tokenConstraint(
-                    for: format,
-                    tokenizer: tokenizer,
-                    configuration: ModelConfiguration(id: "equiv/soap"),
+            let constraint: any CBv2TokenConstraint
+            if useOptimized {
+                constraint = try #require(
+                    await guided.tokenConstraint(
+                        for: format,
+                        tokenizer: tokenizer,
+                        configuration: ModelConfiguration(id: "equiv/soap"),
+                        maxTokens: maxTokens,
+                        fallbackTokenID: EquivalenceByteTokenizer.eosID))
+            } else {
+                let rawGrammar = try #require(
+                    await guided.constraint(
+                        for: format,
+                        tokenizer: tokenizer,
+                        configuration: ModelConfiguration(id: "equiv/soap")))
+                constraint = UnoptimizedLegacyOracle(
+                    constraint: rawGrammar.matcher,
+                    vocabSize: rawGrammar.vocabSize,
                     maxTokens: maxTokens,
-                    fallbackTokenID: EquivalenceByteTokenizer.eosID))
-            let constraint: any CBv2TokenConstraint =
-                useOptimized ? serverConstraint : UnoptimizedLegacyOracle(serverConstraint)
+                    fallbackTokenID: EquivalenceByteTokenizer.eosID)
+            }
 
             let layerKinds = [
                 CBv2LayerKind(attention: .full, headDim: 4, kvHeads: 1, queryHeads: 1)
@@ -556,16 +602,39 @@ struct MLXServerTokenConstraintEquivalenceTests {
             redraws: Int
         ) {
             let guided = MLXServerGuidedGeneration()
-            let shortC = try #require(
-                await guided.tokenConstraint(
-                    for: shortFormat, tokenizer: tokenizer,
-                    configuration: ModelConfiguration(id: "equiv/mixed-short"),
-                    maxTokens: 64, fallbackTokenID: EquivalenceByteTokenizer.eosID))
-            let longC = try #require(
-                await guided.tokenConstraint(
-                    for: longFormat, tokenizer: tokenizer,
-                    configuration: ModelConfiguration(id: "equiv/mixed-long"),
-                    maxTokens: 128, fallbackTokenID: EquivalenceByteTokenizer.eosID))
+            let shortConstraint: any CBv2TokenConstraint
+            let longConstraint: any CBv2TokenConstraint
+            if useOptimized {
+                shortConstraint = try #require(
+                    await guided.tokenConstraint(
+                        for: shortFormat, tokenizer: tokenizer,
+                        configuration: ModelConfiguration(id: "equiv/mixed-short"),
+                        maxTokens: 64, fallbackTokenID: EquivalenceByteTokenizer.eosID))
+                longConstraint = try #require(
+                    await guided.tokenConstraint(
+                        for: longFormat, tokenizer: tokenizer,
+                        configuration: ModelConfiguration(id: "equiv/mixed-long"),
+                        maxTokens: 128, fallbackTokenID: EquivalenceByteTokenizer.eosID))
+            } else {
+                let rawShort = try #require(
+                    await guided.constraint(
+                        for: shortFormat, tokenizer: tokenizer,
+                        configuration: ModelConfiguration(id: "equiv/mixed-short")))
+                let rawLong = try #require(
+                    await guided.constraint(
+                        for: longFormat, tokenizer: tokenizer,
+                        configuration: ModelConfiguration(id: "equiv/mixed-long")))
+                shortConstraint = UnoptimizedLegacyOracle(
+                    constraint: rawShort.matcher,
+                    vocabSize: rawShort.vocabSize,
+                    maxTokens: 64,
+                    fallbackTokenID: EquivalenceByteTokenizer.eosID)
+                longConstraint = UnoptimizedLegacyOracle(
+                    constraint: rawLong.matcher,
+                    vocabSize: rawLong.vocabSize,
+                    maxTokens: 128,
+                    fallbackTokenID: EquivalenceByteTokenizer.eosID)
+            }
 
             let layerKinds = [
                 CBv2LayerKind(attention: .full, headDim: 4, kvHeads: 1, queryHeads: 1)
@@ -598,8 +667,7 @@ struct MLXServerTokenConstraintEquivalenceTests {
                             maxTokens: 64,
                             stopTokens: [EquivalenceByteTokenizer.eosID],
                             prefixCacheEnabled: false,
-                            tokenConstraint: useOptimized
-                                ? shortC : UnoptimizedLegacyOracle(shortC)))
+                            tokenConstraint: shortConstraint))
                     let second = try engine.submit(
                         CBv2Request(
                             id: CBv2RequestID(5021),
@@ -608,8 +676,7 @@ struct MLXServerTokenConstraintEquivalenceTests {
                             maxTokens: 128,
                             stopTokens: [EquivalenceByteTokenizer.eosID],
                             prefixCacheEnabled: false,
-                            tokenConstraint: useOptimized
-                                ? longC : UnoptimizedLegacyOracle(longC)))
+                            tokenConstraint: longConstraint))
                     return (first, second)
                 }
 
@@ -655,11 +722,24 @@ struct MLXServerTokenConstraintEquivalenceTests {
             chainedSteps: Int
         ) {
             let guided = MLXServerGuidedGeneration()
-            let serverC = try #require(
-                await guided.tokenConstraint(
-                    for: format, tokenizer: tokenizer,
-                    configuration: ModelConfiguration(id: "equiv/budget-length"),
-                    maxTokens: budget, fallbackTokenID: EquivalenceByteTokenizer.eosID))
+            let budgetConstraint: any CBv2TokenConstraint
+            if useOptimized {
+                budgetConstraint = try #require(
+                    await guided.tokenConstraint(
+                        for: format, tokenizer: tokenizer,
+                        configuration: ModelConfiguration(id: "equiv/budget-length"),
+                        maxTokens: budget, fallbackTokenID: EquivalenceByteTokenizer.eosID))
+            } else {
+                let rawBudget = try #require(
+                    await guided.constraint(
+                        for: format, tokenizer: tokenizer,
+                        configuration: ModelConfiguration(id: "equiv/budget-length")))
+                budgetConstraint = UnoptimizedLegacyOracle(
+                    constraint: rawBudget.matcher,
+                    vocabSize: rawBudget.vocabSize,
+                    maxTokens: budget,
+                    fallbackTokenID: EquivalenceByteTokenizer.eosID)
+            }
             let layerKinds = [
                 CBv2LayerKind(attention: .full, headDim: 4, kvHeads: 1, queryHeads: 1)
             ]
@@ -690,7 +770,7 @@ struct MLXServerTokenConstraintEquivalenceTests {
                     maxTokens: budget,
                     stopTokens: [EquivalenceByteTokenizer.eosID],
                     prefixCacheEnabled: false,
-                    tokenConstraint: useOptimized ? serverC : UnoptimizedLegacyOracle(serverC)))
+                    tokenConstraint: budgetConstraint))
             let collected = await collectEvents(stream)
             let failure = sampler.tokenConstraintFailure(for: id)
             let chained = engine.chainedStepCount
