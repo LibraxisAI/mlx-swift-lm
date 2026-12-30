@@ -339,6 +339,34 @@ XGStatus xg_compile_json_schema_with_whitespace(
     );
 }
 
+XGStatus xg_compile_json_schema_with_options(
+    XGGrammarCompiler *compiler,
+    const char *schema_json,
+    int32_t any_whitespace,
+    int32_t max_whitespace_cnt,
+    XGCompiledGrammar **out_compiled
+) {
+    if (compiler == nullptr) return XG_ERR_INTERNAL;
+    return CompileSchemaInto(
+        schema_json,
+        out_compiled,
+        XG_ERR_INVALID_JSON_SCHEMA,
+        [&](const std::string &s) {
+            std::optional<int> max_ws = max_whitespace_cnt > 0
+                ? std::optional<int>(static_cast<int>(max_whitespace_cnt))
+                : std::nullopt;
+            return compiler->inner.CompileJSONSchema(
+                s,
+                any_whitespace != 0,
+                std::nullopt,
+                std::nullopt,
+                true,
+                max_ws
+            );
+        }
+    );
+}
+
 void xg_compiled_grammar_free(XGCompiledGrammar *compiled) {
     if (compiled == nullptr) return;
     delete compiled;

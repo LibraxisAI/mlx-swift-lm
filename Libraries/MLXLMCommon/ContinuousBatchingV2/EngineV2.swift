@@ -14,6 +14,47 @@ import os
 
 private let log = Logger(subsystem: "darkbloom", category: "CBv2Engine")
 
+/// Errors surfaced when an external caller requests exclusive model access
+/// while `EngineV2` cannot quiesce for it.
+public enum CBv2ExclusiveModelAccessError: Error, LocalizedError, Equatable, Sendable {
+    case engineShuttingDown
+    case engineUnhealthy
+
+    public var errorDescription: String? {
+        switch self {
+        case .engineShuttingDown:
+            "The batching engine is shutting down."
+        case .engineUnhealthy:
+            "The batching engine is unhealthy."
+        }
+    }
+}
+
+/// Idempotent lease that keeps `EngineLoopV2` quiesced between steps while an
+/// external caller (for example the container fallback engine) owns the shared
+/// model weights and compiled caches. Dropping the lease releases it safely.
+public final class CBv2ExclusiveModelAccessLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var onRelease: (@Sendable () -> Void)?
+
+    init(onRelease: @escaping @Sendable () -> Void) {
+        self.onRelease = onRelease
+    }
+
+    public func release() {
+        let callback: (@Sendable () -> Void)? = lock.withLock {
+            let cb = onRelease
+            onRelease = nil
+            return cb
+        }
+        callback?()
+    }
+
+    deinit {
+        release()
+    }
+}
+
 /// Breaks the stream-initializer cycle while preserving the exact stream
 /// generation in its abandonment callback. The identifier is installed
 /// before the stream escapes `registerSubmission`.
@@ -2058,6 +2099,19 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         }
     }
 
+    /// Acquires exclusive access to the shared model weights and compiled
+    /// caches by quiescing `EngineLoopV2` between steps and synchronizing
+    /// Metal GPU/CPU streams. Keep the returned lease alive until the caller's
+    /// generation task and stream synchronization have completely finished.
+    public func acquireExclusiveModelAccess() async throws -> CBv2ExclusiveModelAccessLease {
+        try Task.checkCancellation()
+        let accepting = stateLock.withLock { !rejectingSubmissions }
+        guard accepting else {
+            throw CBv2ExclusiveModelAccessError.engineShuttingDown
+        }
+        return try await loop.acquireExclusiveModelAccess()
+    }
+
     /// Graceful drain: new submissions are rejected, waiting requests are
     /// cancelled, running requests finish naturally, then the loop stops.
     /// Bounded by `CBv2EngineLoopConfig.shutdownTimeout` (default 10 s): if
@@ -2069,6 +2123,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             return  // Never run legacy post-timeout cleanup for a tracked engine.
         }
         beginRejectingSubmissions()
+        loop.beginRejectingExclusiveAccess()
         completeCheckpointCapture?.close()
         completePrefixCache?.close()
         await loop.drain()
@@ -2082,6 +2137,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 .init(engineID: nativeShutdownEngineID, generation: 1, reason: .notTracked))
         }
         beginRejectingSubmissions()
+        loop.beginRejectingExclusiveAccess()
         // Admission close is part of the loop's one post-fence commit, not a
         // repeated/unconditional action by each concurrent shutdown waiter.
         return await loop.drainReportingNativeCompletion()

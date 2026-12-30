@@ -647,6 +647,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
+        assistant.mtp.train(false)
         eval(assistant.mtp)
         if let frspecIds {
             assistant.mtp.installFRSpecHead(ids: frspecIds, target: target)
