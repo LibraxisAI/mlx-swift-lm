@@ -2097,7 +2097,8 @@ final class WhisperModel: Module {
         if let noSpeechId = tokenizer.noSpeechId {
             var sotNonLast: [(origSlot: Int, row: MLXArray)] = []
             for b in 0 ..< batchCount where active[b].captureNoSpeechProb {
-                guard let sotLocal = active[b].promptIds.lastIndex(of: tokenizer.startOfTranscriptId)
+                guard
+                    let sotLocal = active[b].promptIds.lastIndex(of: tokenizer.startOfTranscriptId)
                 else { continue }
                 let sotCol = active[b].padLength + sotLocal
                 if sotCol == maxPromptLen - 1 {
@@ -2410,7 +2411,8 @@ final class WhisperModel: Module {
         }
         let decodedText =
             hasRawTextTokens
-            ? tokenizer.decode(tokens: slot.generated).trimmingCharacters(in: .whitespacesAndNewlines)
+            ? tokenizer.decode(tokens: slot.generated).trimmingCharacters(
+                in: .whitespacesAndNewlines)
             : ""
         let hasLexicalText = decodedText.unicodeScalars.contains {
             CharacterSet.alphanumerics.contains($0)
@@ -2440,7 +2442,8 @@ final class WhisperModel: Module {
     ) -> WhisperWindowOutcome {
         let item = state.input
         let options = item.options
-        let detected = state.resolvedLanguageId.flatMap { tokenizer.idToLanguage[$0] }
+        let detected =
+            state.resolvedLanguageId.flatMap { tokenizer.idToLanguage[$0] }
             ?? options.language
 
         if state.suppressedSilent {
@@ -2701,7 +2704,8 @@ final class WhisperModel: Module {
         let tokenDelta: String?
         if !chosen.tokens.isEmpty {
             let decoded = tokenizer.decode(tokens: chosen.tokens)
-            tokenDelta = decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            tokenDelta =
+                decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? nil : decoded
         } else {
             tokenDelta = nil

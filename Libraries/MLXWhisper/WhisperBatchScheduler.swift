@@ -379,8 +379,9 @@ struct WhisperBatchQueue {
         metaByRequest.compactMap { reqId, meta -> (UUID, Int, Double, UInt64)? in
             guard meta.tier != .live, meta.remainingQueued > 0 else { return nil }
             let waited = now - meta.oldestEnqueuedAt
-            guard meta.skippedShortRounds >= config.maxShortBypassRounds
-                || waited >= config.maxWaitSeconds
+            guard
+                meta.skippedShortRounds >= config.maxShortBypassRounds
+                    || waited >= config.maxWaitSeconds
             else {
                 return nil
             }
@@ -992,10 +993,11 @@ final class WhisperBatchScheduler: @unchecked Sendable {
 
     private func recordWindowOutcome(requestId: UUID, outcome: WhisperWindowOutcome) {
         var readyResult: (PendingRequest, WhisperTranscriptionResult)?
-        var streamEvents: (
-            (@Sendable (WhisperStreamEvent) -> Void),
-            [WhisperStreamEvent]
-        )?
+        var streamEvents:
+            (
+                (@Sendable (WhisperStreamEvent) -> Void),
+                [WhisperStreamEvent]
+            )?
 
         lock.lock()
         guard let pending = requests[requestId], !pending.finished, !pending.cancelled else {

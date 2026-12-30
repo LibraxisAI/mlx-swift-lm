@@ -30,8 +30,8 @@ struct WhisperLivePreemptionTests {
         let nanConfig = WhisperBatchConfig(
             livePriorityMaxSeconds: .nan,
             maxLiveYieldBurst: -3,
-            maxPreemptWaitSeconds: .infinity,
-            maxYieldsPerBatch: -1
+            maxYieldsPerBatch: -1,
+            maxPreemptWaitSeconds: .infinity
         )
         #expect(nanConfig.livePriorityMaxSeconds == 0.0)
         #expect(nanConfig.maxLiveYieldBurst == 0)
@@ -50,15 +50,16 @@ struct WhisperLivePreemptionTests {
             )
         )
 
-        let cases: [(samples: Int, withTimestamps: Bool, isLive: Bool, windows: Int, expectedTs: Bool)] = [
-            (16_000 * 6, true, true, 1, true),
-            (16_000 * 12, true, true, 1, true),
-            (16_000 * 12 + 16, true, false, 1, true),
-            (16_000 * 15, true, false, 1, true),
-            (16_000 * 28, true, false, 1, true),
-            (16_000 * 28, false, false, 1, false),
-            (16_000 * 31, false, false, 2, true),
-        ]
+        let cases:
+            [(samples: Int, withTimestamps: Bool, isLive: Bool, windows: Int, expectedTs: Bool)] = [
+                (16_000 * 6, true, true, 1, true),
+                (16_000 * 12, true, true, 1, true),
+                (16_000 * 12 + 16, true, false, 1, true),
+                (16_000 * 15, true, false, 1, true),
+                (16_000 * 28, true, false, 1, true),
+                (16_000 * 28, false, false, 1, false),
+                (16_000 * 31, false, false, 2, true),
+            ]
 
         for testCase in cases {
             executor.resetRecords()
@@ -87,21 +88,30 @@ struct WhisperLivePreemptionTests {
         )
 
         let pcm15 = [Float](repeating: 0.05, count: 16_000 * 15)
-        async let c1 = coalesceScheduler.transcribe(pcm16kMono: pcm15, options: .init(language: "pl"))
-        async let c2 = coalesceScheduler.transcribe(pcm16kMono: pcm15, options: .init(language: "pl"))
-        async let c3 = coalesceScheduler.transcribe(pcm16kMono: pcm15, options: .init(language: "pl"))
-        async let c4 = coalesceScheduler.transcribe(pcm16kMono: pcm15, options: .init(language: "pl"))
-        async let c5 = coalesceScheduler.transcribe(pcm16kMono: pcm15, options: .init(language: "pl"))
+        async let c1 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm15, options: .init(language: "pl"))
+        async let c2 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm15, options: .init(language: "pl"))
+        async let c3 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm15, options: .init(language: "pl"))
+        async let c4 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm15, options: .init(language: "pl"))
+        async let c5 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm15, options: .init(language: "pl"))
         let results15 = try await [c1, c2, c3, c4, c5]
         #expect(results15.count == 5)
         #expect(coalesceExecutor.recordedBatchSizes.contains(5))
 
         coalesceExecutor.resetRecords()
         let pcm28 = [Float](repeating: 0.05, count: 16_000 * 28)
-        async let b1 = coalesceScheduler.transcribe(pcm16kMono: pcm28, options: .init(language: "pl"))
-        async let b2 = coalesceScheduler.transcribe(pcm16kMono: pcm28, options: .init(language: "pl"))
-        async let b3 = coalesceScheduler.transcribe(pcm16kMono: pcm28, options: .init(language: "pl"))
-        async let b4 = coalesceScheduler.transcribe(pcm16kMono: pcm28, options: .init(language: "pl"))
+        async let b1 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm28, options: .init(language: "pl"))
+        async let b2 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm28, options: .init(language: "pl"))
+        async let b3 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm28, options: .init(language: "pl"))
+        async let b4 = coalesceScheduler.transcribe(
+            pcm16kMono: pcm28, options: .init(language: "pl"))
         let results28 = try await [b1, b2, b3, b4]
         #expect(results28.count == 4)
         #expect(coalesceExecutor.recordedBatchSizes.contains(4))
@@ -152,13 +162,16 @@ struct WhisperLivePreemptionTests {
                     coalesceDelaySeconds: 0.500,
                     livePriorityMaxSeconds: 12.0,
                     maxLiveYieldBurst: 2,
-                    maxPreemptWaitSeconds: 6.0,
-                    maxYieldsPerBatch: 8
+                    maxYieldsPerBatch: 8,
+                    maxPreemptWaitSeconds: 6.0
                 )
             )
 
             let bgTasks = (0 ..< bgCount).map { _ in
-                Task { try await scheduler.transcribe(pcm16kMono: pcm28, options: .init(language: "pl")) }
+                Task {
+                    try await scheduler.transcribe(
+                        pcm16kMono: pcm28, options: .init(language: "pl"))
+                }
             }
             await bgStarted.wait()
 
@@ -252,8 +265,8 @@ struct WhisperLivePreemptionTests {
                     maxBatchSize: 1,
                     coalesceDelaySeconds: 0.0,
                     maxLiveYieldBurst: 2,
-                    maxPreemptWaitSeconds: 6.0,
-                    maxYieldsPerBatch: 1
+                    maxYieldsPerBatch: 1,
+                    maxPreemptWaitSeconds: 6.0
                 )
             )
             let bgTask = Task {
@@ -262,7 +275,9 @@ struct WhisperLivePreemptionTests {
             await bgStarted.wait()
 
             let liveTasks = (0 ..< 3).map { _ in
-                Task { try await scheduler.transcribe(pcm16kMono: pcm6, options: .init(language: "pl")) }
+                Task {
+                    try await scheduler.transcribe(pcm16kMono: pcm6, options: .init(language: "pl"))
+                }
             }
             try await Task.sleep(for: .milliseconds(30))
             proceed.signal()
@@ -280,6 +295,7 @@ struct WhisperLivePreemptionTests {
         do {
             let bgStarted = PreemptionSignal()
             let sawLiveQueued = PreemptionSignal()
+            let emptyYieldDone = PreemptionSignal()
             let state = PreemptionRecorder()
             let executor = SyntheticBatchExecutor(
                 tokenizer: tok,
@@ -306,6 +322,9 @@ struct WhisperLivePreemptionTests {
                             Thread.sleep(forTimeInterval: 0.002)
                         }
                         yieldControl.yieldNow()
+                        // Signal only after the empty yieldNow() returns so realLive
+                        // cannot race in and be served by the first yieldNow().
+                        emptyYieldDone.signal()
                         // Now wait for the real live request; the 1 yield credit must remain intact.
                         let deadline2 = ProcessInfo.processInfo.systemUptime + 2.0
                         while !yieldControl.shouldYield()
@@ -327,8 +346,8 @@ struct WhisperLivePreemptionTests {
                     maxBatchSize: 1,
                     coalesceDelaySeconds: 0.0,
                     maxLiveYieldBurst: 1,
-                    maxPreemptWaitSeconds: 6.0,
-                    maxYieldsPerBatch: 1
+                    maxYieldsPerBatch: 1,
+                    maxPreemptWaitSeconds: 6.0
                 )
             )
             let bgTask = Task {
@@ -347,6 +366,9 @@ struct WhisperLivePreemptionTests {
             } catch is CancellationError {
                 // expected
             }
+
+            await emptyYieldDone.wait()
+            #expect(state.events.isEmpty)
 
             let realLive = Task {
                 try await scheduler.transcribe(pcm16kMono: pcm6, options: .init(language: "pl"))
@@ -391,8 +413,8 @@ struct WhisperLivePreemptionTests {
                     maxBatchSize: 1,
                     coalesceDelaySeconds: 0.0,
                     maxLiveYieldBurst: 2,
-                    maxPreemptWaitSeconds: 2.0,
-                    maxYieldsPerBatch: 8
+                    maxYieldsPerBatch: 8,
+                    maxPreemptWaitSeconds: 2.0
                 ),
                 clock: { fakeClock.now() }
             )
@@ -486,16 +508,19 @@ struct WhisperLivePreemptionTests {
                 clock: { antiStarveClock.now() }
             )
             let l1 = Task {
-                try await antiStarveScheduler.transcribe(pcm16kMono: pcm6, options: .init(language: "pl"))
+                try await antiStarveScheduler.transcribe(
+                    pcm16kMono: pcm6, options: .init(language: "pl"))
             }
             await firstLiveStarted.wait()
             let bg = Task {
-                try await antiStarveScheduler.transcribe(pcm16kMono: pcm28, options: .init(language: "pl"))
+                try await antiStarveScheduler.transcribe(
+                    pcm16kMono: pcm28, options: .init(language: "pl"))
             }
             try await Task.sleep(for: .milliseconds(20))
             antiStarveClock.advance(by: 61.0)
             let l2 = Task {
-                try await antiStarveScheduler.transcribe(pcm16kMono: pcm6, options: .init(language: "pl"))
+                try await antiStarveScheduler.transcribe(
+                    pcm16kMono: pcm6, options: .init(language: "pl"))
             }
             try await Task.sleep(for: .milliseconds(20))
             firstLiveRelease.signal()
@@ -626,7 +651,8 @@ struct WhisperLivePreemptionTests {
                     if count == 1 {
                         firstStarted.signal()
                         releaseFirst.wait()
-                        state.setNestedShouldYield(liveSchedulerBox.scheduler?.shouldYieldForLive() ?? true)
+                        state.setNestedShouldYield(
+                            liveSchedulerBox.scheduler?.shouldYieldForLive() ?? true)
                     }
                 }
             }
@@ -854,7 +880,9 @@ struct WhisperLivePreemptionTests {
 
     // MARK: - 7. Tiny Synthetic WhisperModel Exact Greedy Parity
 
-    @Test("Tiny synthetic WhisperModel matches baseline exactly under forced yield and cross-KV rebuild")
+    @Test(
+        "Tiny synthetic WhisperModel matches baseline exactly under forced yield and cross-KV rebuild"
+    )
     func tinySyntheticModelParityWithForcedYield() throws {
         let model = try SyntheticWhisperFixture.makeTinyModel()
         let optsPl = WhisperTranscriptionOptions(
@@ -1279,7 +1307,8 @@ private final class SyntheticBatchExecutor: WhisperBatchExecuting, @unchecked Se
     private var _recordedBatchSizes: [Int] = []
     private var _recordedItems: [WhisperBatchInput] = []
     private let onControl: ((String) -> Void)?
-    private let onExecute: (([WhisperBatchInput], WhisperBatchYieldControl?, SyntheticBatchExecutor) -> Void)?
+    private let onExecute:
+        (([WhisperBatchInput], WhisperBatchYieldControl?, SyntheticBatchExecutor) -> Void)?
 
     var cacheClearCount: Int {
         lock.lock()
@@ -1316,7 +1345,9 @@ private final class SyntheticBatchExecutor: WhisperBatchExecuting, @unchecked Se
         tokenizer: WhisperTokenizer,
         cacheMemoryBytes: Int = 0,
         onControl: ((String) -> Void)? = nil,
-        onExecute: (([WhisperBatchInput], WhisperBatchYieldControl?, SyntheticBatchExecutor) -> Void)? = nil
+        onExecute: (
+            ([WhisperBatchInput], WhisperBatchYieldControl?, SyntheticBatchExecutor) -> Void
+        )? = nil
     ) {
         self.config = SyntheticWhisperFixture.makeConfig()
         self.tokenizer = tokenizer
