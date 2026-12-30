@@ -75,19 +75,32 @@ public struct OpenAIResponseTextFormat: Codable, Sendable, Equatable {
     public var description: String?
     public var schema: JSONValue?
     public var strict: Bool?
+    /// Compacted raw schema JSON captured from the wire before `JSONDecoder`
+    /// decodes `schema` into an unordered dictionary. Never read from or written to the wire.
+    public var rawSchemaJSON: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case name
+        case description
+        case schema
+        case strict
+    }
 
     public init(
         type: OpenAIResponseFormatType,
         name: String? = nil,
         description: String? = nil,
         schema: JSONValue? = nil,
-        strict: Bool? = nil
+        strict: Bool? = nil,
+        rawSchemaJSON: String? = nil
     ) {
         self.type = type
         self.name = name
         self.description = description
         self.schema = schema
         self.strict = strict
+        self.rawSchemaJSON = rawSchemaJSON
     }
 
     var responseFormat: OpenAIResponseFormat {
@@ -100,7 +113,13 @@ public struct OpenAIResponseTextFormat: Codable, Sendable, Equatable {
             .init(
                 type: .jsonSchema,
                 jsonSchema: schema.map {
-                    .init(name: name, description: description, strict: strict, schema: $0)
+                    .init(
+                        name: name,
+                        description: description,
+                        strict: strict,
+                        schema: $0,
+                        rawSchemaJSON: rawSchemaJSON
+                    )
                 }
             )
         }
@@ -198,6 +217,29 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         self.maxOutputTokens = maxOutputTokens
         self.metadata = metadata
         self.chatTemplateKwargs = chatTemplateKwargs
+    }
+
+    mutating func attachPreservedSchemaOrder(from rawData: Data) {
+        guard text?.format?.type == .jsonSchema,
+            text?.format?.schema != nil
+        else {
+            return
+        }
+        if let rawSchema = JSONSchemaSourceExtractor.extractResponsesTextSchema(from: rawData) {
+            text?.format?.rawSchemaJSON = rawSchema
+        } else {
+            text?.format?.rawSchemaJSON = nil
+            JSONSchemaSourceExtractor.logFallbackToSortedKeys(endpoint: "/v1/responses")
+        }
+    }
+
+    public static func decodePreservingSchemaOrder(
+        from data: Data,
+        using decoder: JSONDecoder = JSONDecoder()
+    ) throws -> Self {
+        var request = try decoder.decode(Self.self, from: data)
+        request.attachPreservedSchemaOrder(from: data)
+        return request
     }
 
     public var chatCompletionRequest: OpenAIChatCompletionRequest {

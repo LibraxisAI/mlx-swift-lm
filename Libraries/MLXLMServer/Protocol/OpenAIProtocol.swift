@@ -777,6 +777,47 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         self.chatTemplateKwargs = chatTemplateKwargs
     }
 
+    mutating func attachPreservedSchemaOrder(from rawData: Data) {
+        guard responseFormat?.type == .jsonSchema,
+            responseFormat?.jsonSchema != nil
+        else {
+            return
+        }
+        if let rawSchema = JSONSchemaSourceExtractor.extractChatResponseSchema(from: rawData) {
+            responseFormat?.jsonSchema?.rawSchemaJSON = rawSchema
+        } else {
+            responseFormat?.jsonSchema?.rawSchemaJSON = nil
+            JSONSchemaSourceExtractor.logFallbackToSortedKeys(endpoint: "/v1/chat/completions")
+        }
+    }
+
+    static func attachPreservedBatchSchemaOrder(to requests: inout [Self], from rawData: Data) {
+        let schemas = JSONSchemaSourceExtractor.extractBatchChatResponseSchemas(from: rawData)
+        for index in requests.indices {
+            guard requests[index].responseFormat?.type == .jsonSchema,
+                requests[index].responseFormat?.jsonSchema != nil
+            else {
+                continue
+            }
+            if let schemas, index < schemas.count, let rawSchema = schemas[index] {
+                requests[index].responseFormat?.jsonSchema?.rawSchemaJSON = rawSchema
+            } else {
+                JSONSchemaSourceExtractor.logFallbackToSortedKeys(
+                    endpoint: "/v1/chat/completions/batch"
+                )
+            }
+        }
+    }
+
+    public static func decodePreservingSchemaOrder(
+        from data: Data,
+        using decoder: JSONDecoder = JSONDecoder()
+    ) throws -> Self {
+        var request = try decoder.decode(Self.self, from: data)
+        request.attachPreservedSchemaOrder(from: data)
+        return request
+    }
+
     /// The first unsupported content part type across the messages
     /// (``OpenAIMessageContent/unsupportedPartType``), in message order.
     public var unsupportedContentPartType: String? {

@@ -14,17 +14,39 @@ public struct OpenAIJSONSchemaResponseFormat: Codable, Sendable, Equatable {
     public var description: String?
     public var strict: Bool?
     public var schema: JSONValue
+    /// Compacted raw schema JSON captured from the wire before `JSONDecoder`
+    /// decodes `schema` into an unordered dictionary. Never read from or written to the wire.
+    public var rawSchemaJSON: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case description
+        case strict
+        case schema
+    }
 
     public init(
         name: String? = nil,
         description: String? = nil,
         strict: Bool? = nil,
-        schema: JSONValue
+        schema: JSONValue,
+        rawSchemaJSON: String? = nil
     ) {
         self.name = name
         self.description = description
         self.strict = strict
         self.schema = schema
+        self.rawSchemaJSON = rawSchemaJSON
+    }
+
+    public func serializedSchemaJSON() throws -> String {
+        if let rawSchemaJSON {
+            return JSONSchemaSourceExtractor.compactPreservingKeyOrder(rawSchemaJSON)
+                ?? rawSchemaJSON
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try String(decoding: encoder.encode(schema), as: UTF8.self)
     }
 }
 

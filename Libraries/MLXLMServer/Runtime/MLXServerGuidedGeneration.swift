@@ -120,9 +120,7 @@ actor MLXServerGuidedGeneration {
                 throw MLXOpenAIServiceError.invalidResponseFormatOutput(
                     "response_format json_schema requires a json_schema payload")
             }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            return try String(decoding: encoder.encode(schema.schema), as: UTF8.self)
+            return try schema.serializedSchemaJSON()
         }
     }
 
