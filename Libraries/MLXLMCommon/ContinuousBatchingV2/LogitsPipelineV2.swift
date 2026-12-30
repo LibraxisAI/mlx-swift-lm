@@ -125,6 +125,9 @@ public final class LogitsPipelineV2 {
     /// Stage (4)'s top-k-first plan (`TopKFirstPlan`), nil when every row
     /// takes the full sort.
     private var topKFirst: TopKFirstPlan?
+    /// `[B, 1]` bool mask of greedy rows when `anyTopKPMinP` is true, so stage (4)
+    /// leaves greedy logits untouched across both sort paths.
+    private var greedyRows: MLXArray?
     private var biasMatrix: MLXArray?  // [B, vocab] float32
 
     // Penalty state (incrementally maintained; see `commit`).
@@ -244,6 +247,10 @@ public final class LogitsPipelineV2 {
             ? TopKFirstPlan(
                 topKs: topKs, sampled: rows.map { $0.params.temperature >= Self.greedyEpsilon },
                 vocabSize: vocabSize) : nil
+        greedyRows =
+            anyTopKPMinP && rows.contains { $0.params.temperature < Self.greedyEpsilon }
+            ? MLXArray(rows.map { $0.params.temperature < Self.greedyEpsilon }).reshaped([b, 1])
+            : nil
 
         biasMatrix = anyBias ? Self.buildBiasMatrix(rows: rows, vocabSize: vocabSize) : nil
 
@@ -288,6 +295,7 @@ public final class LogitsPipelineV2 {
         topP = nil
         minP = nil
         topKFirst = nil
+        greedyRows = nil
         biasMatrix = nil
         outputCounts = nil
         repWindowCounts = nil
@@ -381,7 +389,9 @@ public final class LogitsPipelineV2 {
 
         // (4) top-k / top-p / min-p via one descending sort + cumsum.
         if anyTopKPMinP, let topK, let topP, let minP {
-            x = Self.applyTopKTopPMinP(x, topK: topK, topP: topP, minP: minP, topKFirst: topKFirst)
+            x = Self.applyTopKTopPMinP(
+                x, topK: topK, topP: topP, minP: minP,
+                topKFirst: topKFirst, greedyRows: greedyRows)
         }
 
         return Output(sampling: x, rawLogprobs: rawLogprobs)
@@ -506,25 +516,31 @@ public final class LogitsPipelineV2 {
     }
 
     /// Stage (4). Rows in `topKFirst` sort only their top-k candidates
-    /// (`applyTopKFirst`), greedy rows beside them are left as they are, and
-    /// every other row takes the single full sort (`applyFullSort`).
+    /// (`applyTopKFirst`), every other sampled row takes the single full sort
+    /// (`applyFullSort`), and greedy rows are left untouched across both paths
+    /// so extreme penalties cannot produce `NaN` via softmax overflow.
     static func applyTopKTopPMinP(
         _ logits: MLXArray, topK: MLXArray, topP: MLXArray, minP: MLXArray,
-        topKFirst: TopKFirstPlan? = nil
+        topKFirst: TopKFirstPlan? = nil, greedyRows: MLXArray? = nil
     ) -> MLXArray {
-        guard let topKFirst else {
-            return applyFullSort(logits, topK: topK, topP: topP, minP: minP)
+        let filtered: MLXArray
+        if let topKFirst {
+            let candidates = applyTopKFirst(
+                logits, width: topKFirst.width, topK: topK, topP: topP, minP: minP)
+            if topKFirst.needsFullSort, let fastRows = topKFirst.fastRows {
+                filtered = which(
+                    fastRows, candidates,
+                    applyFullSort(logits, topK: topK, topP: topP, minP: minP))
+            } else {
+                filtered = candidates
+            }
+        } else {
+            filtered = applyFullSort(logits, topK: topK, topP: topP, minP: minP)
         }
-        let candidates = applyTopKFirst(
-            logits, width: topKFirst.width, topK: topK, topP: topP, minP: minP)
-        if topKFirst.needsFullSort, let fastRows = topKFirst.fastRows {
-            return which(
-                fastRows, candidates, applyFullSort(logits, topK: topK, topP: topP, minP: minP))
+        if let greedyRows = greedyRows ?? topKFirst?.greedyRows {
+            return which(greedyRows, logits, filtered)
         }
-        if let greedyRows = topKFirst.greedyRows {
-            return which(greedyRows, logits, candidates)
-        }
-        return candidates
+        return filtered
     }
 
     /// Single-sort implementation of stage (4). All three filters share one
