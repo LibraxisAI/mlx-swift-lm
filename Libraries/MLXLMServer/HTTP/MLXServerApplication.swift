@@ -179,10 +179,12 @@ public enum MLXServerApplication {
         let handler:
             @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
-                let chatRequest = try await request.decodeJSONBody(
+                let decoded = try await request.decodeJSONBodyWithRawData(
                     as: OpenAIChatCompletionRequest.self,
                     context: context
                 )
+                var chatRequest = decoded.value
+                chatRequest.attachPreservedSchemaOrder(from: decoded.rawData)
                 if chatRequest.stream == true {
                     let frames = try await service.streamChatCompletionFrames(
                         request: chatRequest, frameGenerationErrors: true)
@@ -194,9 +196,13 @@ public enum MLXServerApplication {
         router.post("/v1/chat/completions", use: handler)
         router.post("/chat/completions", use: handler)
         router.post("/v1/chat/completions/batch") { request, context async throws -> Response in
-            let requests = try await request.decodeJSONBody(
+            let decoded = try await request.decodeJSONBodyWithRawData(
                 as: [OpenAIChatCompletionRequest].self,
                 context: context
+            )
+            var requests = decoded.value
+            OpenAIChatCompletionRequest.attachPreservedBatchSchemaOrder(
+                to: &requests, from: decoded.rawData
             )
             var responses: [OpenAIChatCompletionResponse] = []
             for chatRequest in requests {
@@ -239,10 +245,12 @@ public enum MLXServerApplication {
         let create:
             @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
-                let responseRequest = try await request.decodeJSONBody(
+                let decoded = try await request.decodeJSONBodyWithRawData(
                     as: OpenAIResponseRequest.self,
                     context: context
                 )
+                var responseRequest = decoded.value
+                responseRequest.attachPreservedSchemaOrder(from: decoded.rawData)
                 if responseRequest.stream == true {
                     let frames = try await service.streamResponseFrames(request: responseRequest)
                     return sseResponse(frames)
@@ -386,6 +394,25 @@ extension Request {
         }
         do {
             return try await decode(as: type, context: jsonContext)
+        } catch let error as any HTTPResponseError where error.status == .contentTooLarge {
+            throw JSONBodyTooLarge()
+        }
+    }
+
+    fileprivate func decodeJSONBodyWithRawData<Value: Decodable>(
+        as type: Value.Type, context: BasicRequestContext
+    ) async throws -> (value: Value, rawData: Data) {
+        let jsonContext = JSONBodyContext(context: context)
+        if let declared = headers[.contentLength].flatMap(Int.init),
+            declared > jsonContext.maxUploadSize
+        {
+            throw JSONBodyTooLarge()
+        }
+        do {
+            let buffer = try await body.collect(upTo: jsonContext.maxUploadSize)
+            let bufferedRequest = Request(head: head, body: .init(buffer: buffer))
+            let value = try await bufferedRequest.decode(as: type, context: jsonContext)
+            return (value, Data(buffer.readableBytesView))
         } catch let error as any HTTPResponseError where error.status == .contentTooLarge {
             throw JSONBodyTooLarge()
         }

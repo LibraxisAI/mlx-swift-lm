@@ -777,6 +777,43 @@ public struct OpenAIChatCompletionRequest: Codable, Sendable, Equatable {
         self.chatTemplateKwargs = chatTemplateKwargs
     }
 
+    mutating func attachPreservedSchemaOrder(from rawData: Data) {
+        guard responseFormat?.type == .jsonSchema,
+            responseFormat?.jsonSchema != nil
+        else {
+            return
+        }
+        responseFormat?.jsonSchema?.rawSchemaJSON =
+            JSONSchemaSourceExtractor.extractChatResponseSchema(from: rawData)
+    }
+
+    static func attachPreservedBatchSchemaOrder(to requests: inout [Self], from rawData: Data) {
+        guard
+            let schemas = JSONSchemaSourceExtractor.extractBatchChatResponseSchemas(from: rawData)
+        else {
+            return
+        }
+        let count = min(requests.count, schemas.count)
+        for index in 0 ..< count {
+            guard requests[index].responseFormat?.type == .jsonSchema,
+                requests[index].responseFormat?.jsonSchema != nil,
+                let rawSchema = schemas[index]
+            else {
+                continue
+            }
+            requests[index].responseFormat?.jsonSchema?.rawSchemaJSON = rawSchema
+        }
+    }
+
+    public static func decodePreservingSchemaOrder(
+        from data: Data,
+        using decoder: JSONDecoder = JSONDecoder()
+    ) throws -> Self {
+        var request = try decoder.decode(Self.self, from: data)
+        request.attachPreservedSchemaOrder(from: data)
+        return request
+    }
+
     /// The first unsupported content part type across the messages
     /// (``OpenAIMessageContent/unsupportedPartType``), in message order.
     public var unsupportedContentPartType: String? {

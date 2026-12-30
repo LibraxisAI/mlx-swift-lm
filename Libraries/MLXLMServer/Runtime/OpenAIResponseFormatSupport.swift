@@ -82,7 +82,7 @@ public enum OpenAIResponseFormatSupport {
                     "response_format json_schema requires a json_schema payload"
                 )
             }
-            let schemaText = try schema.schema.encodedJSONString()
+            let schemaText = try schema.serializedSchemaJSON()
             let strictText =
                 schema.strict == true
                 ? " The output must strictly conform to the schema."
@@ -294,11 +294,6 @@ extension JSONValue {
         default:
             return nil
         }
-    }
-
-    fileprivate func encodedJSONString() throws -> String {
-        let data = try JSONEncoder.openAIServer.encode(self)
-        return String(decoding: data, as: UTF8.self)
     }
 }
 
