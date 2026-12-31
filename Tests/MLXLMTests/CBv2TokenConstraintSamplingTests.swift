@@ -353,6 +353,90 @@ struct CBv2TokenConstraintSamplingTests {
             .asArray(Int32.self)
         #expect(sampled == [1])
     }
+
+    @Test("greedy constrained row with extreme penalty bypasses top-p/top-k filter beside sampled neighbors")
+    func greedyRowWithExtremePenaltyBypassesTopPFilter() throws {
+        try ensureConstraintTestMetallib()
+        let sampler = CBv2DefaultSampler(fallbackSeed: 1)
+        let greedyID = CBv2RequestID(90)
+        let sampledID = CBv2RequestID(91)
+        let params = [
+            // outputTokens contains token 1 twice -> 1.0 - (-2e38) * 2.0 overflows to +inf.
+            // Without bypassing stage (4) on greedy rows, softmax([+inf, -inf, ...]) yields NaN
+            // and collapses argmax to forbidden token 0 (tool_constraint_impossible_state).
+            CBv2SamplingParams(
+                temperature: 0,
+                frequencyPenalty: -2e38),
+            CBv2SamplingParams(
+                temperature: 1,
+                topP: 0.9,
+                topK: 0,
+                seed: 3),
+        ]
+        let rows = [
+            CBv2SamplerRow(
+                id: greedyID, params: params[0], promptTokens: [0],
+                outputTokens: [1, 1],
+                tokenConstraint: FixedTokenConstraint([1, 1, 1]), maxTokens: 4),
+            CBv2SamplerRow(
+                id: sampledID, params: params[1], promptTokens: [0],
+                outputTokens: [],
+                tokenConstraint: nil, maxTokens: 2),
+        ]
+        let sampled = sampler.sample(
+            logits: MLXArray([
+                Float(0), 1, 2, 100,
+                Float(0), 1, 2, 3,
+            ], [2, 4]),
+            params: params,
+            requestIDs: [greedyID, sampledID],
+            stepIndex: 0,
+            pendingSampledTokens: nil,
+            rowContext: { rows })
+            .asArray(Int32.self)
+        #expect(sampled[0] == 1)
+        #expect(sampler.tokenConstraintFailure(for: greedyID) == nil)
+
+        // Direct check of LogitsPipelineV2 stage (4) across BOTH paths:
+        // (a) full-sort path (topKFirst == nil), and
+        // (b) mixed topKFirst + needsFullSort path (small topK row + topP-only row + greedy row).
+        let vocab = 8
+        let negInf: Float = -.infinity
+        let posInf: Float = .infinity
+        let greedyOverflowValues: [Float] = [
+            negInf, posInf, negInf, negInf, negInf, negInf, negInf, negInf,
+            0, 1, 2, 3, 4, 5, 6, 7,
+            0, 1, 2, 3, 4, 5, 6, 7,
+        ]
+        let greedyOverflow = MLXArray(greedyOverflowValues, [3, vocab])
+        let topK = MLXArray([Int32(vocab), Int32(vocab), Int32(2)]).reshaped([3, 1])
+        let topP = MLXArray([Float(2), Float(0.9), Float(0.9)]).reshaped([3, 1])
+        let minP = MLXArray([Float(0), Float(0), Float(0)]).reshaped([3, 1])
+        let greedyMask = MLXArray([true, false, false]).reshaped([3, 1])
+
+        let fullSortFiltered = LogitsPipelineV2.applyTopKTopPMinP(
+            greedyOverflow, topK: topK, topP: topP, minP: minP,
+            topKFirst: nil, greedyRows: greedyMask)
+        let fullSortRow0 = fullSortFiltered[0].asArray(Float.self)
+        #expect(fullSortRow0[1] == .infinity)
+        #expect(!fullSortRow0[1].isNaN)
+        #expect(argMax(fullSortFiltered[0], axis: -1).item(Int32.self) == 1)
+
+        let mixedPlan = try #require(
+            LogitsPipelineV2.TopKFirstPlan(
+                topKs: [Int32(vocab), Int32(vocab), Int32(2)],
+                sampled: [false, true, true],
+                vocabSize: vocab,
+                enabled: true))
+        #expect(mixedPlan.needsFullSort)
+        let mixedFiltered = LogitsPipelineV2.applyTopKTopPMinP(
+            greedyOverflow, topK: topK, topP: topP, minP: minP,
+            topKFirst: mixedPlan, greedyRows: greedyMask)
+        let mixedRow0 = mixedFiltered[0].asArray(Float.self)
+        #expect(mixedRow0[1] == .infinity)
+        #expect(!mixedRow0[1].isNaN)
+        #expect(argMax(mixedFiltered[0], axis: -1).item(Int32.self) == 1)
+    }
 }
 
 private func durationMilliseconds(_ duration: Duration) -> Double {

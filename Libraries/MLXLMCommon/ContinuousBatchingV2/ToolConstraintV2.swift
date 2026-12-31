@@ -67,6 +67,23 @@ extension CBv2TokenConstraint {
     public var allowsChainedDecode: Bool { false }
 }
 
+/// Compact mask representation avoiding `O(vocab)` `[Int]` unpack/repack on CPU.
+public enum CBv2TokenMask: Equatable, Sendable {
+    /// Every token in `0 ..< validBits` is allowed (e.g. XGrammar `needsApply == false`).
+    case open(validBits: Int)
+    /// Packed little-endian bitmask: bit `(tokenID % 32)` of `words[tokenID / 32]` is 1 iff
+    /// `tokenID` is allowed. Only bits `< validBits` are valid; trailing bits are ignored.
+    case packedBitmask(words: [Int32], validBits: Int)
+    /// Impossible state (no valid token; sampler fails closed on `fallbackTokenID`).
+    case impossible
+}
+
+/// Optional fast-path protocol for token constraints that natively produce
+/// packed bitmasks or open masks (such as XGrammar).
+public protocol CBv2BitmaskTokenConstraint: CBv2TokenConstraint {
+    func tokenMask(state: Int, remainingTokens: Int) -> CBv2TokenMask
+}
+
 /// A grammar with opaque spans that can use MTP without previewing mutable state.
 /// Masks in these spans must be independent of the positive remaining budget.
 public protocol CBv2FreeSpanTokenConstraint: CBv2TokenConstraint {

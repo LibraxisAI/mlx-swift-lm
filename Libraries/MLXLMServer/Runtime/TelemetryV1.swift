@@ -60,6 +60,7 @@ public struct MLXTelemetryV1: Codable, Sendable, Equatable {
         public var ttftMsP95: Double
         public var stepsExecuted: Int
         public var chainedDecodeSteps: Int
+        public var constrainedChainRedraws: Int
 
         private enum CodingKeys: String, CodingKey {
             case graphBuildMs = "graph_build_ms"
@@ -72,13 +73,14 @@ public struct MLXTelemetryV1: Codable, Sendable, Equatable {
             case ttftMsP95 = "ttft_ms_p95"
             case stepsExecuted = "steps_executed"
             case chainedDecodeSteps = "chained_decode_steps"
+            case constrainedChainRedraws = "constrained_chain_redraws"
         }
 
         public init(
             graphBuildMs: Double = 0, gpuEvalWaitMs: Double = 0, stepWallMs: Double = 0,
             decodeTokPerS: Double = 0, prefillTokPerS: Double = 0, ttftMsLast: Double = 0,
             ttftMsP50: Double = 0, ttftMsP95: Double = 0, stepsExecuted: Int = 0,
-            chainedDecodeSteps: Int = 0
+            chainedDecodeSteps: Int = 0, constrainedChainRedraws: Int = 0
         ) {
             self.graphBuildMs = finiteOrZero(graphBuildMs)
             self.gpuEvalWaitMs = finiteOrZero(gpuEvalWaitMs)
@@ -90,6 +92,25 @@ public struct MLXTelemetryV1: Codable, Sendable, Equatable {
             self.ttftMsP95 = finiteOrZero(ttftMsP95)
             self.stepsExecuted = stepsExecuted
             self.chainedDecodeSteps = chainedDecodeSteps
+            self.constrainedChainRedraws = constrainedChainRedraws
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                graphBuildMs: try container.decode(Double.self, forKey: .graphBuildMs),
+                gpuEvalWaitMs: try container.decode(Double.self, forKey: .gpuEvalWaitMs),
+                stepWallMs: try container.decode(Double.self, forKey: .stepWallMs),
+                decodeTokPerS: try container.decode(Double.self, forKey: .decodeTokPerS),
+                prefillTokPerS: try container.decode(Double.self, forKey: .prefillTokPerS),
+                ttftMsLast: try container.decode(Double.self, forKey: .ttftMsLast),
+                ttftMsP50: try container.decode(Double.self, forKey: .ttftMsP50),
+                ttftMsP95: try container.decode(Double.self, forKey: .ttftMsP95),
+                stepsExecuted: try container.decode(Int.self, forKey: .stepsExecuted),
+                chainedDecodeSteps: try container.decode(Int.self, forKey: .chainedDecodeSteps),
+                constrainedChainRedraws: try container.decodeIfPresent(
+                    Int.self, forKey: .constrainedChainRedraws) ?? 0
+            )
         }
     }
 

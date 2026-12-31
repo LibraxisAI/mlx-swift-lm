@@ -98,8 +98,9 @@ actor MLXServerGuidedGeneration {
         maxTokens: Int,
         fallbackTokenID: Int
     ) throws -> MLXServerTokenConstraint? {
-        guard let grammar = try constraint(
-            for: format, tokenizer: hostTokenizer, configuration: configuration)
+        guard
+            let grammar = try constraint(
+                for: format, tokenizer: hostTokenizer, configuration: configuration)
         else {
             return nil
         }
@@ -209,16 +210,22 @@ actor MLXServerGuidedGeneration {
 }
 
 /// Advances a request's grammar only when CBv2 confirms the sampled token.
-final class MLXServerTokenConstraint: CBv2TokenConstraint, @unchecked Sendable {
+final class MLXServerTokenConstraint: CBv2BitmaskTokenConstraint, @unchecked Sendable {
+    private static let knownMaskCapacity = 8
+
     let mode: CBv2TokenConstraintMode = .required
     let initialState = 0
     let maxTokens: Int
     let fallbackTokenID: Int
+    var allowsChainedDecode: Bool { true }
 
     private let constraint: GrammarConstraint
     private let vocabSize: Int
     private let lock = NSLock()
     private var currentState = 0
+    private var currentMask: CBv2TokenMask
+    private var nextStateID = 1
+    private var knownMasks: [(stateID: Int, hash: UInt64, mask: CBv2TokenMask)] = []
 
     init(
         constraint: GrammarConstraint, vocabSize: Int, maxTokens: Int, fallbackTokenID: Int
@@ -227,18 +234,50 @@ final class MLXServerTokenConstraint: CBv2TokenConstraint, @unchecked Sendable {
         self.vocabSize = vocabSize
         self.maxTokens = maxTokens
         self.fallbackTokenID = fallbackTokenID
+        // Keep stateID 0 reserved for the unadvanced initialState so configure()
+        // replays fail loudly instead of aliasing a post-commit mask.
+        self.currentMask = Self.captureMask(from: constraint, vocabSize: vocabSize)
+    }
+
+    func maskCacheKey(state: Int, remainingTokens: Int) -> Int? {
+        remainingTokens > 0 ? state : nil
+    }
+
+    func tokenMask(state: Int, remainingTokens: Int) -> CBv2TokenMask {
+        lock.withLock {
+            guard state == currentState, remainingTokens > 0 else { return .impossible }
+            return currentMask
+        }
     }
 
     func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
-        lock.withLock {
-            guard state == currentState, remainingTokens > 0 else { return [] }
-            guard let mask = try? constraint.computeMask() else { return [] }
-            if !mask.needsApply { return Array(0 ..< vocabSize) }
+        switch tokenMask(state: state, remainingTokens: remainingTokens) {
+        case .impossible:
+            return []
+        case .open(let validBits):
+            return validBits > 0 ? Array(0 ..< validBits) : []
+        case .packedBitmask(let words, let validBits):
+            guard validBits > 0 else { return [] }
             var tokenIDs: [Int] = []
-            for tokenID in 0 ..< vocabSize {
-                let word = UInt32(bitPattern: mask.mask[tokenID / 32])
-                if word & (UInt32(1) << UInt32(tokenID % 32)) != 0 {
-                    tokenIDs.append(tokenID)
+            let fullWords = min(words.count, validBits / 32)
+            for wordIndex in 0 ..< fullWords {
+                var word = UInt32(bitPattern: words[wordIndex])
+                let base = wordIndex * 32
+                while word != 0 {
+                    let bit = word.trailingZeroBitCount
+                    tokenIDs.append(base + bit)
+                    word &= word &- 1
+                }
+            }
+            let tailBits = validBits % 32
+            if tailBits != 0, fullWords < words.count {
+                var word =
+                    UInt32(bitPattern: words[fullWords]) & ((UInt32(1) << UInt32(tailBits)) - 1)
+                let base = fullWords * 32
+                while word != 0 {
+                    let bit = word.trailingZeroBitCount
+                    tokenIDs.append(base + bit)
+                    word &= word &- 1
                 }
             }
             return tokenIDs
@@ -252,8 +291,86 @@ final class MLXServerTokenConstraint: CBv2TokenConstraint, @unchecked Sendable {
             else {
                 return nil
             }
-            currentState += 1
-            return currentState
+            // XGrammar forbids computeMask() after accepting a stop token.
+            if result.isTerminated {
+                let id = nextStateID
+                nextStateID += 1
+                currentState = id
+                currentMask = .impossible
+                return id
+            }
+            let nextMask = Self.captureMask(from: constraint, vocabSize: vocabSize)
+            if nextMask == .impossible {
+                let id = nextStateID
+                nextStateID += 1
+                currentState = id
+                currentMask = .impossible
+                return id
+            }
+            let hash = Self.maskHash(nextMask)
+            if let index = knownMasks.firstIndex(where: { $0.hash == hash && $0.mask == nextMask })
+            {
+                let entry = knownMasks.remove(at: index)
+                knownMasks.append(entry)
+                currentState = entry.stateID
+                currentMask = entry.mask
+                return entry.stateID
+            }
+            let id = nextStateID
+            nextStateID += 1
+            if knownMasks.count >= Self.knownMaskCapacity {
+                knownMasks.removeFirst()
+            }
+            knownMasks.append((stateID: id, hash: hash, mask: nextMask))
+            currentState = id
+            currentMask = nextMask
+            return id
         }
+    }
+
+    private static func captureMask(
+        from constraint: GrammarConstraint, vocabSize: Int
+    ) -> CBv2TokenMask {
+        guard vocabSize > 0, let mask = try? constraint.computeMask() else { return .impossible }
+        if !mask.needsApply { return .open(validBits: vocabSize) }
+        let wordCount = (vocabSize - 1) / 32 + 1
+        let copyCount = min(mask.mask.count, wordCount)
+        guard copyCount > 0 else { return .impossible }
+        var normalized = [Int32](repeating: 0, count: wordCount)
+        var hasAllowed = false
+        let tailBits = vocabSize % 32
+        for index in 0 ..< copyCount {
+            var word = UInt32(bitPattern: mask.mask[index])
+            if tailBits != 0, index == wordCount - 1 {
+                word &= (UInt32(1) << UInt32(tailBits)) - 1
+            }
+            normalized[index] = Int32(bitPattern: word)
+            if word != 0 { hasAllowed = true }
+        }
+        guard hasAllowed else { return .impossible }
+        return .packedBitmask(words: normalized, validBits: vocabSize)
+    }
+
+    private static func maskHash(_ mask: CBv2TokenMask) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        func mix(_ value: UInt64) {
+            hash ^= value
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        switch mask {
+        case .impossible:
+            mix(0)
+        case .open(let validBits):
+            mix(1)
+            mix(UInt64(bitPattern: Int64(validBits)))
+        case .packedBitmask(let words, let validBits):
+            mix(2)
+            mix(UInt64(bitPattern: Int64(validBits)))
+            mix(UInt64(words.count))
+            for word in words {
+                mix(UInt64(UInt32(bitPattern: word)))
+            }
+        }
+        return hash
     }
 }

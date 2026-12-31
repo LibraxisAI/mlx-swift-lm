@@ -17,7 +17,8 @@ extension UnitTests {
             #expect(MLXServer.prefixCacheAllowed(host: "100.75.30.90", apiKeyConfigured: false))
             #expect(MLXServer.prefixCacheAllowed(host: "100.64.0.1", apiKeyConfigured: false))
             #expect(MLXServer.prefixCacheAllowed(host: "100.127.255.254", apiKeyConfigured: false))
-            #expect(MLXServer.prefixCacheAllowed(host: "fd7a:115c:a1e0::1", apiKeyConfigured: false))
+            #expect(
+                MLXServer.prefixCacheAllowed(host: "fd7a:115c:a1e0::1", apiKeyConfigured: false))
             #expect(!MLXServer.prefixCacheAllowed(host: "192.168.1.50", apiKeyConfigured: false))
             #expect(!MLXServer.prefixCacheAllowed(host: "0.0.0.0", apiKeyConfigured: false))
             #expect(MLXServer.prefixCacheAllowed(host: "0.0.0.0", apiKeyConfigured: true))
@@ -27,7 +28,8 @@ extension UnitTests {
         func constantTimeEqualsMatchesExactBytesOnly() {
             let expected = Array("qube-key-123".utf8)
             #expect(ServerAPIKeyMiddleware.constantTimeEquals(expected, Array("qube-key-123".utf8)))
-            #expect(!ServerAPIKeyMiddleware.constantTimeEquals(expected, Array("qube-key-124".utf8)))
+            #expect(
+                !ServerAPIKeyMiddleware.constantTimeEquals(expected, Array("qube-key-124".utf8)))
             #expect(!ServerAPIKeyMiddleware.constantTimeEquals(expected, Array("qube-key".utf8)))
             #expect(!ServerAPIKeyMiddleware.constantTimeEquals(expected, []))
         }
@@ -106,6 +108,47 @@ extension UnitTests {
             #expect(json["ple_deferred_hits"] == 12)
             #expect(json["ple_eager_fallbacks"] == 0)
             #expect(json["layer_async_submits"] == 0)
+        }
+
+        @Test
+        func stepTimingsDecodesLegacyPayloadWithoutConstrainedChainRedraws() throws {
+            let legacyJSON = #"""
+                {
+                  "graph_build_ms": 8.25,
+                  "gpu_eval_wait_ms": 7.5,
+                  "step_wall_ms": 18.0,
+                  "decode_tok_per_s": 87.4,
+                  "prefill_tok_per_s": 1400.0,
+                  "ttft_ms_last": 1200.0,
+                  "ttft_ms_p50": 1200.0,
+                  "ttft_ms_p95": 1200.0,
+                  "steps_executed": 262,
+                  "chained_decode_steps": 256
+                }
+                """#
+            let decodedLegacy = try JSONDecoder().decode(
+                MLXTelemetryV1.StepTimings.self,
+                from: Data(legacyJSON.utf8)
+            )
+            #expect(decodedLegacy.stepsExecuted == 262)
+            #expect(decodedLegacy.chainedDecodeSteps == 256)
+            #expect(decodedLegacy.constrainedChainRedraws == 0)
+
+            let current = MLXTelemetryV1.StepTimings(
+                stepsExecuted: 64,
+                chainedDecodeSteps: 60,
+                constrainedChainRedraws: 7
+            )
+            let encoded = try JSONEncoder().encode(current)
+            let decodedCurrent = try JSONDecoder().decode(
+                MLXTelemetryV1.StepTimings.self,
+                from: encoded
+            )
+            #expect(decodedCurrent.constrainedChainRedraws == 7)
+            let raw = try #require(
+                try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+            )
+            #expect((raw["constrained_chain_redraws"] as? Int) == 7)
         }
     }
 }
